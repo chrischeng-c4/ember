@@ -29,48 +29,61 @@ const MENTION_LIST_ID: &str = "ember-mention-list";
 
 pub(super) fn load_threads(state: WorkspaceState) {
     bridge::spawn_local(async move {
-        match bridge::api_get::<Vec<Thread>>("/api/v1/threads").await {
-            Ok(list) => {
-                let current_sel = state.selected_thread_id.0.get_untracked();
-                if current_sel.is_none()
-                    && let Some(first) = list.first()
-                {
-                    let first_id = first.id.clone();
-                    state.selected_thread_id.1.set(Some(first_id.clone()));
-                    load_messages(state, first_id);
-                }
-                state.threads.1.set(list);
-            }
-            Err(err) => state.set_error(format!("Failed to load threads: {err}")),
-        }
-        if !state.threads_loaded.0.get_untracked() {
-            state.threads_loaded.1.set(true);
-        }
+        let reply = bridge::api_get::<Vec<Thread>>("/api/v1/threads").await;
+        apply_threads(state, reply);
     });
+}
+
+fn apply_threads(state: WorkspaceState, reply: Result<Vec<Thread>, bridge::ApiError>) {
+    match reply {
+        Ok(list) => {
+            let current_sel = state.selected_thread_id.0.get_untracked();
+            if current_sel.is_none()
+                && let Some(first) = list.first()
+            {
+                let first_id = first.id.clone();
+                state.selected_thread_id.1.set(Some(first_id.clone()));
+                load_messages(state, first_id);
+            }
+            state.threads.1.set(list);
+        }
+        Err(err) => state.set_error(format!("Failed to load threads: {err}")),
+    }
+    if !state.threads_loaded.0.get_untracked() {
+        state.threads_loaded.1.set(true);
+    }
 }
 
 pub(super) fn load_messages(state: WorkspaceState, thread_id: String) {
     bridge::spawn_local(async move {
         let path = format!("/api/v1/threads/{thread_id}/messages");
         let reply = bridge::api_get::<Vec<Message>>(&path).await;
-        // A slow reply must not replace the thread the user has moved to.
-        if state.selected_thread_id.0.get_untracked().as_ref() != Some(&thread_id) {
-            return;
-        }
-        let shown = state.messages_for.0.get_untracked().as_ref() == Some(&thread_id);
-        match reply {
-            Ok(list) => state.messages.1.set(list),
-            Err(err) => {
-                if !shown {
-                    state.messages.1.set(Vec::new());
-                }
-                state.set_error(format!("Failed to load messages: {err}"));
-            }
-        }
-        if !shown {
-            state.messages_for.1.set(Some(thread_id));
-        }
+        apply_messages(state, thread_id, reply);
     });
+}
+
+fn apply_messages(
+    state: WorkspaceState,
+    thread_id: String,
+    reply: Result<Vec<Message>, bridge::ApiError>,
+) {
+    // A slow reply must not replace the thread the user has moved to.
+    if state.selected_thread_id.0.get_untracked().as_ref() != Some(&thread_id) {
+        return;
+    }
+    let shown = state.messages_for.0.get_untracked().as_ref() == Some(&thread_id);
+    match reply {
+        Ok(list) => state.messages.1.set(list),
+        Err(err) => {
+            if !shown {
+                state.messages.1.set(Vec::new());
+            }
+            state.set_error(format!("Failed to load messages: {err}"));
+        }
+    }
+    if !shown {
+        state.messages_for.1.set(Some(thread_id));
+    }
 }
 
 fn mark_thread_read(state: WorkspaceState, thread_id: String) {
@@ -1379,5 +1392,49 @@ mod tests {
         assert_eq!(draft_text(state, "t1"), "");
         assert_eq!(draft_text(state, "t2"), "");
         assert!(state.staged.0.get_untracked().is_empty());
+    }
+
+    fn offline() -> bridge::ApiError {
+        bridge::ApiError {
+            status: 0,
+            code: "NETWORK_ERROR".into(),
+            message: "offline".into(),
+        }
+    }
+
+    #[test]
+    fn a_failed_thread_list_says_so_and_keeps_what_it_had() {
+        let state = signed_in();
+        apply_threads(state, Err(offline()));
+        let out = html(render_thread_list(state));
+        assert!(!out.contains("No threads yet"), "{out}");
+        assert!(out.contains("Could not load threads."), "{out}");
+        assert!(out.contains("Retry"), "{out}");
+
+        apply_threads(state, Ok(vec![thread("t1", false)]));
+        assert!(!html(render_thread_list(state)).contains("Retry"));
+        apply_threads(state, Err(offline()));
+        let out = html(render_thread_list(state));
+        assert!(out.contains("Title t1"), "{out}");
+        assert!(out.contains("Could not load threads."), "{out}");
+    }
+
+    #[test]
+    fn failed_messages_say_so_and_keep_what_was_loaded() {
+        let state = signed_in();
+        select_thread(state, "thread-1".into());
+        apply_messages(state, "thread-1".into(), Err(offline()));
+        let out = html(render_message_stream(state));
+        assert!(!out.contains("No messages in this thread yet"), "{out}");
+        assert!(out.contains("Could not load messages."), "{out}");
+        assert!(out.contains("Retry"), "{out}");
+
+        let msg = message("m1", MessageRole::Agent, "bot", "kept text");
+        apply_messages(state, "thread-1".into(), Ok(vec![msg]));
+        assert!(!html(render_message_stream(state)).contains("Retry"));
+        apply_messages(state, "thread-1".into(), Err(offline()));
+        let out = html(render_message_stream(state));
+        assert!(out.contains("kept text"), "{out}");
+        assert!(out.contains("Could not load messages."), "{out}");
     }
 }
