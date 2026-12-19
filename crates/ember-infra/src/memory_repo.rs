@@ -107,11 +107,15 @@ impl Repository for InMemoryRepository {
         new_secret: AgentSecret,
     ) -> Result<AgentProfile, DomainError> {
         let mut state = self.state.write().await;
+        let secret_revoked = state
+            .agent_secrets
+            .get(agent_id)
+            .is_some_and(|s| s.revoked_at.is_some());
         let profile = state
             .agents
             .get_mut(agent_id)
             .ok_or_else(|| DomainError::NotFound(format!("agent {agent_id}")))?;
-        if profile.status == AgentStatus::Revoked {
+        if profile.status == AgentStatus::Revoked || secret_revoked {
             return Err(DomainError::Conflict(format!(
                 "agent {agent_id} is revoked"
             )));
