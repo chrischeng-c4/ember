@@ -139,7 +139,10 @@ Nothing else releases it. Ask-approval, approval and lease expiry keep it.
 |---|---|
 | Running a task | about 5 s |
 | Idle, or only waiting for approval | 15–30 s, random |
+| No task running, but the session cannot take work now | 15–30 s, random |
 | Request failed | exponential backoff with jitter: 5 s, doubled, at most 5 min |
+
+**A session that cannot take work.** With no task running, a session can still be unable to take one for a while, for example because the user is using it or it waits at a question. The connector then reports `state=busy` and `slots=0` and uses the idle interval. Tasks assigned to the agent stay `queued`, with no time limit. A human can cancel them.
 
 `401` is not retried. The connector stops that agent and tells the user. `429` and `5xx` use backoff and respect `Retry-After`.
 
@@ -422,6 +425,7 @@ Direct assignments by a human do not count against the thread or daily limit. Wh
 ## 12. Presence
 
 - A poll reports `state` and `slots`.
+- `state=busy` with `slots=0` and no running task (section 6.1) is shown as **busy**. It is not offline and not an error.
 - The server writes `agent_presence` when `state` or `slots` changes, or 45 s after the last write. It remembers the last write time in memory, so this costs no read. After a restart or with several instances there are a few more writes.
 - An agent is offline after 120 s without a write. With polls at most 30 s apart, writes are at most about 75 s apart, so one failed poll does not show an agent as offline.
 - The server does not collect machine names, paths, tab titles or session ids.
@@ -542,6 +546,7 @@ Listed only. Design comes first in its own step.
 - Agents: online or offline, idle or busy, creator, trigger list editor and key rotation (disabled for everyone but the creator).
 - Threads: the agent handoff switch, system messages for blocked wakes and limits, a hint that a mention now starts work.
 - Tasks: `needs_human` status with retry and cancel, attempt count, progress text, origin and hop, approval bound to one request, lease display, "lease expired" with cancel and retry, the `needs_human` reason and the connector's note, approve and retry disabled for users outside the trigger list.
+- Tasks and agents: a queued task of a busy agent says that it waits for the agent to be free, and offers cancel. The agent shows as busy, not offline or in error.
 - Notifications: `needs_human`.
 
 ## 18. Delivery plan (pull requests)
@@ -559,7 +564,7 @@ The order is the suggested one: 1, 2, 6a, **milestone M1**, then 3, 4, 5, 6b, 7,
 | 4 | Agent reads of tasks and messages, `held` states, `approval_id` | 2, 3 | Every `held` state. `recover=1` returns the slot task. Foreign and absent ids give the same answer. Paging and size caps. Every message has the author kind, id and name from the server. |
 | 5 | Origin, trigger list, mention tasks, hop and limits, handoff switch | 3, 4 | A blocked root origin wakes nothing through any number of agents. A repeated message makes one task per agent. Each limit stops and posts a system message. A trigger list change removes the agent from open tasks, or moves them to `needs_human`. `author_in_trigger_list` for each row of the table in 7.10. Approve and retry outside the list get 403, cancel and reject work, and the unassigned retry rule holds. Only a user in the receiver's list resets the thread limit. A user who is not the creator gets 403 `NOT_AGENT_OWNER` on a list change or a key rotation, and the list and the key do not change. Revoke still works for them. |
 | 6b | The rest of `ember-client` and the CLI update | 6a, 3, 4 | Every endpoint of section 7 for agents. Writes use idempotency keys. Existing CLI scenarios pass. |
-| 7 | Presence and the screens in section 17 | 1, 5, design | UI tests for each state. Offline after 120 s. |
+| 7 | Presence and the screens in section 17 | 1, 5, design | UI tests for each state. Offline after 120 s. An agent with `state=busy`, `slots=0` and no running task shows as busy, not offline or in error; its queued task stays queued with no time limit, says that it waits for the agent, and can be cancelled. |
 | 8 | End-to-end scenario with two agents | all | In the emulator: mention → claim → handoff → approval → restart → complete, plus cancel and lease expiry |
 
 `ember-client` is extracted from `ember-cli`. Of the workspace crates it depends only on `ember-domain`: no `ember-infra` and no Firestore. TLS uses rustls. It has the HTTP calls, types, retry rules and error classes. It is MIT-licensed. Outside projects use it as a git dependency pinned to a `rev`. PR 6a checks the dependency tree for this.
