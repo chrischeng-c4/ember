@@ -25,6 +25,11 @@ pub enum DomainError {
     #[error("payload too large: {0}")]
     PayloadTooLarge(String),
 
+    /// The store gave up because of concurrent writes. The same request may
+    /// succeed later.
+    #[error("busy: {0}")]
+    Busy(String),
+
     #[error("internal error: {0}")]
     Internal(String),
 }
@@ -46,6 +51,7 @@ impl DomainError {
             Self::InvalidInput(_) => 400,
             Self::Conflict(_) | Self::MaxStepsExceeded { .. } => 409,
             Self::PayloadTooLarge(_) => 413,
+            Self::Busy(_) => 503,
             Self::Internal(_) => 500,
         }
     }
@@ -60,6 +66,7 @@ impl DomainError {
             Self::Conflict(_) => "CONFLICT",
             Self::MaxStepsExceeded { .. } => "MAX_STEPS_EXCEEDED",
             Self::PayloadTooLarge(_) => "PAYLOAD_TOO_LARGE",
+            Self::Busy(_) => "BUSY",
             Self::Internal(_) => "INTERNAL_ERROR",
         }
     }
@@ -106,6 +113,7 @@ mod tests {
                 413,
                 "PAYLOAD_TOO_LARGE",
             ),
+            (DomainError::Busy("contended".into()), 503, "BUSY"),
             (
                 DomainError::Internal("db down".into()),
                 500,

@@ -1192,3 +1192,33 @@ async fn firestore_unreadable_memory_is_never_overwritten_or_deleted() {
         .expect("document still there");
     assert_eq!(stored["title"], 1);
 }
+
+/// A transaction that fails while reading must release its lock: repairing the
+/// document afterwards may not wait for the lock to expire.
+#[tokio::test]
+#[ignore = "needs the Firestore emulator"]
+async fn firestore_failed_memory_write_releases_its_lock() {
+    let (h, repo) = firestore_harness().await;
+    let write_title = async |title: Value| {
+        repo.db()
+            .fluent()
+            .update()
+            .in_col("memories")
+            .document_id("broken")
+            .object(&json!({ "title": title }))
+            .execute::<Value>()
+            .await
+            .expect("write document");
+    };
+    write_title(json!(1)).await;
+
+    let (status, _) = put(&h, &h.allowed_token, Some("broken"), json!("shared"), "x").await;
+    assert!(!status.is_success(), "put: {status}");
+    let (status, _) = delete(&h, &h.allowed_token, "broken").await;
+    assert!(!status.is_success(), "delete: {status}");
+
+    let repair = write_title(json!(2));
+    tokio::time::timeout(std::time::Duration::from_secs(5), repair)
+        .await
+        .expect("the document is still locked");
+}

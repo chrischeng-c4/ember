@@ -10,9 +10,10 @@ use ember_domain::{
 use firestore::errors::FirestoreError;
 use firestore::{
     FirestoreConsistencySelector, FirestoreDb, FirestoreDbOptions, FirestoreQueryCollection,
-    FirestoreQueryDirection, FirestoreWritePrecondition,
+    FirestoreQueryDirection, FirestoreTransaction, FirestoreWritePrecondition,
 };
 use gcloud_sdk::{ExternalJwtFunctionSource, SecretValue, Token, TokenSourceType};
+use uuid::Uuid;
 
 use crate::repo::{Repository, apply_thread_update, filter_memories, is_poll_claimable};
 
@@ -108,14 +109,12 @@ impl FirestoreRepository {
             .map_err(map_fs_err)
     }
 
-    /// One transaction of `put_memory`. The outer error is the store's, the inner
-    /// one is the access rule's, so that only the former is retried.
-    async fn try_put_memory(
+    /// Starts a transaction and reads the memory in it, which locks the document.
+    async fn begin_memory_tx(
         &self,
-        actor: &MemoryActor,
-        entry: MemoryEntry,
-    ) -> Result<Result<MemoryEntry, DomainError>, DomainError> {
-        let mut tx = self.db.begin_transaction().await.map_err(map_fs_err)?;
+        memory_id: &str,
+    ) -> Result<(FirestoreTransaction<'_>, Option<MemoryEntry>), DomainError> {
+        let tx = self.db.begin_transaction().await.map_err(map_fs_err)?;
         let tx_db =
             self.db
                 .clone_with_consistency_selector(FirestoreConsistencySelector::Transaction(
@@ -123,14 +122,31 @@ impl FirestoreRepository {
                 ));
 
         // Only a confirmed absence counts as new: any read error propagates.
-        let existing = tx_db
+        let read = tx_db
             .fluent()
             .select()
             .by_id_in(COL_MEMORIES)
             .obj::<MemoryEntry>()
-            .one(&entry.id)
-            .await
-            .map_err(map_fs_err)?;
+            .one(memory_id)
+            .await;
+        match read {
+            Ok(existing) => Ok((tx, existing)),
+            Err(err) => {
+                // Dropping the transaction would leave the document locked.
+                let _ = tx.rollback().await;
+                Err(map_fs_err(err))
+            }
+        }
+    }
+
+    /// One transaction of `put_memory`. The outer error is the store's, the inner
+    /// one is the access rule's, so that only the former is retried.
+    async fn try_put_memory(
+        &self,
+        actor: &MemoryActor,
+        entry: MemoryEntry,
+    ) -> Result<Result<MemoryEntry, DomainError>, DomainError> {
+        let (mut tx, existing) = self.begin_memory_tx(&entry.id).await?;
         let entry = match authorize_memory_put(actor, existing.as_ref(), entry) {
             Ok(entry) => entry,
             Err(denied) => {
@@ -157,21 +173,7 @@ impl FirestoreRepository {
         actor: &MemoryActor,
         memory_id: &str,
     ) -> Result<Result<(), DomainError>, DomainError> {
-        let mut tx = self.db.begin_transaction().await.map_err(map_fs_err)?;
-        let tx_db =
-            self.db
-                .clone_with_consistency_selector(FirestoreConsistencySelector::Transaction(
-                    tx.transaction_id().clone(),
-                ));
-
-        let existing = tx_db
-            .fluent()
-            .select()
-            .by_id_in(COL_MEMORIES)
-            .obj::<MemoryEntry>()
-            .one(memory_id)
-            .await
-            .map_err(map_fs_err)?;
+        let (mut tx, existing) = self.begin_memory_tx(memory_id).await?;
         let allowed = existing
             .ok_or_else(|| DomainError::NotFound(format!("memory {memory_id}")))
             .and_then(|existing| authorize_memory_delete(actor, &existing));
@@ -199,23 +201,41 @@ impl FirestoreRepository {
     }
 }
 
-const CONTENTION_ATTEMPTS: u64 = 5;
+const CONTENTION_ATTEMPTS: u32 = 6;
+/// Upper bound of the first wait. It doubles each time, so all waits together
+/// stay under 1.6 seconds.
+const CONTENTION_WAIT_MS: u64 = 50;
 
 /// Reruns a transaction that lost to a concurrent one.
+///
+/// `attempt` reports a lost transaction as [`DomainError::Conflict`]; what the
+/// access rules refuse belongs in `T`, so that it is never retried. The waits are
+/// random: writers that collided would otherwise collide again. When every
+/// attempt is lost, the error is [`DomainError::Busy`].
 async fn retry_contention<T, F, Fut>(mut attempt: F) -> Result<T, DomainError>
 where
     F: FnMut() -> Fut,
     Fut: Future<Output = Result<T, DomainError>>,
 {
-    for tried in 1..CONTENTION_ATTEMPTS {
+    let mut window = CONTENTION_WAIT_MS;
+    let mut tried = 1;
+    loop {
         match attempt().await {
+            Err(DomainError::Conflict(lost)) if tried == CONTENTION_ATTEMPTS => {
+                tracing::warn!(attempts = tried, error = %lost, "gave up on a contended write");
+                return Err(DomainError::Busy(
+                    "nothing was written; try again later".into(),
+                ));
+            }
             Err(DomainError::Conflict(_)) => {
-                tokio::time::sleep(std::time::Duration::from_millis(20 * tried)).await;
+                let wait = Uuid::new_v4().as_u128() % u128::from(window + 1);
+                tokio::time::sleep(std::time::Duration::from_millis(wait as u64)).await;
+                window *= 2;
+                tried += 1;
             }
             outcome => return outcome,
         }
     }
-    attempt().await
 }
 
 fn map_fs_err(err: FirestoreError) -> DomainError {
@@ -1289,5 +1309,80 @@ impl Repository for FirestoreRepository {
             let _ = self.delete_device(&dev.uid, &dev.id).await;
         }
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::Mutex;
+    use std::sync::atomic::{AtomicU32, Ordering};
+    use std::time::Duration as StdDuration;
+
+    use tokio::time::Instant;
+
+    use super::*;
+
+    fn lost() -> DomainError {
+        DomainError::Conflict("Aborted: Transaction lock timeout.".into())
+    }
+
+    /// Runs an attempt that fails `failures` times, then returns `then`.
+    async fn run(failures: u32, then: Result<(), DomainError>) -> (Result<(), DomainError>, u32) {
+        let calls = AtomicU32::new(0);
+        let outcome = retry_contention(|| {
+            let call = calls.fetch_add(1, Ordering::SeqCst);
+            let then = then.clone();
+            async move { if call < failures { Err(lost()) } else { then } }
+        })
+        .await;
+        (outcome, calls.into_inner())
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn contention_is_retried() {
+        let (outcome, calls) = run(2, Ok(())).await;
+        assert_eq!(outcome, Ok(()));
+        assert_eq!(calls, 3);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn other_errors_are_not_retried() {
+        let broken = DomainError::Internal("broken".into());
+        let (outcome, calls) = run(0, Err(broken.clone())).await;
+        assert_eq!(outcome, Err(broken));
+        assert_eq!(calls, 1);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn giving_up_says_retry_later_and_not_that_the_id_is_taken() {
+        let started = Instant::now();
+        let (outcome, calls) = run(u32::MAX, Ok(())).await;
+        let error = outcome.expect_err("never succeeds");
+        assert_eq!((error.status_code(), error.error_code()), (503, "BUSY"));
+        assert!((2..=8).contains(&calls), "{calls} attempts");
+        assert!(started.elapsed() <= StdDuration::from_secs(2));
+    }
+
+    /// Two writers that the store aborts whenever their transactions overlap, as
+    /// the emulator does. Equal waits keep them in step until both give up.
+    #[tokio::test(start_paused = true)]
+    async fn writers_that_collide_do_not_stay_in_step() {
+        const TRANSACTION: StdDuration = StdDuration::from_millis(2);
+        let started_at: Mutex<[Option<Instant>; 2]> = Mutex::new([None; 2]);
+        let writer = |me: usize| {
+            let started_at = &started_at;
+            retry_contention(move || async move {
+                let now = Instant::now();
+                started_at.lock().unwrap()[me] = Some(now);
+                tokio::time::sleep(TRANSACTION).await;
+                let other = started_at.lock().unwrap()[1 - me];
+                match other {
+                    Some(other) if other.max(now) - other.min(now) < TRANSACTION => Err(lost()),
+                    _ => Ok(()),
+                }
+            })
+        };
+        let (first, second) = tokio::join!(writer(0), writer(1));
+        assert_eq!((first, second), (Ok(()), Ok(())));
     }
 }
