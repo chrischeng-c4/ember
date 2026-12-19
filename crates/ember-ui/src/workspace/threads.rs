@@ -662,6 +662,13 @@ fn render_message(state: WorkspaceState, msg: Message, uid: &str) -> View {
 // Composer
 // -----------------------------------------------------------------------------
 
+/// What the copy button says afterwards.
+fn report_copy(_state: WorkspaceState, _worked: bool) {}
+
+fn composer_placeholder(_phone: bool) -> &'static str {
+    "Write a message... Use @agent-slug to mention an agent."
+}
+
 fn render_composer(state: WorkspaceState) -> View {
     let text = draft_text(state, &selected_untracked(state));
     let expanded = move || {
@@ -1621,5 +1628,57 @@ mod tests {
         assert!(state.error_banner.0.get_untracked().is_none());
         assert!(state.notice_banner.0.get_untracked().is_none());
         assert!(state.messages_for.0.get_untracked().is_none());
+    }
+
+    fn assert_local_time(out: &str) {
+        assert!(out.contains("<time "), "{out}");
+        assert!(!out.contains("UTC"), "{out}");
+    }
+
+    #[test]
+    fn thread_and_message_times_are_time_elements() {
+        let state = signed_in();
+        state.threads.1.set(vec![thread("t1", false)]);
+        state.threads_loaded.1.set(true);
+        assert_local_time(&html(render_thread_list(state)));
+        let msg = message("m1", MessageRole::Human, "user-a", "hi");
+        assert_local_time(&html(render_message(state, msg, "user-a")));
+    }
+
+    #[test]
+    fn thread_id_is_copied_by_a_button_and_not_shown() {
+        let state = signed_in();
+        state.threads.1.set(vec![thread("thread-9", false)]);
+        state.selected_thread_id.1.set(Some("thread-9".into()));
+        let out = html(render_active_thread(state));
+        assert!(out.contains("aria-label=\"Copy thread ID\""), "{out}");
+        assert!(out.contains("Copy ID"), "{out}");
+        assert!(!out.contains("ember-mono"), "{out}");
+    }
+
+    #[test]
+    fn copying_the_thread_id_says_whether_it_worked() {
+        let state = signed_in();
+        report_copy(state, true);
+        let notice = state.notice_banner.0.get_untracked();
+        assert_eq!(notice.as_deref(), Some("Thread ID copied."));
+        report_copy(state, false);
+        let error = state.error_banner.0.get_untracked();
+        assert_eq!(error.as_deref(), Some("Could not copy the thread ID."));
+        assert!(state.notice_banner.0.get_untracked().is_none());
+        report_copy(state, true);
+        assert!(state.error_banner.0.get_untracked().is_none());
+    }
+
+    #[test]
+    fn phones_get_a_placeholder_that_fits_one_line() {
+        assert_eq!(
+            composer_placeholder(true),
+            "Write a message... Use @agent-slug"
+        );
+        assert_eq!(
+            composer_placeholder(false),
+            "Write a message... Use @agent-slug to mention an agent."
+        );
     }
 }

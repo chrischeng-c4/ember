@@ -16,6 +16,7 @@ mod tasks;
 #[cfg(test)]
 mod test_support;
 mod threads;
+mod time;
 
 use weave::{View, el};
 

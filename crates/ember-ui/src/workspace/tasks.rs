@@ -1066,4 +1066,16 @@ mod tests {
         let notice = state.notice_banner.0.get_untracked().unwrap_or_default();
         assert!(notice.ends_with("Deploy (834f357e)"), "{notice}");
     }
+
+    #[test]
+    fn task_and_lease_times_are_time_elements() {
+        let state = WorkspaceState::new();
+        let mut leased = task("t1", "Deploy", TaskStatus::Running);
+        leased.claimed_by_agent_id = Some("bot".into());
+        leased.lease_expires_at = Some(leased.updated_at);
+        let out = html(render_task_card(state, leased));
+        assert!(out.contains("Leased by bot until <time "), "{out}");
+        assert_eq!(out.matches("<time ").count(), 2, "{out}");
+        assert!(!out.contains("UTC"), "{out}");
+    }
 }

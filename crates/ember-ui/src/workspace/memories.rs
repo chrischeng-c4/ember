@@ -802,4 +802,12 @@ mod tests {
         apply_memories(state, seq, Ok(vec![mine, other]));
         assert_eq!(asked(), 1);
     }
+
+    #[test]
+    fn memory_times_are_time_elements() {
+        let state = WorkspaceState::new();
+        let out = html(render_memory_card(state, memory("m1", "Note")));
+        assert!(out.contains("<time "), "{out}");
+        assert!(!out.contains("UTC"), "{out}");
+    }
 }

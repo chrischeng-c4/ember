@@ -463,4 +463,44 @@ mod tests {
         assert!(out.contains("role=\"progressbar\""), "{out}");
         assert!(out.contains("Connecting to Ember Hub..."), "{out}");
     }
+
+    fn header_for(email: &str, display_name: &str) -> String {
+        let state = signed_in();
+        state.auth_user.1.update(|user| {
+            let user = user.as_mut().unwrap();
+            user.email = email.into();
+            user.display_name = display_name.into();
+        });
+        html(render_header_actions(state))
+    }
+
+    #[test]
+    fn an_email_without_another_name_appears_once_per_layout() {
+        let long = "a.very.long.address.for.the.header@subdomain.example.test";
+        for (email, name) in [
+            ("sam@example.test", ""),
+            ("sam@example.test", "sam@example.test"),
+            ("sam@example.test", " Sam@Example.test "),
+            (long, ""),
+        ] {
+            let out = header_for(email, name);
+            // Desktop: the text and its title. Phone: one menu item.
+            let title = format!("title=\"{email}\"");
+            assert_eq!(out.matches(&title).count(), 1, "{name:?}: {out}");
+            let shown = out.replace(&title, "");
+            assert_eq!(
+                shown.to_lowercase().matches(email).count(),
+                2,
+                "{name:?}: {out}"
+            );
+            assert!(!out.contains("ember-user-email"), "{out}");
+        }
+    }
+
+    #[test]
+    fn a_name_and_an_email_take_two_lines() {
+        let out = header_for("sam@example.test", "Sam Doe");
+        assert_eq!(out.matches("Sam Doe").count(), 2, "{out}");
+        assert!(out.contains("ember-user-email"), "{out}");
+    }
 }

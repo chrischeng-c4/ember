@@ -727,4 +727,15 @@ mod tests {
         assert!(out.contains("<dialog"), "{out}");
         assert!(out.contains("aria-label=\"Close\""), "{out}");
     }
+
+    #[test]
+    fn agent_times_are_time_elements() {
+        let state = WorkspaceState::new();
+        let mut polled = agent("a1", "Bot", AgentStatus::Active);
+        polled.last_polled_at = Some(polled.created_at);
+        let out = html(render_agent_card(state, polled));
+        assert!(out.contains("Last polled: <time "), "{out}");
+        assert_eq!(out.matches("<time ").count(), 2, "{out}");
+        assert!(!out.contains("UTC"), "{out}");
+    }
 }
