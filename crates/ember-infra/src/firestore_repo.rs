@@ -713,25 +713,35 @@ impl Repository for FirestoreRepository {
         limit: usize,
     ) -> Result<Vec<Message>, DomainError> {
         let slug_lower = agent_slug.to_ascii_lowercase();
-        let mut msgs: Vec<Message> = self
+        // `created_at` is stored as RFC 3339 text with a varying number of
+        // decimals, so the store compares whole seconds and the exact cutoff is
+        // applied below. See `docs/design/firestore-queries.md`.
+        let since_second = since.map(|cutoff| cutoff.format("%Y-%m-%dT%H:%M:%S").to_string());
+        let mut builder = self
             .db
             .fluent()
             .select()
             .from(FirestoreQueryCollection::Group(vec![
                 COL_MESSAGES.to_owned(),
             ]))
-            .filter(|q| q.field("mentions").array_contains(&slug_lower))
-            .obj()
-            .query()
-            .await
-            .map_err(map_fs_err)?;
+            .all_descendants()
+            .filter(|q| {
+                q.for_all([
+                    q.field("mentions").array_contains(&slug_lower),
+                    since_second
+                        .as_ref()
+                        .and_then(|second| q.field("created_at").greater_than_or_equal(second)),
+                ])
+            })
+            .order_by([("created_at", FirestoreQueryDirection::Descending)]);
+        if limit > 0 {
+            builder = builder.limit(limit as u32);
+        }
+        let mut msgs: Vec<Message> = builder.obj().query().await.map_err(map_fs_err)?;
         if let Some(cutoff) = since {
             msgs.retain(|m| m.created_at > cutoff);
         }
         msgs.sort_by_key(|a| std::cmp::Reverse(a.created_at));
-        if limit > 0 {
-            msgs.truncate(limit);
-        }
         Ok(msgs)
     }
 
@@ -1333,15 +1343,18 @@ impl Repository for FirestoreRepository {
             .from(FirestoreQueryCollection::Group(vec![
                 COL_DEVICES.to_owned(),
             ]))
+            .all_descendants()
             .filter(|q| q.field("fcm_token").eq(fcm_token))
             .obj()
             .query()
             .await
             .map_err(map_fs_err)?;
+        // One failure does not keep the other stale records.
+        let mut outcome = Ok(());
         for dev in matches {
-            let _ = self.delete_device(&dev.uid, &dev.id).await;
+            outcome = outcome.and(self.delete_device(&dev.uid, &dev.id).await);
         }
-        Ok(())
+        outcome
     }
 }
 
