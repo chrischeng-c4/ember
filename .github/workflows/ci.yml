@@ -53,4 +53,8 @@ jobs:
         uses: actions/checkout@v4
 
       - name: Check bash syntax
-        run: bash -n scripts/dev-local.sh scripts/e2e-emulator.sh
+        run: |
+          for script in scripts/*.sh; do bash -n "$script"; done
+
+      - name: Test that the scripts use only their own emulators
+        run: ./scripts/test-script-ports.sh

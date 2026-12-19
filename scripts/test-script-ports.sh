@@ -119,6 +119,20 @@ if mode == "steal-hub-port":
     open(case + "/pids", "a").write("%d\n" % other.pid)
     open(case + "/healthz", "w").write("ok")
     time.sleep(1)
+if mode == "steal-hub-port":
+    # The script creates two users in Auth before it starts the hub.
+    import http.server, threading
+
+    class Auth(http.server.BaseHTTPRequestHandler):
+        def do_POST(self):
+            self.rfile.read(int(self.headers["Content-Length"]))
+            self.send_response(200)
+            self.end_headers()
+            self.wfile.write(b'{"localId": "u", "idToken": "t"}')
+
+    server = http.server.HTTPServer(("127.0.0.1", ports[0]), Auth, bind_and_activate=False)
+    server.socket = socks[0]
+    threading.Thread(target=server.serve_forever, daemon=True).start()
 print("All emulators ready!", flush=True)
 if mode == "die":
     time.sleep(2)

@@ -34,6 +34,20 @@ Start the local Firebase Auth + Firestore Emulators and run the reference hub:
 - Auth Emulator: `127.0.0.1:9099`
 - Firestore Emulator: `127.0.0.1:8080`
 
+Each script uses only emulators that it started. It stops before it starts anything if a port that it needs is in use, and names the port. Set other ports with these variables:
+
+| Variable | Default |
+|---|---|
+| `EMBER_PORT` | `3000` (`e2e-emulator.sh`: `3088`) |
+| `EMBER_AUTH_EMULATOR_PORT` | `9099` |
+| `EMBER_FIRESTORE_EMULATOR_PORT` | `8080` |
+| `EMBER_EMULATOR_UI_PORT` | `4000` |
+| `EMBER_EMULATOR_HUB_PORT` | `4400` |
+| `EMBER_EMULATOR_LOGGING_PORT` | `4500` |
+| `EMBER_FIRESTORE_WEBSOCKET_PORT` | `9150` |
+
+For emulator ports other than the defaults, `jq` is necessary.
+
 ## End-to-End Emulator Verification
 
 Run the 10-scenario E2E suite against local Firebase Emulators:
@@ -41,6 +55,14 @@ Run the 10-scenario E2E suite against local Firebase Emulators:
 ```bash
 ./scripts/e2e-emulator.sh
 ```
+
+To run it while another run or `dev-local.sh` is active, give it other ports:
+
+```bash
+EMBER_PORT=13088 EMBER_AUTH_EMULATOR_PORT=19099 EMBER_FIRESTORE_EMULATOR_PORT=18080 EMBER_EMULATOR_UI_PORT=14000 EMBER_EMULATOR_HUB_PORT=14400 EMBER_EMULATOR_LOGGING_PORT=14500 EMBER_FIRESTORE_WEBSOCKET_PORT=19150 ./scripts/e2e-emulator.sh
+```
+
+`./scripts/test-script-ports.sh` tests the port handling of both scripts without emulators.
 
 ## Deployment
 
