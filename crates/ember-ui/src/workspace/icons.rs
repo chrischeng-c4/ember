@@ -42,3 +42,6 @@ pub(super) const CLOSE: &str = "m6 6 12 12M18 6 6 18";
 pub(super) const FILE: &str = "M7 3.5h6.5L18 8v12.5H7zM13.5 3.5V8H18";
 pub(super) const CHECK: &str = "m5 12.5 4.5 4.5L19 7.5";
 pub(super) const WARNING: &str = "M12 4 21 19.5H3zM12 10v4.5M12 17v.2";
+pub(super) const KEY: &str =
+    "M8 11.5a3.5 3.5 0 1 0 0 7 3.5 3.5 0 0 0 0-7zm2.5 1 8-8M15.5 7.5l2.5 2.5";
+pub(super) const TRASH: &str = "M5 7h14M10 7V4.5h4V7M7 7l1 13h8l1-13M10.5 11v5.5M13.5 11v5.5";

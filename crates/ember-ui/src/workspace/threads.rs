@@ -28,13 +28,21 @@ const BACK_ID: &str = "ember-back";
 const MENTION_LIST_ID: &str = "ember-mention-list";
 
 pub(super) fn load_threads(state: WorkspaceState) {
+    let session = state.session.0.get_untracked();
     bridge::spawn_local(async move {
         let reply = bridge::api_get::<Vec<Thread>>("/api/v1/threads").await;
-        apply_threads(state, reply);
+        apply_threads(state, session, reply);
     });
 }
 
-fn apply_threads(state: WorkspaceState, reply: Result<Vec<Thread>, bridge::ApiError>) {
+fn apply_threads(
+    state: WorkspaceState,
+    session: u64,
+    reply: Result<Vec<Thread>, bridge::ApiError>,
+) {
+    if session != state.session.0.get_untracked() {
+        return;
+    }
     match reply {
         Ok(list) => {
             let current_sel = state.selected_thread_id.0.get_untracked();
@@ -61,18 +69,23 @@ fn apply_threads(state: WorkspaceState, reply: Result<Vec<Thread>, bridge::ApiEr
 }
 
 pub(super) fn load_messages(state: WorkspaceState, thread_id: String) {
+    let session = state.session.0.get_untracked();
     bridge::spawn_local(async move {
         let path = format!("/api/v1/threads/{thread_id}/messages");
         let reply = bridge::api_get::<Vec<Message>>(&path).await;
-        apply_messages(state, thread_id, reply);
+        apply_messages(state, session, thread_id, reply);
     });
 }
 
 fn apply_messages(
     state: WorkspaceState,
+    session: u64,
     thread_id: String,
     reply: Result<Vec<Message>, bridge::ApiError>,
 ) {
+    if session != state.session.0.get_untracked() {
+        return;
+    }
     // A slow reply must not replace the thread the user has moved to.
     if state.selected_thread_id.0.get_untracked().as_ref() != Some(&thread_id) {
         return;
@@ -289,22 +302,31 @@ fn create_thread(state: WorkspaceState) {
         return;
     }
     state.clear_error();
+    let session = state.session.0.get_untracked();
     bridge::spawn_local(async move {
         let req = CreateThreadRequest {
             title,
             participants: Vec::new(),
             active_agent_id: None,
         };
-        match bridge::api_post::<_, Thread>("/api/v1/threads", &req).await {
-            Ok(thread) => {
-                state.new_thread_title.1.set(String::new());
-                state.new_thread_nonce.1.update(|n| *n += 1);
-                load_threads(state);
-                open_thread(state, thread.id);
-            }
-            Err(err) => state.set_error(format!("Create thread failed: {err}")),
-        }
+        let reply = bridge::api_post::<_, Thread>("/api/v1/threads", &req).await;
+        apply_new_thread(state, session, reply);
     });
+}
+
+fn apply_new_thread(state: WorkspaceState, session: u64, reply: Result<Thread, bridge::ApiError>) {
+    if session != state.session.0.get_untracked() {
+        return;
+    }
+    match reply {
+        Ok(thread) => {
+            state.new_thread_title.1.set(String::new());
+            state.new_thread_nonce.1.update(|n| *n += 1);
+            load_threads(state);
+            open_thread(state, thread.id);
+        }
+        Err(err) => state.set_error(format!("Create thread failed: {err}")),
+    }
 }
 
 pub(super) fn skeleton(label: &'static str) -> View {
@@ -1133,23 +1155,51 @@ fn send_message(state: WorkspaceState, thread_id: String) {
     set_sending(state, &thread_id, true);
     bridge::focus(COMPOSER_ID);
 
+    let session = state.session.0.get_untracked();
     bridge::spawn_local(async move {
         let path = format!("/api/v1/threads/{thread_id}/messages");
         let reply = bridge::api_post::<_, Message>(&path, &req).await;
-        set_sending(state, &thread_id, false);
-        match reply {
-            Ok(_) => {
-                apply_sent(state, &thread_id, &raw, &sent_keys);
-                load_messages(state, thread_id);
-                load_threads(state);
-                if req.dispatch_task.is_some() {
-                    load_tasks(state);
-                    state.set_notice("Message posted and task dispatched.");
-                }
-            }
-            Err(err) => state.set_error(format!("Failed to send message: {err}")),
-        }
+        let as_task = req.dispatch_task.is_some();
+        let sent = Sent {
+            thread_id,
+            raw,
+            keys: sent_keys,
+            as_task,
+        };
+        apply_send_reply(state, session, sent, reply.map(drop));
     });
+}
+
+/// What was posted, kept until the server answers.
+struct Sent {
+    thread_id: String,
+    raw: String,
+    keys: Vec<u64>,
+    as_task: bool,
+}
+
+fn apply_send_reply(
+    state: WorkspaceState,
+    session: u64,
+    sent: Sent,
+    reply: Result<(), bridge::ApiError>,
+) {
+    if session != state.session.0.get_untracked() {
+        return;
+    }
+    set_sending(state, &sent.thread_id, false);
+    match reply {
+        Ok(()) => {
+            apply_sent(state, &sent.thread_id, &sent.raw, &sent.keys);
+            load_messages(state, sent.thread_id);
+            load_threads(state);
+            if sent.as_task {
+                load_tasks(state);
+                state.set_notice("Message posted and task dispatched.");
+            }
+        }
+        Err(err) => state.set_error(format!("Failed to send message: {err}")),
+    }
 }
 
 #[cfg(test)]
@@ -1495,15 +1545,15 @@ mod tests {
     #[test]
     fn a_failed_thread_list_says_so_and_keeps_what_it_had() {
         let state = signed_in();
-        apply_threads(state, Err(offline()));
+        apply_threads(state, 0, Err(offline()));
         let out = html(render_thread_list(state));
         assert!(!out.contains("No threads yet"), "{out}");
         assert!(out.contains("Could not load threads."), "{out}");
         assert!(out.contains("Retry"), "{out}");
 
-        apply_threads(state, Ok(vec![thread("t1", false)]));
+        apply_threads(state, 0, Ok(vec![thread("t1", false)]));
         assert!(!html(render_thread_list(state)).contains("Retry"));
-        apply_threads(state, Err(offline()));
+        apply_threads(state, 0, Err(offline()));
         let out = html(render_thread_list(state));
         assert!(out.contains("Title t1"), "{out}");
         assert!(out.contains("Could not load threads."), "{out}");
@@ -1513,16 +1563,16 @@ mod tests {
     fn failed_messages_say_so_and_keep_what_was_loaded() {
         let state = signed_in();
         select_thread(state, "thread-1".into());
-        apply_messages(state, "thread-1".into(), Err(offline()));
+        apply_messages(state, 0, "thread-1".into(), Err(offline()));
         let out = html(render_message_stream(state));
         assert!(!out.contains("No messages in this thread yet"), "{out}");
         assert!(out.contains("Could not load messages."), "{out}");
         assert!(out.contains("Retry"), "{out}");
 
         let msg = message("m1", MessageRole::Agent, "bot", "kept text");
-        apply_messages(state, "thread-1".into(), Ok(vec![msg]));
+        apply_messages(state, 0, "thread-1".into(), Ok(vec![msg]));
         assert!(!html(render_message_stream(state)).contains("Retry"));
-        apply_messages(state, "thread-1".into(), Err(offline()));
+        apply_messages(state, 0, "thread-1".into(), Err(offline()));
         let out = html(render_message_stream(state));
         assert!(out.contains("kept text"), "{out}");
         assert!(out.contains("Could not load messages."), "{out}");
@@ -1542,5 +1592,33 @@ mod tests {
         set_draft_text(state, "t1", "a".into());
         set_draft_text(state, "t1", "ab".into());
         assert_eq!(runs.get(), 1);
+    }
+
+    #[test]
+    fn replies_for_the_last_account_are_dropped() {
+        let state = signed_in();
+        let old = state.session.0.get_untracked();
+        state.session.1.update(|n| *n += 1);
+
+        apply_threads(state, old, Ok(vec![thread("t1", false)]));
+        assert!(state.threads.0.get_untracked().is_empty());
+        assert!(state.selected_thread_id.0.get_untracked().is_none());
+
+        state.selected_thread_id.1.set(Some("thread-1".into()));
+        apply_messages(state, old, "thread-1".into(), Err(offline()));
+        apply_new_thread(state, old, Err(offline()));
+        for as_task in [false, true] {
+            let sent = Sent {
+                thread_id: "thread-1".into(),
+                raw: "hi".into(),
+                keys: Vec::new(),
+                as_task,
+            };
+            apply_send_reply(state, old, sent, Ok(()));
+        }
+        apply_threads(state, old, Err(offline()));
+        assert!(state.error_banner.0.get_untracked().is_none());
+        assert!(state.notice_banner.0.get_untracked().is_none());
+        assert!(state.messages_for.0.get_untracked().is_none());
     }
 }

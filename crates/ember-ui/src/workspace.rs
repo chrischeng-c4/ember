@@ -5,6 +5,7 @@
 mod agents;
 mod auth;
 mod composer;
+mod confirm;
 mod icons;
 mod memories;
 mod shared;
@@ -24,9 +25,10 @@ pub use shared::{format_bytes, parse_csv_list};
 pub use shell::{count_pending_approvals, count_unread_threads};
 pub use state::{MemoryScopeFilter, Tab, TaskFilter};
 
-use agents::load_agents;
+use agents::{load_agents, reset_agents};
 use auth::render_auth_gate;
-use memories::load_memories;
+use confirm::reset_confirm;
+use memories::{load_memories, reset_memories};
 use shell::{render_authenticated_layout, render_banners, render_header, render_loading};
 use state::WorkspaceState;
 use tasks::{load_tasks, reset_tasks};
@@ -117,25 +119,54 @@ fn bootstrap_workspace(state: WorkspaceState) {
 }
 
 fn apply_auth_user(state: WorkspaceState, user: Option<bridge::AuthUser>) {
-    let signed_in = user.is_some();
-    let was_signed_in = state.auth_user.0.get_untracked().is_some();
-    state.auth_user.1.set(user);
-    if signed_in {
+    let Some(user) = user else {
+        state.auth_user.1.set(None);
+        forget_user(state);
+        return;
+    };
+    adopt_user(state, user);
+    state.clear_error();
+    refresh_all(state);
+    setup_collection_subscriptions(state);
+}
+
+/// Makes `user` the signed-in user, keeping nothing of another account.
+fn adopt_user(state: WorkspaceState, user: bridge::AuthUser) {
+    let other = state
+        .account
+        .0
+        .with_untracked(|uid| uid.as_ref().is_some_and(|uid| *uid != user.uid));
+    if other {
+        forget_user(state);
         state.clear_error();
-        refresh_all(state);
-        setup_collection_subscriptions(state);
-    } else {
-        state.threads.1.set(Vec::new());
-        state.messages.1.set(Vec::new());
-        // Not on the report that comes before a session is restored.
-        if was_signed_in {
-            threads::reset_composer(state);
-        }
-        state.tasks.1.set(Vec::new());
-        reset_tasks(state);
-        state.agents.1.set(Vec::new());
-        state.memories.1.set(Vec::new());
+        state.notice_banner.1.set(None);
     }
+    state.account.1.set(Some(user.uid.clone()));
+    state.auth_user.1.set(Some(user));
+}
+
+/// Forgets what belongs to the user who leaves.
+fn forget_user(state: WorkspaceState) {
+    // Not on the report that comes before a session is restored.
+    if state.account.0.with_untracked(Option::is_some) {
+        state.account.1.set(None);
+        threads::reset_composer(state);
+        state.selected_thread_id.1.set(None);
+        state.new_thread_title.1.set(String::new());
+        state.dispatch_as_task.1.set(false);
+        state.dispatch_max_steps.1.set("15".to_owned());
+        state.dispatch_agent_id.1.set(String::new());
+        state.push_enabled.1.set(false);
+    }
+    state.threads.1.set(Vec::new());
+    state.messages.1.set(Vec::new());
+    state.tasks.1.set(Vec::new());
+    reset_tasks(state);
+    state.agents.1.set(Vec::new());
+    reset_agents(state);
+    state.memories.1.set(Vec::new());
+    reset_memories(state);
+    reset_confirm(state);
 }
 
 fn setup_collection_subscriptions(state: WorkspaceState) {
@@ -199,5 +230,72 @@ mod tests {
         apply_auth_user(state, None);
         assert!(!state.conversation_open.0.get_untracked());
         assert!(state.composer_texts.0.get_untracked().is_empty());
+    }
+
+    #[test]
+    fn switching_accounts_without_signing_out_forgets_the_last_one() {
+        let user = |uid: &str| bridge::AuthUser {
+            uid: uid.into(),
+            email: String::new(),
+            display_name: String::new(),
+            is_demo: false,
+        };
+        for direct in [false, true] {
+            let state = WorkspaceState::new();
+            apply_auth_user(state, Some(user("a")));
+            state.issued_key.1.set(Some(state::IssuedKeyBanner {
+                agent_id: "a1".into(),
+                agent_name: "Bot".into(),
+                api_key: "emb_secret".into(),
+            }));
+            state.confirm.1.set(Some(state::Confirm {
+                kind: state::ConfirmKind::Revoke,
+                id: "a1".into(),
+                name: "Bot".into(),
+            }));
+            state.confirm_pending.1.update(|p| {
+                p.insert((state::ConfirmKind::Revoke, "a1".into()));
+            });
+            state.new_agent_name.1.set("draft".into());
+            state.new_mem_title.1.set("draft".into());
+            state
+                .composer_texts
+                .1
+                .update(|t| drop(t.insert("t1".into(), "draft".into())));
+            state.selected_thread_id.1.set(Some("t1".into()));
+            state.set_notice("about a");
+            let before = state.session.0.get_untracked();
+
+            // The auth gate sets the user itself, before the listener reports.
+            if direct {
+                adopt_user(state, user("b"));
+            }
+            apply_auth_user(state, Some(user("b")));
+
+            assert!(state.issued_key.0.get_untracked().is_none());
+            assert!(state.confirm.0.get_untracked().is_none());
+            assert!(state.confirm_pending.0.get_untracked().is_empty());
+            assert!(state.new_agent_name.0.get_untracked().is_empty());
+            assert!(state.new_mem_title.0.get_untracked().is_empty());
+            assert!(state.composer_texts.0.get_untracked().is_empty());
+            assert!(state.selected_thread_id.0.get_untracked().is_none());
+            assert!(state.notice_banner.0.get_untracked().is_none());
+            assert_ne!(state.session.0.get_untracked(), before);
+        }
+    }
+
+    #[test]
+    fn the_same_account_reported_again_keeps_its_drafts() {
+        let user = || bridge::AuthUser {
+            uid: "a".into(),
+            email: String::new(),
+            display_name: String::new(),
+            is_demo: false,
+        };
+        let state = WorkspaceState::new();
+        apply_auth_user(state, Some(user()));
+        state.new_agent_name.1.set("draft".into());
+        apply_auth_user(state, Some(user()));
+        assert_eq!(state.new_agent_name.0.get_untracked(), "draft");
     }
 }

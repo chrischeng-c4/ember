@@ -32,6 +32,7 @@ web-sys = { workspace = true, features = [
     "EventTarget",
     "File",
     "FileList",
+    "HtmlDialogElement",
     "HtmlElement",
     "HtmlInputElement",
     "HtmlSelectElement",
