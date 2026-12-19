@@ -112,7 +112,7 @@ A renewal with a correct old credential counts for its machine only (5). So a fl
 
 **The source address.** A client can send any `X-Forwarded-For` header. Google's external Application Load Balancer appends the client address and its own address to it, and ["does not verify any IP addresses that precede"](https://docs.cloud.google.com/load-balancing/docs/https) them. So only a fixed position, counted **from the right**, can be trusted. The [Cloud Run container contract](https://docs.cloud.google.com/run/docs/container-contract) does not say which header a container gets for a direct `run.app` request, or how many entries Cloud Run adds behind a load balancer. Therefore:
 
-- `EMBER_CLIENT_IP_FROM_RIGHT` names the position: a number (1 is the last entry), or `off`. **With enrollment on and without this setting, the server does not start.** It never guesses, and `off` is then a decision that somebody made.
+- `EMBER_CLIENT_IP_FROM_RIGHT` names the position: a number (1 is the last entry), or `off`. **With enrollment `on` and without this setting, the server does not start.** It never guesses, and `off` is then a decision that somebody made.
 - With `off`, there is no limit per source, only the limit of the hub and of each machine. Tests and the local scripts (`dev-local.sh`, `e2e-emulator.sh`) set `off` when they turn enrollment on.
 - **If a request has fewer entries than the position,** its source is unknown. Such requests do not share one "unknown" counter, because one client could then block all others. Only the limits of the hub and of the machine apply, and the server logs a warning, at most once a minute for each instance. Behind a correct setting this does not happen, so the warning means that the setting or the path is wrong.
 - **A wrong position is worse than `off`.** If the number points to an entry that the client wrote, an attacker can invent a new source for each request and avoid the limit, or use the address of somebody else and block that person.
@@ -127,7 +127,7 @@ A renewal with a correct old credential counts for its machine only (5). So a fl
 
 Request bodies are at most 4 KiB. The number of instances has a maximum. That is a deployment setting.
 
-**Remaining risk:** with many addresses, or without a trusted source address, an attacker can still fill the limit of the hub. Then nobody can connect a **new** machine for that time. Renewals, approved machines and registered agents are not affected. The flag in section 14.4 turns the endpoints off.
+**Remaining risk:** with many addresses, or without a trusted source address, an attacker can still fill the limit of the hub. Then nobody can connect a **new** machine for that time. Renewals, approved machines and registered agents are not affected. `EMBER_ENROLLMENT=paused` closes the endpoint for new requests (section 14.4).
 
 ### 3.4 Request states
 
@@ -154,6 +154,7 @@ The decision is a transaction on the request document. A second decision gets `4
 | Revoked | `401 MACHINE_REVOKED`. It must connect as a new machine. |
 | Another user wants to approve | `403 NOT_MACHINE_OWNER` |
 | Lower limit than agents in use | Allowed. It stops no agent. New agents wait. |
+| Enrollment is paused | `403 ENROLLMENT_PAUSED`. The machine keeps its credential and its expiry. The 30 days go on during the pause. |
 
 **A stolen credential can ask for a renewal.** It cannot approve it. But if the owner approves, the thief holds the machine and the real one is locked out. So a renewal must not look like a routine step. The screen:
 
@@ -307,8 +308,8 @@ hub agents backfill-keys [--dry-run]
 
 - It removes the mark `complete_at` in `system/agent_keys`, runs the transaction above for every hand-made agent that is not revoked, and counts those without an `active` document of their present key. At zero it sets the mark. Otherwise it ends with an error and prints the number.
 - It can stop and run again. It prints counts, never hashes.
-- **With enrollment on, the server does not start without the mark.** So a registration does not need the query for a hash that is only in `agent_secrets`.
-- After a rollback, the operator runs it again before turning enrollment on again, because the older server can have replaced keys.
+- **With enrollment `on`, the server does not start without the mark.** With `paused` it does, because nothing is registered then. So a registration does not need the query for a hash that is only in `agent_secrets`.
+- After a rollback, the older server can have replaced keys. So the operator starts the new version with `paused`, runs the command again, and then sets `on`.
 - The query during authentication stays also after that. It runs only for keys without a document, and it finds a key that an older server made.
 
 **The present key replacement and revoke** (`rotate_agent_key`, `revoke_agent`) must not write `agent_secrets` for a registered agent. Replacement creates that document today when it is missing. E1 changes both to the table above, and E3 tests them with a registered agent.
@@ -347,11 +348,11 @@ Each registered agent belongs to exactly one project, for its whole life. What a
 | Connector, for example Hangar | The project id that it stored for the workspace of the tab. A workspace without a project registers no agent. |
 | CLI | `ember register --project <id or slug>`. With exactly one allowed project it can be left out. |
 
-- **The server never guesses.** Without a project it answers `400 PROJECT_REQUIRED`. It does not use the default project, as it does for people.
+- **The server never guesses.** Without a project it answers `400 PROJECT_REQUIRED`. It never uses the default project. For people it does that only while there is one active project. With two or more they get `409 PROJECT_NOT_CHOSEN` (projects.md section 8.4).
 - For a **new** installation id, the server checks in the registration transaction that the project is one of the allowed projects (`403 PROJECT_NOT_ALLOWED`, also when there is no such project) and is not archived (`409 PROJECT_ARCHIVED`).
 - **A repeated registration does not check this again**, unless the agent is dormant (next point). An agent that is already registered gets `200` and can get a new key, also when the owner removed its project from the machine or archived it. Only another `project_id` than the one at the first registration is refused: `409 PROJECT_MISMATCH`.
 - **A dormant agent in an archived project cannot take a place again**: `409 PROJECT_ARCHIVED`, for `/agent/resume` **and** for a repeated registration. Both use the same function, so one is no way around the other. Nothing changes, also not the key.
-- An active agent in an archived project gets no work and asks again every 15 minutes (projects.md section 9), so it notices when the project is active again.
+- An active agent in an archived project gets no work and asks again every 15 minutes (projects.md section 9), so it notices when the project is active again. An agent that polls less often for another reason keeps that: once every 24 hours if it does not accept tasks, and not at all while its tab is closed (section 6.2).
 - A tab that moves to a workspace with another project gets a new installation id, and so a new agent.
 
 **The allowed projects.** The owner selects them when approving the machine: at least one, at most 50. Nothing is selected at first, except when there is only one project. The machine cannot suggest one. There is no choice "all projects", because it would include projects that are created later.
@@ -409,7 +410,7 @@ A connector can keep many agents connected that nobody uses. So there are two ti
 | Poll without `state` (CLI) | Yes: somebody runs a command |
 | `/agent/me`, `/agent/availability`, any refused request | No |
 
-- **An open tab** is in use, also if it is quiet. If the agent does not accept tasks, which is the default, its connector polls once when it starts and once every 24 hours. That is enough against 7 days.
+- **An open tab** is in use, also if it is quiet. If the agent does not accept tasks, which is the default, its connector polls once when it starts and once every 24 hours. That is enough against 7 days. It stays so in an archived project. All other agents poll every 15 minutes there.
 - **A closed tab** that can be opened again counts down. If the agent does not accept tasks, the connector does not poll for it at all. If it does, the connector polls with `state=no_session`, because a task should open the tab. After 7 days without use, its place can be given to another agent. Until somebody needs the place, nothing changes.
 - So with 50 open tabs, the 51st agent gets `AGENT_LIMIT`, and the user must close a tab or raise the limit. With 30 open and 20 closed for a week, it gets a place.
 - A connector could report closed tabs as open. That only uses the places of its own machine.
@@ -584,7 +585,7 @@ Poll and claim check the same as the assignment, so a task that got its assignee
 | If somebody forgets | Nothing happens | An agent with the wider permissions is in production |
 | Price | Agents that production has now must register. Agents on a machine without a browser need one approval there. | None |
 
-The default is `on`, so an upgrade changes nothing. With enrollment on and this setting not set, the server does not start, so the operator has to decide. Recommended for production: `off`, until connector PR 5 gives all agents the same rules. Section 18.1 asks the owner.
+The default is `on`, so an upgrade changes nothing. With enrollment `on` or `paused` and this setting not set, the server does not start, so the operator has to decide. Recommended for production: `off`, until connector PR 5 gives all agents the same rules. Section 18.1 asks the owner.
 
 **What `off` means for a hand-made agent:**
 
@@ -603,6 +604,7 @@ The default is `on`, so an upgrade changes nothing. With enrollment on and this 
 |---|---|
 | Queued, running, waiting for approval | `needs_human`, reason `agent_disabled`. A claim becomes invalid, the slot is released, an approval request ends. Progress stays visible. |
 | Unassigned and queued | Stays. A person assigns it to a registered agent or cancels it. |
+| In an archived project | Not changed here. The archive cancels it (projects.md section 9). The transaction reads the project, so it never opens a task again. |
 
 - **Who and when:** the operator runs `hub agents close-hand-made [--dry-run]` once, after the new configuration is deployed **and all old instances have stopped**. Earlier, an old instance could still give out a task. The command refuses to run if its own configuration does not say `off`.
 - It uses one transaction for each task, can run again, prints counts, and writes one system message in each affected thread. It sends one push notification in total, as for a revoke (section 10).
@@ -610,13 +612,15 @@ The default is `on`, so an upgrade changes nothing. With enrollment on and this 
 
 **Back to `on`:** every hand-made agent that is not revoked has its **old, wider permissions again at once**, with its old key. Tasks that went to a person do not go back by themselves. So the operation notes say: while the setting is `off`, revoke the hand-made agents that nobody needs.
 
-**`off` needs enrollment `on`.** Without enrollment there would be no way to have agents, so the server does not start (section 14.4). This also means: to turn enrollment off again, the operator must set this to `on`, with the effect above. If that is not wanted, revoke the hand-made agents first.
+**`off` needs enrollment `on` or `paused`.** With enrollment `off` there would be no way to have agents, so the server does not start (section 14.4).
+
+**To stop registration in an emergency, use `paused`, not `off`.** Hand-made agents then stay turned off and do not get their old permissions back. Only a change to enrollment `off` needs `EMBER_HAND_MADE_AGENTS=on`, with the effect above. Before that, revoke the hand-made agents that must not come back.
 
 **Older versions do not know this setting.** During a rolling deployment, instances of the version before accept hand-made agents until they have stopped. After a rollback to a version before E3, all hand-made agents that are not revoked work again with the wider permissions, whatever the configuration says. Only a revoke holds in every version.
 
 ### 8.4 When production can use it
 
-Enrollment is behind a flag that is **off** by default. The rules of 8.2 are in the code before an agent can register. There are two plans for turning the flag on.
+Enrollment is behind a flag that is **`off`** by default. "The flag" below means the change to `on`. The rules of 8.2 are in the code before an agent can register. There are two plans for turning the flag on.
 
 **Plan A, limited version (proposed).** Registered agents take only tasks that their owner assigns directly in the web UI. No mentions, no handoff between agents, no unassigned tasks.
 
@@ -696,6 +700,7 @@ The first transaction revokes the agent and gives back its place. From then on i
 | Queued | `needs_human`, reason `agent_gone` |
 | Running | `needs_human`, reason `agent_gone`. The claim becomes invalid and the slot is released. Progress stays visible. |
 | Waiting for approval | `needs_human`, reason `agent_gone`. The approval request ends. |
+| In an archived project | Not changed here. The archive cancels it (projects.md section 9). |
 | Completed, failed, cancelled | No change |
 
 - Nothing starts again on its own, because the old agent may have done part of the work.
@@ -839,7 +844,7 @@ Registration is cheap: 50 agents are a few hundred reads and writes.
 | Interval while idle | 15–30 s | The same for 10 minutes after the last work, then 45–75 s | A new task waits about 30 s on average, at most 75 s |
 | Offline after | 120 s | 180 s | With 75 s between polls, one failed poll must not show "offline" |
 | Agent that does not accept tasks | polls | Without a held task: once a day with an open tab, never with a closed one | Section 6.2. Less than $0.01 a month for 50 agents. |
-| Agent in an archived project | — | 15 minutes | projects.md section 9. It notices an unarchive soon enough. |
+| Agent in an archived project | — | 15 minutes. An agent that does not accept tasks keeps its 24 hours. | projects.md section 9. It notices an unarchive soon enough. |
 | Automatic tasks per agent and day | 100 | 100 | It stops a mistake of one agent |
 | Automatic tasks per owner and day, all agents | none | **500** | 50 × 100 = 5,000 runs a day is not a useful limit. 500 is what 5 agents could reach in the draft. |
 
@@ -883,7 +888,8 @@ A new request with a `machine_id` that exists needs the credential of that machi
 | 403, for an assignment 409 | `HAND_MADE_AGENTS_DISABLED` | Section 8.3 | Register the agent, or choose another one |
 | 403 | `TRIGGER_NOT_ALLOWED` | Another user assigns, approves or retries | Do not retry |
 | 403 | `AGENT_DORMANT` | The place was released | `POST /agent/resume` |
-| 403 | `ENROLLMENT_DISABLED` | The flag is off | Do not retry |
+| 403 | `ENROLLMENT_DISABLED` | Enrollment is `off` | Do not retry |
+| 403 | `ENROLLMENT_PAUSED` | Enrollment is `paused` | Delete nothing. Tell the user. Try again when the user asks for it, and otherwise at most once an hour. |
 | 400 | `PROJECT_REQUIRED` | No project in a registration, an approval or a change of the projects | Ask the user |
 | 403 | `PROJECT_NOT_ALLOWED` | The owner did not select this project for the machine, or there is no such project | The owner adds it on the machine card. No new login. |
 | 409 | `PROJECTS_CHANGED` | Somebody changed the projects of the machine meanwhile | Show the present list |
@@ -903,7 +909,23 @@ A new request with a `machine_id` that exists needs the credential of that machi
 | 429 | `RATE_LIMITED` | With `Retry-After` | Wait |
 | 503 | `BUSY` | Contention, nothing was written | Retry after a random time |
 
-With the flag off, requests, approvals and registrations get `ENROLLMENT_DISABLED`. Listing and revoking still work. Registered agents still work.
+**What `paused` and `off` stop:**
+
+| | `paused` | `off` |
+|---|---|---|
+| New machine request and renewal | `403 ENROLLMENT_PAUSED` | `403 ENROLLMENT_DISABLED` |
+| Look up, approve or deny a code | The same. An open request ends by itself after 10 minutes. | The same |
+| `POST /machine/agents`, **also a repeat, a key replacement and a dormant agent that wants a place** | The same | The same |
+| Status of a request, `GET /machine` | Works. A machine that was approved just before the pause can finish `ember login`. | Works |
+| Registered agents: poll, tasks, messages, availability, `/agent/me`, `/agent/resume`, `/agent/retire` | Work | Work |
+| List machines and events, change the projects of a machine, replace a key as the owner | Work | Work |
+| Revoke a machine or an agent, by a person, the machine or the agent | Works | Works |
+
+A repeated registration is stopped too, because the reason for the pause can be a stolen machine credential, and a repeat can replace the key of an agent. A client whose registration was interrupted keeps its pending file and sends the same request after the pause. A dormant agent comes back with `/agent/resume`.
+
+**The difference.** `paused` means: this hub uses enrollment, and it is closed for now. The settings stay as they are, the screens keep their machines section and say that it is paused, and clients try again later. `off` means: this hub does not use enrollment. Then hand-made agents must be `on`, and the screens offer no way to connect a machine.
+
+`GET /machines` also returns `enrollment` and `hand_made_agents` with the present values, so that the screens know them before a request fails. `GET /config` does not have them, because it needs no sign-in.
 
 The machine endpoints are not behind App Check, because a CLI has no App Check token. The human endpoints are, like today.
 
@@ -953,9 +975,9 @@ TTL policies on `delete_at` of `machine_requests`, `machine_codes`, `enrollment_
 
 | Variable | Config file | Default |
 |---|---|---|
-| `EMBER_ENROLLMENT` (`on` or `off`) | `enrollment` | `off` |
-| `EMBER_CLIENT_IP_FROM_RIGHT` (number or `off`) | `client_ip_from_right` | None. Required with enrollment on (section 3.3). |
-| `EMBER_HAND_MADE_AGENTS` (`on` or `off`) | `hand_made_agents` | `on`. Must be set with enrollment on (section 8.3). |
+| `EMBER_ENROLLMENT` (`on`, `paused` or `off`) | `enrollment` | `off` |
+| `EMBER_CLIENT_IP_FROM_RIGHT` (number or `off`) | `client_ip_from_right` | None. Required with enrollment `on` (section 3.3). |
+| `EMBER_HAND_MADE_AGENTS` (`on` or `off`) | `hand_made_agents` | `on`. Must be set with enrollment `on` or `paused` (section 8.3). |
 
 The server checks them at start. If a combination is not allowed, it ends with a message that names the variable:
 
@@ -963,9 +985,13 @@ The server checks them at start. If a combination is not allowed, it ends with a
 |---|---|---|---|
 | `off` | not set or `on` | any | Yes |
 | `off` | `off` | any | **No** (section 8.3) |
+| `paused` | not set | any | **No** |
+| `paused` | `on` or `off` | any | Yes. `agent_keys` does not have to be complete. |
 | `on` | not set | any | **No** |
 | `on` | `on` or `off` | not set | **No** |
 | `on` | `on` or `off` | number or `off` | Yes, if `agent_keys` is complete (section 5.2) |
+
+An unknown value is an error at start too. A change works for each instance from its start, so registration is closed only when all instances with the old setting have stopped. To close the access of one stolen machine credential at once, revoke the machine.
 
 Two commands of the hub binary use the same configuration: `hub agents backfill-keys` (section 5.2) and `hub agents close-hand-made` (section 8.3).
 
@@ -984,14 +1010,25 @@ All allowlisted users can see this. The agent list is already visible to all of 
 
 - Existing agents have no `machine_id` and no `created_by`. They need no machine record and use no place. **With `EMBER_HAND_MADE_AGENTS=on`, this design changes nothing for them.** They are in the default project (projects.md). From connector PR 5 on, its section 10 applies: they get no more work, and a person revokes them and creates new ones, by registration or in the web UI. Nobody can claim an old agent afterwards by setting `created_by`.
 - Old CLI versions and `ember init` keep working.
-- Creating an agent in the web UI stays. It now stores `created_by`.
+- Creating an agent in the web UI stays, unless hand-made agents are turned off. It now stores `created_by` and the project that the person chose. Without one, the rule of projects.md section 8.4 applies.
 - Existing agents have no `agent_slugs` document. Creation therefore also checks `agents` by slug.
 
 Deployment: first rules, indexes and TTL. Then the server with the flag off. Then the conditions in 8.4, `hub agents backfill-keys` and the test of the source address in 3.3. Then the flag together with the two other settings of 14.4. With hand-made agents `off`, when all old instances have stopped: `hub agents close-hand-made`.
 
-**Rollback.** An older server does not know machines, projects or the rules of section 8. So it must not accept registered agents at all. That is why their keys are only in `agent_keys` and not in `agent_secrets`: an older server does not find them and answers `401`. Hand-made agents keep working, **also if they were turned off** (section 8.3). After a second project exists, the floor of projects.md section 8.3 applies too.
+**Rollback.** An older server does not know machines, projects or the rules of section 8. So it must not accept registered agents at all. That is why their keys are only in `agent_keys` and not in `agent_secrets`: an older server does not find them and answers `401`. Hand-made agents keep working, **also if they were turned off** (section 8.3).
 
-An older server can also change data that the new one depends on:
+**The oldest version that may run** depends on what has happened:
+
+| What has happened | Oldest version |
+|---|---|
+| A machine was approved, so it has a list of projects | **E2** |
+| An agent has registered itself | **E3** |
+| Hand-made agents were turned off | **E3**. An older one accepts them again. |
+| A second project was created, or a project was archived | P3 or P4 (projects.md section 8.3) |
+
+The newest one counts. If an older version must run in spite of that, it is safer to stop the hub. The rest of this section says what happens if somebody goes below the limit.
+
+An older server can also change data that the new one depends on. So after such a rollback, the new version starts with `paused`, the operator runs `hub agents backfill-keys`, and only then sets `on`:
 
 | The older server | After the next upgrade |
 |---|---|
@@ -1012,6 +1049,7 @@ Registered agents that the older server did not touch work again without a new r
 | An old key comes back after a replacement or a rollback | 5.2: the key must be the current one, and old hashes stay as `replaced` | None known. The races are tests of E1. |
 | An agent with wider permissions gives work to a registered one, or gets it | 8.3: only the owner starts work. Messages of registered agents have no mentions. | Hand-made agents among themselves, if the setting is `on`, or after a rollback. Only a revoke holds in every version. |
 | A rejection comment from any user steers a session | 8.3: no comment in Plan A, only from the trigger list in Plan B | |
+| Registration must be stopped at once | `paused` (13, 14.4). Hand-made agents stay turned off. | It works when all instances have the new setting |
 | Flooding the public endpoints | 3.3 | Nobody can connect a new machine for some time. Renewals still work. Some cost. |
 | A stolen credential asks for a renewal | 3.5: own screen with last registration and agents, push, warning on the replaced machine | An owner who approves it anyway |
 | A stolen credential registers and revokes again and again | 5.1 | At most 100 agents a day and 3,000 in total |
@@ -1044,7 +1082,7 @@ These are for PR #24. This document does not change it.
 | 5 | Reason `agent_disabled` for `needs_human`, from the same states as `agent_gone`, when hand-made agents are turned off (section 8.3) |
 | 5.1, 7.2, 10 | **PR 2:** `poll_keys` is computed with the function of section 8.3, so a task that an agent cannot take is never among the 10 records of its poll. Acceptance: with 10 such tasks and one that fits, the first poll returns the one that fits. |
 | 5 | Reason `agent_gone` for `needs_human`, from `queued`, `running` and `waiting_approval` (new transition). The slot is released. |
-| 6.1 | The intervals of section 12.3. `403 AGENT_DORMANT` → resume, but after a poll with `state=no_session` stop polling until the tab is opened. `403 OWNER_NOT_ALLOWED` → wait 5 minutes. An agent that does not accept tasks: poll at start and once every 24 h while the tab is open, not at all while it is closed. Archived project: every 15 minutes. |
+| 6.1 | The intervals of section 12.3. `403 AGENT_DORMANT` → resume, but after a poll with `state=no_session` stop polling until the tab is opened. `403 OWNER_NOT_ALLOWED` → wait 5 minutes. An agent that does not accept tasks: poll at start and once every 24 h while the tab is open, not at all while it is closed. Archived project: every 15 minutes, except for an agent that polls less often anyway. |
 | 7.1 | The new error codes. `401` stays "stop this agent". |
 | 7.2, 12 | An agent with `accepts_tasks: false` gets no tasks and polls once a day. New display states "not accepting tasks" and "dormant". |
 | 7.2 | `last_active_at` in `agent_presence`, separate from the last poll. A poll with `state=no_session` does not change it (section 6.2). |
@@ -1072,17 +1110,17 @@ Each PR writes its tests first, works alone and can be deployed with the flag of
 
 | # | Scope | Depends on | Acceptance |
 |---|---|---|---|
-| E1 | `created_by`, `agent_keys` with the fallback for existing agents, **the present key replacement and revoke changed to section 5.2**, slug reservation and fallback slug, credential and code format, name cleaning (shared with projects.md), flag | P1 | Two creations with the same slug or the same key hash at the same time: one wins. An existing agent still works, and its first request adds its `agent_keys` document. **The old key never works again**, in each of these cases: adding the document and a replacement at the same moment, in both orders; the same with a revoke; the last release before E1 replaces or revokes the key, then E1 runs again. 小幫手 gets `agent-` and 8 characters. Two first requests of an existing agent at the same moment both succeed. `backfill-keys` stops and runs again, sets the mark only at zero, and works after the last release replaced a key. No slug is longer than 40 characters. Every `emm_` credential is refused by every existing endpoint. |
-| E2 | Requests, lookup, decision with the allowed projects, status, renewal, `GET /machines`, `GET /machine`, `PATCH /machines/{id}`, limits, events | E1, P4 | Each state and each code error. Each limit, also with two server instances. The server does not start with enrollment on and without the source address setting. A false `X-Forwarded-For` changes nothing. Too few entries: no shared counter, a warning, and the hub limit still holds. A repeated request gives the same code. Two decisions at once: one wins. Each row of 3.5. The replaced credential gets `CREDENTIAL_REPLACED`, also for a revoke. A change of the projects: only the owner, at least one, no change of expiry, limit or credential, one event. Two changes with the same version: the second gets `PROJECTS_CHANGED` and writes nothing. |
-| E3 | Registration with `project_id`, key replacement, places, limits of 5.1, machine and allowlist check in agent authentication, **permissions of 8.2 and the function of 8.3** with owner-only assignment and approval, `EMBER_HAND_MADE_AGENTS` | E2, P3 | Every row of the table in section 5 and of section 5.4. 60 registrations at once with limit 50 give exactly 50. The 101st new agent of a day and the 3,001st in total are refused. After the owner replaced a key, the machine cannot. **Replacing and revoking a registered agent through the present human endpoints creates no `agent_secrets`.** An owner outside the allowlist stops credential and agents. Each rule of 8.2 has a test that is refused, also an unassigned task, and a mention of a hand-made agent that a registered one writes. **No project:** an agent without one reads and writes nothing, and one with a project does not reach content without one, also when both have none. A repeated registration works after its project was removed from the machine. **Hand-made agents off:** each row of the first table about `off` in 8.3, each row of the start table in 14.4, and the old permissions after `on`. |
-| E4 | Revoke machine, retire, activity, dormant and resume, repair of the count, shorter agent list | E3, connector 1 | With 60 agents and a cleanup that fails after 10, all 60 keys are refused at once, and a second call completes. A place is given back only once. Each race of 6.3 in both orders. **An agent that only polls with `state=no_session` loses its place after 7 days, one with an open tab does not.** A dormant agent can only resume, retire and ask for `me`. It gets no place in an archived project, neither by resume nor by registration. Right after `AGENT_LIMIT`, a revoke frees a place and the next registration gets it. A count that is too high and one that is too low are both corrected. An expired credential can revoke. |
+| E1 | `created_by`, `agent_keys` with the fallback for existing agents, **the present key replacement and revoke changed to section 5.2**, slug reservation and fallback slug, credential and code format, name cleaning (from P1), flag with `on`, `paused` and `off` | P1 | Two creations with the same slug or the same key hash at the same time: one wins. An existing agent still works, and its first request adds its `agent_keys` document. **The old key never works again**, in each of these cases: adding the document and a replacement at the same moment, in both orders; the same with a revoke; the last release before E1 replaces or revokes the key, then E1 runs again. 小幫手 gets `agent-` and 8 characters. Two first requests of an existing agent at the same moment both succeed. `backfill-keys` stops and runs again, sets the mark only at zero, and works after the last release replaced a key. No slug is longer than 40 characters. Every `emm_` credential is refused by every existing endpoint. |
+| E2 | Requests, lookup, decision with the allowed projects, status, renewal, `GET /machines`, `GET /machine`, `PATCH /machines/{id}` with `projects_version`, `machine_ids` in `POST /projects` (projects.md section 12.2), limits, events | E1, P4 | Each state and each code error. Each limit, also with two server instances. The server does not start with enrollment `on` and without the source address setting. **`paused`:** each row of the table in 13 for machines. A request from before the pause cannot be approved during it, and an approval from before can be finished. A false `X-Forwarded-For` changes nothing. Too few entries: no shared counter, a warning, and the hub limit still holds. A repeated request gives the same code. Two decisions at once: one wins. Each row of 3.5. The replaced credential gets `CREDENTIAL_REPLACED`, also for a revoke. A change of the projects: only the owner, at least one, no change of expiry, limit or credential, one event. Two changes with the same version: the second gets `PROJECTS_CHANGED` and writes nothing. A dialog that was open when a new project was added to the machine gets the same. |
+| E3 | Registration with `project_id`, key replacement, places, limits of 5.1, machine and allowlist check in agent authentication, **permissions of 8.2 and the function of 8.3** with owner-only assignment and approval, `EMBER_HAND_MADE_AGENTS` | E2, P3 | Every row of the table in section 5 and of section 5.4. 60 registrations at once with limit 50 give exactly 50. The 101st new agent of a day and the 3,001st in total are refused. After the owner replaced a key, the machine cannot. **Replacing and revoking a registered agent through the present human endpoints creates no `agent_secrets`.** An owner outside the allowlist stops credential and agents. Each rule of 8.2 has a test that is refused, also an unassigned task, and a mention of a hand-made agent that a registered one writes. **No project:** an agent without one reads and writes nothing, and one with a project does not reach content without one, also when both have none. A repeated registration works after its project was removed from the machine. **Hand-made agents off:** each row of the first table about `off` in 8.3, each row of the start table in 14.4, also with `paused`, and the old permissions after `on`. **`paused`:** a new registration, a repeat, a key replacement and a dormant agent through registration are all refused and change nothing. A registered agent works, and a hand-made one stays refused with `off`. |
+| E4 | Revoke machine, retire, activity, dormant and resume, repair of the count, shorter agent list | E3, connector 1 | With 60 agents and a cleanup that fails after 10, all 60 keys are refused at once, and a second call completes. A place is given back only once. Each race of 6.3 in both orders. **An agent that only polls with `state=no_session` loses its place after 7 days, one with an open tab does not.** A dormant agent can only resume, retire and ask for `me`, also during `paused`. It gets no place in an archived project, neither by resume nor by registration. Right after `AGENT_LIMIT`, a revoke frees a place and the next registration gets it. A count that is too high and one that is too low are both corrected. An expired credential can revoke. |
 | E5 | `accepts_tasks` and dormant in the function of 8.3. `input_artifact_ids`. | E4 | Section 9.1 for direct assignment. A task for a revoked, dormant or not accepting agent is never written, also when both happen at once. `true` widens nothing. |
 | E6a | `ember-client` crate with HTTP, files, login, registration, resume, retire. The CLI commands of section 11, with `--project`. | E4 | Crash after each step of 11.3 for login and register. Two processes at once. No secret in stdout, stderr, logs, arguments or `--json`. File modes. Each row of 11.5: an agent that a person revoked is not registered again without a question, and a new machine does not overwrite the old credential, and an old agent can still be revoked. Existing CLI tests pass. |
 | E6b | `--accept-tasks`, daily poll, profiles with the task commands | E5, E6a, connector 6a | An agent of a profile takes and completes a task. `false` polls once a day, and not at all with a closed tab. |
-| E7 | Web UI, with the projects of a machine | E4, E5, P5a, design | Each artboard state, 390 and 1440 wide, keyboard and screen reader labels |
+| E7 | Web UI, with the projects of a machine | E4, E5, P5a, design | Each artboard state, also `paused` and `off`, 390 and 1440 wide, keyboard and screen reader labels |
 | E8 | Tasks of a revoked agent (section 10), reassign, `close-hand-made` (section 8.3) | E5, connector 2 | Each row of both tables, the notification, and a repeat after a failure. The command refuses to run with `on`, and a second run changes nothing. |
 | E9 | Mentions and daily limit. Trigger list in place of the owner checks. | E5, connector 5 | `not_accepting`, `dormant` and `owner_daily_limit` |
-| E10 | End-to-end scenario in the emulator, operations notes: the test of the source address (3.3), the settings and commands (14.4), hand-made agents off and on again (8.3), the rollback (14.6) | E1–E8, connector 2 and 6a | login → approve → register → assigned task → restart → revoke. **Must fail:** a registered agent claims an unassigned task; another user assigns, approves or retries its task; it reaches a task, thread or file of another project or without a project; its mention of any agent has an effect; with the setting `off`, a hand-made key works. |
+| E10 | End-to-end scenario in the emulator, operations notes: the test of the source address (3.3), the settings and commands (14.4), hand-made agents off and on again (8.3), the emergency stop with `paused` (14.4), the rollback (14.6) | E1–E8, connector 2 and 6a | login → approve → register → assigned task → restart → revoke. **Must fail:** a registered agent claims an unassigned task; another user assigns, approves or retries its task; it reaches a task, thread or file of another project or without a project; its mention of any agent has an effect; with the setting `off`, a hand-made key works, also while enrollment is `paused`; during `paused`, a machine is approved or an agent registered. |
 
 **The CLI does not have to wait for connector PR 6a.** Login and registration use none of the task endpoints. So E6a creates the `ember-client` crate, and connector PR 6a later adds poll and claim to it. E6a can start after E4, at the same time as connector PR 2. E6a and 6a change the same crate, so they run one after the other.
 
@@ -1094,7 +1132,7 @@ P1–P6 are the PRs of projects.md. There is no separate PR for projects here: t
 2. Connector 1
 3. P4 and E1
 4. E2, E3, E4, E5, and at the same time P5a, P5b
-5. Projects flag on, then the second run of the backfill and **P6**
+5. Projects flag on, **after E1**, because only its slug reservation makes agent slugs unique (projects.md section 6), and after P5b. Then the second run of the backfill and **P6**
 6. E6a and connector 2, then connector 6a, E6b, E7, E8, E10
 7. **Enrollment flag on**
 8. Connector 3, 4, 5 and E9
@@ -1117,7 +1155,7 @@ The approval and renewal screens have the project selection, and the machine car
 
 Times are shown as in issue [#44](https://github.com/chrischeng-c4/ember/issues/44): in the time zone of the browser, `17:58` today, `Dec 16 22:30` in the same year, with the year otherwise. The full time is in the title and for assistive technology.
 
-Each error code that a person can meet has a state: wrong, expired or used code, too many attempts, server busy, renewal, renewal of an expired, revoked or foreign machine, turned off, no machines, place limit, daily limit and total limit reached, expires soon, expired, clean-up not finished, owner without access, dormant, dormant with no free place, creating agents by hand turned off, an agent that is turned off, and projects that somebody else changed meanwhile.
+Each error code that a person can meet has a state: wrong, expired or used code, too many attempts, server busy, renewal, renewal of an expired, revoked or foreign machine, turned off, paused (on the page, while approving, in the machine list and on the machine), no machines, place limit, daily limit and total limit reached, expires soon, expired, clean-up not finished, owner without access, dormant, dormant with no free place, creating agents by hand turned off, an agent that is turned off, and projects that somebody else changed meanwhile.
 
 ### Test plan
 
