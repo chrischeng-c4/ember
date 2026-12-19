@@ -3,14 +3,14 @@ use chrono::{DateTime, Duration, Utc};
 use ember_domain::{
     AgentProfile, AgentSecret, AgentStatus, ApprovalDecision, ApprovalRequest, AskApprovalRequest,
     CheckpointTaskRequest, CompleteTaskRequest, DecideApprovalRequest, DeviceRegistration,
-    DomainError, FailTaskRequest, MemoryEntry, MemoryQuery, Message, Task, TaskStatus, Thread,
-    UpdateThreadRequest, can_claim_task, clamp_lease_secs, ensure_running_by, truncate_fcm_text,
-    validate_next_step, verify_hash_ct,
+    DomainError, FailTaskRequest, MemoryActor, MemoryEntry, MemoryQuery, Message, Task, TaskStatus,
+    Thread, UpdateThreadRequest, authorize_memory_delete, authorize_memory_put, can_claim_task,
+    clamp_lease_secs, ensure_running_by, truncate_fcm_text, validate_next_step, verify_hash_ct,
 };
 use firestore::errors::FirestoreError;
 use firestore::{
     FirestoreConsistencySelector, FirestoreDb, FirestoreDbOptions, FirestoreQueryCollection,
-    FirestoreQueryDirection,
+    FirestoreQueryDirection, FirestoreWritePrecondition,
 };
 use gcloud_sdk::{ExternalJwtFunctionSource, SecretValue, Token, TokenSourceType};
 
@@ -106,12 +106,114 @@ impl FirestoreRepository {
             .map_err(map_fs_err)
     }
 
+    /// One transaction of `put_memory`. The outer error is the store's, the inner
+    /// one is the access rule's, so that only the former is retried.
+    async fn try_put_memory(
+        &self,
+        actor: &MemoryActor,
+        entry: MemoryEntry,
+    ) -> Result<Result<MemoryEntry, DomainError>, DomainError> {
+        let mut tx = self.db.begin_transaction().await.map_err(map_fs_err)?;
+        let tx_db =
+            self.db
+                .clone_with_consistency_selector(FirestoreConsistencySelector::Transaction(
+                    tx.transaction_id().clone(),
+                ));
+
+        // Only a confirmed absence counts as new: any read error propagates.
+        let existing = tx_db
+            .fluent()
+            .select()
+            .by_id_in(COL_MEMORIES)
+            .obj::<MemoryEntry>()
+            .one(&entry.id)
+            .await
+            .map_err(map_fs_err)?;
+        let entry = match authorize_memory_put(actor, existing.as_ref(), entry) {
+            Ok(entry) => entry,
+            Err(denied) => {
+                let _ = tx.rollback().await;
+                return Ok(Err(denied));
+            }
+        };
+
+        self.db
+            .fluent()
+            .update()
+            .in_col(COL_MEMORIES)
+            .precondition(FirestoreWritePrecondition::Exists(existing.is_some()))
+            .document_id(&entry.id)
+            .object(&entry)
+            .add_to_transaction(&mut tx)
+            .map_err(map_fs_err)?;
+        tx.commit().await.map_err(map_fs_err)?;
+        Ok(Ok(entry))
+    }
+
+    async fn try_delete_memory(
+        &self,
+        actor: &MemoryActor,
+        memory_id: &str,
+    ) -> Result<Result<(), DomainError>, DomainError> {
+        let mut tx = self.db.begin_transaction().await.map_err(map_fs_err)?;
+        let tx_db =
+            self.db
+                .clone_with_consistency_selector(FirestoreConsistencySelector::Transaction(
+                    tx.transaction_id().clone(),
+                ));
+
+        let existing = tx_db
+            .fluent()
+            .select()
+            .by_id_in(COL_MEMORIES)
+            .obj::<MemoryEntry>()
+            .one(memory_id)
+            .await
+            .map_err(map_fs_err)?;
+        let allowed = existing
+            .ok_or_else(|| DomainError::NotFound(format!("memory {memory_id}")))
+            .and_then(|existing| authorize_memory_delete(actor, &existing));
+        if let Err(denied) = allowed {
+            let _ = tx.rollback().await;
+            return Ok(Err(denied));
+        }
+
+        self.db
+            .fluent()
+            .delete()
+            .from(COL_MEMORIES)
+            .document_id(memory_id)
+            .add_to_transaction(&mut tx)
+            .map_err(map_fs_err)?;
+        tx.commit().await.map_err(map_fs_err)?;
+        Ok(Ok(()))
+    }
+
     fn user_parent(&self, uid: &str) -> Result<String, DomainError> {
         self.db
             .parent_path(COL_USERS, uid)
             .map(Into::into)
             .map_err(map_fs_err)
     }
+}
+
+const CONTENTION_ATTEMPTS: u64 = 5;
+
+/// Reruns a transaction that lost to a concurrent one.
+async fn retry_contention<T, F, Fut>(mut attempt: F) -> Result<T, DomainError>
+where
+    F: FnMut() -> Fut,
+    Fut: Future<Output = Result<T, DomainError>>,
+{
+    for tried in 1..CONTENTION_ATTEMPTS {
+        match attempt().await {
+            Err(DomainError::Conflict(_)) => {
+                tokio::time::sleep(std::time::Duration::from_millis(20 * tried)).await;
+            }
+            outcome => return outcome,
+        }
+    }
+    attempt().await
 }
 
 fn map_fs_err(err: FirestoreError) -> DomainError {
@@ -1083,31 +1185,19 @@ impl Repository for FirestoreRepository {
     // Memories
     // -------------------------------------------------------------------------
 
-    async fn put_memory(&self, entry: MemoryEntry) -> Result<MemoryEntry, DomainError> {
-        self.db
-            .fluent()
-            .update()
-            .in_col(COL_MEMORIES)
-            .document_id(&entry.id)
-            .object(&entry)
-            .execute::<MemoryEntry>()
-            .await
-            .map_err(map_fs_err)
+    async fn put_memory(
+        &self,
+        actor: &MemoryActor,
+        entry: MemoryEntry,
+    ) -> Result<MemoryEntry, DomainError> {
+        retry_contention(|| self.try_put_memory(actor, entry.clone())).await?
     }
 
-    async fn get_memory(&self, memory_id: &str) -> Result<MemoryEntry, DomainError> {
-        self.db
-            .fluent()
-            .select()
-            .by_id_in(COL_MEMORIES)
-            .obj::<MemoryEntry>()
-            .one(memory_id)
-            .await
-            .map_err(map_fs_err)?
-            .ok_or_else(|| DomainError::NotFound(format!("memory {memory_id}")))
-    }
-
-    async fn query_memories(&self, query: &MemoryQuery) -> Result<Vec<MemoryEntry>, DomainError> {
+    async fn query_memories(
+        &self,
+        actor: &MemoryActor,
+        query: &MemoryQuery,
+    ) -> Result<Vec<MemoryEntry>, DomainError> {
         let entries: Vec<MemoryEntry> = self
             .db
             .fluent()
@@ -1117,20 +1207,11 @@ impl Repository for FirestoreRepository {
             .query()
             .await
             .map_err(map_fs_err)?;
-        Ok(filter_memories(entries, query))
+        Ok(filter_memories(entries, actor, query))
     }
 
-    async fn delete_memory(&self, memory_id: &str) -> Result<(), DomainError> {
-        // Ensure existence for consistent 404 semantics.
-        let _ = self.get_memory(memory_id).await?;
-        self.db
-            .fluent()
-            .delete()
-            .from(COL_MEMORIES)
-            .document_id(memory_id)
-            .execute()
-            .await
-            .map_err(map_fs_err)
+    async fn delete_memory(&self, actor: &MemoryActor, memory_id: &str) -> Result<(), DomainError> {
+        retry_contention(|| self.try_delete_memory(actor, memory_id)).await?
     }
 
     // -------------------------------------------------------------------------

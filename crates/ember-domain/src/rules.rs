@@ -3,7 +3,81 @@ use std::collections::HashSet;
 use chrono::{DateTime, Utc};
 
 use crate::error::DomainError;
-use crate::model::{Task, TaskStatus};
+use crate::model::{MemoryEntry, MemoryScope, Task, TaskStatus};
+
+/// Who is reading or changing memory entries.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum MemoryActor {
+    /// An allowlisted human.
+    Human,
+    /// An agent, by id.
+    Agent(String),
+}
+
+impl MemoryActor {
+    /// Whether the entry may be returned to this actor.
+    pub fn can_view(&self, entry: &MemoryEntry) -> bool {
+        match (self, &entry.scope) {
+            (Self::Human, _) | (Self::Agent(_), MemoryScope::Shared) => true,
+            (Self::Agent(id), MemoryScope::Agent(owner)) => id == owner,
+        }
+    }
+
+    /// Whether a visible entry may be updated or deleted by this actor.
+    fn can_change(&self, entry: &MemoryEntry) -> bool {
+        match (self, &entry.scope) {
+            (Self::Agent(id), MemoryScope::Shared) => *id == entry.created_by,
+            _ => self.can_view(entry),
+        }
+    }
+}
+
+const SHARED_NOT_YOURS: &str = "only its creator may change a shared memory";
+
+/// Decides a create or update and returns the entry to store.
+///
+/// `existing` is what is stored under the id of `entry`. Its creator and creation
+/// time are kept. Callers must read `existing` and write the result atomically.
+pub fn authorize_memory_put(
+    actor: &MemoryActor,
+    existing: Option<&MemoryEntry>,
+    mut entry: MemoryEntry,
+) -> Result<MemoryEntry, DomainError> {
+    if let MemoryActor::Agent(id) = actor
+        && let MemoryScope::Agent(owner) = &entry.scope
+        && id != owner
+    {
+        return Err(DomainError::Forbidden(
+            "agents may write only shared memories or their own".into(),
+        ));
+    }
+    if let Some(existing) = existing {
+        if !actor.can_view(existing) {
+            // Says nothing about what holds the id.
+            return Err(DomainError::Conflict("memory id is not available".into()));
+        }
+        if !actor.can_change(existing) {
+            return Err(DomainError::Forbidden(SHARED_NOT_YOURS.into()));
+        }
+        entry.created_by.clone_from(&existing.created_by);
+        entry.created_at = existing.created_at;
+    }
+    Ok(entry)
+}
+
+/// Decides a delete of `existing`. A hidden entry is reported as missing.
+pub fn authorize_memory_delete(
+    actor: &MemoryActor,
+    existing: &MemoryEntry,
+) -> Result<(), DomainError> {
+    if !actor.can_view(existing) {
+        return Err(DomainError::NotFound(format!("memory {}", existing.id)));
+    }
+    if !actor.can_change(existing) {
+        return Err(DomainError::Forbidden(SHARED_NOT_YOURS.into()));
+    }
+    Ok(())
+}
 
 /// Maximum message content size (in bytes) kept inline in Firestore before offloading to GCS.
 pub const INLINE_CONTENT_LIMIT_BYTES: usize = 200 * 1024;

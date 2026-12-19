@@ -2,8 +2,8 @@ use async_trait::async_trait;
 use chrono::{DateTime, Utc};
 use ember_domain::{
     AgentProfile, AgentSecret, AskApprovalRequest, CheckpointTaskRequest, CompleteTaskRequest,
-    DecideApprovalRequest, DeviceRegistration, DomainError, FailTaskRequest, MemoryEntry,
-    MemoryQuery, Message, Task, TaskStatus, Thread, UpdateThreadRequest,
+    DecideApprovalRequest, DeviceRegistration, DomainError, FailTaskRequest, MemoryActor,
+    MemoryEntry, MemoryQuery, Message, Task, TaskStatus, Thread, UpdateThreadRequest,
 };
 
 /// Persistence boundary for all Ember entities.
@@ -163,13 +163,23 @@ pub trait Repository: Send + Sync {
     // Memories
     // -------------------------------------------------------------------------
 
-    async fn put_memory(&self, entry: MemoryEntry) -> Result<MemoryEntry, DomainError>;
+    /// Creates or updates a memory entry if `actor` may, atomically with the read
+    /// of what is stored under its id. See [`ember_domain::authorize_memory_put`].
+    async fn put_memory(
+        &self,
+        actor: &MemoryActor,
+        entry: MemoryEntry,
+    ) -> Result<MemoryEntry, DomainError>;
 
-    async fn get_memory(&self, memory_id: &str) -> Result<MemoryEntry, DomainError>;
+    /// Lists the entries `actor` may view. `query.limit` applies after that filter.
+    async fn query_memories(
+        &self,
+        actor: &MemoryActor,
+        query: &MemoryQuery,
+    ) -> Result<Vec<MemoryEntry>, DomainError>;
 
-    async fn query_memories(&self, query: &MemoryQuery) -> Result<Vec<MemoryEntry>, DomainError>;
-
-    async fn delete_memory(&self, memory_id: &str) -> Result<(), DomainError>;
+    /// Deletes a memory entry if `actor` may, atomically with the read of it.
+    async fn delete_memory(&self, actor: &MemoryActor, memory_id: &str) -> Result<(), DomainError>;
 
     // -------------------------------------------------------------------------
     // Devices
@@ -214,6 +224,7 @@ pub(crate) fn apply_thread_update(
 /// Shared helper to filter and sort memory entries for [`Repository::query_memories`].
 pub(crate) fn filter_memories(
     entries: impl IntoIterator<Item = MemoryEntry>,
+    actor: &MemoryActor,
     query: &MemoryQuery,
 ) -> Vec<MemoryEntry> {
     let needle = query
@@ -232,6 +243,9 @@ pub(crate) fn filter_memories(
     let mut matched: Vec<MemoryEntry> = entries
         .into_iter()
         .filter(|entry| {
+            if !actor.can_view(entry) {
+                return false;
+            }
             if let Some(scope) = &query.scope
                 && &entry.scope != scope
             {
