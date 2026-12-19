@@ -1,3 +1,4 @@
+use std::collections::BTreeMap;
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -92,7 +93,26 @@ fn build_harness_on(
     data_dir: PathBuf,
 ) -> TestHarness {
     let allowed_uids = vec!["demo-user-a".to_owned(), "demo-user-b".to_owned()];
+    build_harness_allowing(
+        project_id,
+        repo,
+        artifacts,
+        data_dir,
+        allowed_uids,
+        Some("127.0.0.1:9099".to_owned()),
+    )
+}
 
+/// A harness with its own allowlist. `auth_emulator_host` is what the config reports;
+/// token verification always accepts emulator tokens.
+fn build_harness_allowing(
+    project_id: &str,
+    repo: Arc<dyn Repository>,
+    artifacts: Arc<dyn ArtifactStore>,
+    data_dir: PathBuf,
+    allowed_uids: Vec<String>,
+    auth_emulator_host: Option<String>,
+) -> TestHarness {
     let config = EmberRuntimeConfig {
         project_id: project_id.to_owned(),
         region: "asia-east1".to_owned(),
@@ -104,7 +124,7 @@ fn build_harness_on(
         app_check_site_key: None,
         firestore_emulator_host: None,
         firestore_database: "(default)".to_owned(),
-        firebase_auth_emulator_host: Some("127.0.0.1:9099".to_owned()),
+        firebase_auth_emulator_host: auth_emulator_host,
         port: 8080,
         firebase_api_key: "demo-api-key".to_owned(),
         firebase_auth_domain: "demo-ember.firebaseapp.com".to_owned(),
@@ -683,6 +703,154 @@ async fn full_task_dispatch_poll_double_claim_max_steps_approval_push_complete_a
     )
     .await;
     assert_eq!(status, StatusCode::NO_CONTENT);
+}
+
+/// Runs every API call that sends a push, on a thread that also has a participant
+/// who is not on the allowlist. Returns the sorted recipients of each event type.
+async fn push_recipients(h: &TestHarness) -> BTreeMap<String, Vec<String>> {
+    let agent = new_agent(h, "Notify Worker").await;
+    let (status, body) = send_json(
+        &h.app,
+        Method::POST,
+        "/api/v1/threads",
+        Some(&h.allowed_token),
+        Some(json!({ "title": "Recipients", "participants": ["demo-removed"] })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED);
+    let thread: Thread = parse_json(&body);
+    assert!(thread.participants.contains(&"demo-removed".to_owned()));
+
+    let agent_post = |path: String, body: Value| async move {
+        let (status, _) = send_json(
+            &h.app,
+            Method::POST,
+            &path,
+            Some(&agent.api_key),
+            Some(body),
+        )
+        .await;
+        assert!(status.is_success(), "{path}: {status}");
+    };
+    h.notifier.clear().await;
+
+    for outcome in ["complete", "fail"] {
+        let (status, body) = send_json(
+            &h.app,
+            Method::POST,
+            "/api/v1/tasks",
+            Some(&h.allowed_token),
+            Some(json!({ "thread_id": thread.id, "title": outcome })),
+        )
+        .await;
+        assert_eq!(status, StatusCode::CREATED);
+        let task: Task = parse_json(&body);
+        let base = format!("/api/v1/agent/tasks/{}", task.id);
+        agent_post.clone()(format!("{base}/claim"), json!({})).await;
+        if outcome == "complete" {
+            agent_post.clone()(
+                format!("{base}/ask-approval"),
+                json!({ "summary": "s", "action_type": "publish" }),
+            )
+            .await;
+            let (status, _) = send_json(
+                &h.app,
+                Method::POST,
+                &format!("/api/v1/tasks/{}/decide", task.id),
+                Some(&h.allowed_token),
+                Some(json!({ "approved": true })),
+            )
+            .await;
+            assert_eq!(status, StatusCode::OK);
+            agent_post.clone()(format!("{base}/claim"), json!({})).await;
+            agent_post.clone()(
+                format!("{base}/complete?post_to_thread=true"),
+                json!({ "result_summary": "done", "artifact_ids": [] }),
+            )
+            .await;
+        } else {
+            agent_post.clone()(format!("{base}/fail"), json!({ "error_msg": "boom" })).await;
+        }
+    }
+    agent_post.clone()(
+        format!("/api/v1/agent/threads/{}/messages", thread.id),
+        json!({ "content": "hello" }),
+    )
+    .await;
+
+    let mut by_event: BTreeMap<String, Vec<String>> = BTreeMap::new();
+    for (uid, event) in h.notifier.recorded().await {
+        by_event.entry(event.event_type).or_default().push(uid);
+    }
+    by_event.values_mut().for_each(|uids| uids.sort());
+    by_event
+}
+
+fn every_event_to(uids: &[&str]) -> BTreeMap<String, Vec<String>> {
+    [
+        "agent_message",
+        "task_completed",
+        "task_failed",
+        "task_waiting_approval",
+    ]
+    .into_iter()
+    .map(|event| {
+        let uids = uids.iter().map(|uid| (*uid).to_owned()).collect();
+        (event.to_owned(), uids)
+    })
+    .collect()
+}
+
+fn harness_without_allowlist(auth_emulator_host: Option<String>) -> TestHarness {
+    let data_dir = std::env::temp_dir().join(format!("ember-api-test-{}", Uuid::new_v4()));
+    build_harness_allowing(
+        "demo-ember",
+        Arc::new(InMemoryRepository::new()),
+        Arc::new(LocalArtifactStore::new(&data_dir)),
+        data_dir,
+        Vec::new(),
+        auth_emulator_host,
+    )
+}
+
+#[tokio::test]
+async fn push_goes_only_to_allowlisted_users() {
+    let h = build_harness();
+    assert_eq!(
+        push_recipients(&h).await,
+        every_event_to(&["demo-user-a", "demo-user-b"])
+    );
+}
+
+#[tokio::test]
+async fn emulator_without_an_allowlist_pushes_to_all_participants() {
+    let h = harness_without_allowlist(Some("127.0.0.1:9099".to_owned()));
+    assert_eq!(
+        push_recipients(&h).await,
+        every_event_to(&["demo-removed", "demo-user-a"])
+    );
+}
+
+#[tokio::test]
+async fn without_an_allowlist_outside_the_emulator_nobody_gets_push() {
+    let h = harness_without_allowlist(None);
+    assert_eq!(push_recipients(&h).await, BTreeMap::new());
+}
+
+#[tokio::test]
+async fn users_off_the_allowlist_cannot_register_or_delete_devices() {
+    let h = build_harness();
+    for (method, uri, body) in [
+        (
+            Method::POST,
+            "/api/v1/devices",
+            Some(json!({ "fcm_token": "t", "platform": "web_pwa" })),
+        ),
+        (Method::DELETE, "/api/v1/devices/any", None),
+    ] {
+        let (status, _) = send_json(&h.app, method, uri, Some(&h.disallowed_token), body).await;
+        assert_eq!(status, StatusCode::FORBIDDEN, "{uri}");
+    }
 }
 
 async fn upload(h: &TestHarness, filename: &str, content_type: &str, body: &[u8]) -> ArtifactMeta {
