@@ -369,18 +369,6 @@ async fn thread_message_offload_and_artifact_download_flow() {
     assert_eq!(status, StatusCode::OK);
     assert_eq!(downloaded, huge_content.as_bytes());
 
-    // Query ?token= fallback also works for browser <a href> downloads.
-    let (status, downloaded_q) = send_json(
-        &h.app,
-        Method::GET,
-        &format!("/api/v1/artifacts/{artifact_id}?token={}", h.allowed_token),
-        None,
-        None,
-    )
-    .await;
-    assert_eq!(status, StatusCode::OK);
-    assert_eq!(downloaded_q, huge_content.as_bytes());
-
     // Raw binary upload via POST /api/v1/artifacts.
     let upload_req = Request::builder()
         .method(Method::POST)
@@ -687,45 +675,35 @@ async fn upload(h: &TestHarness, filename: &str, content_type: &str, body: &[u8]
     parse_json(&bytes)
 }
 
-/// Downloads with the `Authorization` header and with `?token=`, asserting both
-/// responses are inert attachments with identical bytes. Returns `Content-Disposition`.
+/// Downloads with the `Authorization` header, asserting the response is an inert
+/// attachment with the expected bytes. Returns `Content-Disposition`.
 async fn assert_safe_download(h: &TestHarness, id: &str, expected: &[u8]) -> String {
-    let mut dispositions = Vec::new();
-    for (uri, bearer) in [
-        (format!("/api/v1/artifacts/{id}"), Some(&h.allowed_token)),
-        (
-            format!("/api/v1/artifacts/{id}?token={}", h.allowed_token),
-            None,
-        ),
-    ] {
-        let mut builder = Request::builder().method(Method::GET).uri(uri);
-        if let Some(tok) = bearer {
-            builder = builder.header(AUTHORIZATION, format!("Bearer {tok}"));
-        }
-        let req = builder.body(Body::empty()).expect("download request");
-        let resp = h.app.clone().oneshot(req).await.expect("download");
-        assert_eq!(resp.status(), StatusCode::OK);
-        let header = |name: &str| {
-            resp.headers()
-                .get(name)
-                .and_then(|v| v.to_str().ok())
-                .unwrap_or_default()
-                .to_owned()
-        };
-        assert_eq!(header("content-type"), "application/octet-stream");
-        assert_eq!(header("x-content-type-options"), "nosniff");
-        assert_eq!(
-            header("content-security-policy"),
-            "default-src 'none'; sandbox"
-        );
-        let disposition = header("content-disposition");
-        assert!(disposition.starts_with("attachment; "), "{disposition}");
-        dispositions.push(disposition);
-        let body = to_bytes(resp.into_body(), 1024 * 1024).await.unwrap();
-        assert_eq!(&body[..], expected);
-    }
-    assert_eq!(dispositions[0], dispositions[1]);
-    dispositions.swap_remove(0)
+    let req = Request::builder()
+        .method(Method::GET)
+        .uri(format!("/api/v1/artifacts/{id}"))
+        .header(AUTHORIZATION, format!("Bearer {}", h.allowed_token))
+        .body(Body::empty())
+        .expect("download request");
+    let resp = h.app.clone().oneshot(req).await.expect("download");
+    assert_eq!(resp.status(), StatusCode::OK);
+    let header = |name: &str| {
+        resp.headers()
+            .get(name)
+            .and_then(|v| v.to_str().ok())
+            .unwrap_or_default()
+            .to_owned()
+    };
+    assert_eq!(header("content-type"), "application/octet-stream");
+    assert_eq!(header("x-content-type-options"), "nosniff");
+    assert_eq!(
+        header("content-security-policy"),
+        "default-src 'none'; sandbox"
+    );
+    let disposition = header("content-disposition");
+    assert!(disposition.starts_with("attachment; "), "{disposition}");
+    let body = to_bytes(resp.into_body(), 1024 * 1024).await.unwrap();
+    assert_eq!(&body[..], expected);
+    disposition
 }
 
 #[tokio::test]
@@ -803,8 +781,37 @@ async fn artifact_download_rejects_missing_or_disallowed_callers() {
     let token = Some(h.disallowed_token.as_str());
     let (status, _) = send_json(&h.app, Method::GET, &uri, token, None).await;
     assert_eq!(status, StatusCode::FORBIDDEN);
+}
 
-    let uri = format!("{uri}?token={}", h.disallowed_token);
-    let (status, _) = send_json(&h.app, Method::GET, &uri, None, None).await;
-    assert_eq!(status, StatusCode::FORBIDDEN);
+#[tokio::test]
+async fn artifact_download_ignores_query_string_credentials() {
+    let h = build_harness();
+    let meta = upload(&h, "a.txt", "text/plain", b"a").await;
+    let (_, body) = send_json(
+        &h.app,
+        Method::POST,
+        "/api/v1/agents",
+        Some(&h.allowed_token),
+        Some(json!({ "name": "Downloader" })),
+    )
+    .await;
+    let agent: CreateAgentResponse = parse_json(&body);
+
+    for path in ["/api/v1/artifacts", "/api/artifacts"] {
+        for token in [&h.allowed_token, &h.disallowed_token, &agent.api_key] {
+            let uri = format!("{path}/{}?token={token}", meta.id);
+            let (status, _) = send_json(&h.app, Method::GET, &uri, None, None).await;
+            assert_eq!(status, StatusCode::UNAUTHORIZED, "{path}");
+        }
+        // The header still works, with or without a stray query string.
+        for uri in [
+            format!("{path}/{}", meta.id),
+            format!("{path}/{}?token=ignored", meta.id),
+        ] {
+            let (status, body) =
+                send_json(&h.app, Method::GET, &uri, Some(&agent.api_key), None).await;
+            assert_eq!(status, StatusCode::OK);
+            assert_eq!(body, b"a");
+        }
+    }
 }
