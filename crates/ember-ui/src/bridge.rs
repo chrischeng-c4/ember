@@ -7,7 +7,7 @@
 use std::fmt;
 use std::future::Future;
 
-use ember_domain::{ApiErrorBody, ClientConfig};
+use ember_domain::{ApiErrorBody, ArtifactMeta, ClientConfig};
 use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
 
@@ -353,6 +353,203 @@ pub fn user_agent() -> Option<String> {
     {
         None
     }
+}
+
+/// A key press as the composer needs it.
+#[derive(Debug, Clone, Default)]
+pub struct KeyPress {
+    pub key: String,
+    pub composing: bool,
+    pub code: u32,
+    pub shift: bool,
+}
+
+/// Reads a `keydown` event.
+pub fn key_press(event: &weave::Event) -> KeyPress {
+    #[cfg(target_arch = "wasm32")]
+    {
+        use wasm_bindgen::JsCast;
+        event
+            .raw()
+            .dyn_ref::<web_sys::KeyboardEvent>()
+            .map(|k| KeyPress {
+                key: k.key(),
+                composing: k.is_composing(),
+                code: k.key_code(),
+                shift: k.shift_key(),
+            })
+            .unwrap_or_default()
+    }
+    #[cfg(not(target_arch = "wasm32"))]
+    {
+        let _ = event;
+        KeyPress::default()
+    }
+}
+
+/// `selectionStart` of the textarea an event came from, in UTF-16 units.
+pub fn caret_of(event: &weave::Event) -> Option<usize> {
+    #[cfg(target_arch = "wasm32")]
+    {
+        use wasm_bindgen::JsCast;
+        let target = event.raw().target()?;
+        let area = target.dyn_ref::<web_sys::HtmlTextAreaElement>()?;
+        area.selection_start().ok()?.map(|n| n as usize)
+    }
+    #[cfg(not(target_arch = "wasm32"))]
+    {
+        let _ = event;
+        None
+    }
+}
+
+#[cfg(target_arch = "wasm32")]
+fn element(id: &str) -> Option<web_sys::HtmlElement> {
+    use wasm_bindgen::JsCast;
+    web_sys::window()?
+        .document()?
+        .get_element_by_id(id)?
+        .dyn_into()
+        .ok()
+}
+
+/// Focuses the element with this id (no effect while it is not displayed).
+pub fn focus(id: &str) {
+    #[cfg(target_arch = "wasm32")]
+    if let Some(el) = element(id) {
+        let _ = el.focus();
+    }
+    #[cfg(not(target_arch = "wasm32"))]
+    let _ = id;
+}
+
+/// Clicks the element with this id.
+pub fn click(id: &str) {
+    #[cfg(target_arch = "wasm32")]
+    if let Some(el) = element(id) {
+        el.click();
+    }
+    #[cfg(not(target_arch = "wasm32"))]
+    let _ = id;
+}
+
+/// Puts the focus back after the list that holds it is drawn again.
+pub fn keep_focus() {
+    #[cfg(target_arch = "wasm32")]
+    if let Some(active) = web_sys::window()
+        .and_then(|w| w.document())
+        .and_then(|d| d.active_element())
+    {
+        let id = active.id();
+        if !id.is_empty() {
+            spawn_local(async move { focus(&id) });
+        }
+    }
+}
+
+/// Replaces a textarea's text and caret without drawing it again.
+pub fn set_textarea(id: &str, value: &str, caret_utf16: usize) {
+    #[cfg(target_arch = "wasm32")]
+    {
+        use wasm_bindgen::JsCast;
+        if let Some(area) =
+            element(id).and_then(|el| el.dyn_into::<web_sys::HtmlTextAreaElement>().ok())
+        {
+            area.set_value(value);
+            let caret = u32::try_from(caret_utf16).unwrap_or(u32::MAX);
+            let _ = area.set_selection_range(caret, caret);
+        }
+    }
+    #[cfg(not(target_arch = "wasm32"))]
+    let _ = (id, value, caret_utf16);
+}
+
+/// A file taken from a file input; the bytes stay in the browser under `key`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PickedFile {
+    pub key: u64,
+    pub name: String,
+    pub size_bytes: u64,
+}
+
+#[cfg(target_arch = "wasm32")]
+thread_local! {
+    /// Each picked file and, while it uploads, the function that aborts it.
+    static FILES: std::cell::RefCell<
+        std::collections::HashMap<u64, (web_sys::File, Option<js_sys::Function>)>,
+    > = std::cell::RefCell::new(std::collections::HashMap::new());
+}
+
+/// Takes the files of `<input type="file">`, numbering them from `first_key`.
+pub fn take_files(input_id: &str, first_key: u64) -> Vec<PickedFile> {
+    #[cfg(target_arch = "wasm32")]
+    {
+        use wasm_bindgen::JsCast;
+        let Some(input) =
+            element(input_id).and_then(|el| el.dyn_into::<web_sys::HtmlInputElement>().ok())
+        else {
+            return Vec::new();
+        };
+        let Some(list) = input.files() else {
+            return Vec::new();
+        };
+        let picked = (0..list.length())
+            .filter_map(|i| list.get(i))
+            .zip(first_key..)
+            .map(|(file, key)| {
+                let picked = PickedFile {
+                    key,
+                    name: file.name(),
+                    size_bytes: file.size() as u64,
+                };
+                FILES.with(|f| f.borrow_mut().insert(key, (file, None)));
+                picked
+            })
+            .collect();
+        // So that the same file can be picked again.
+        input.set_value("");
+        picked
+    }
+    #[cfg(not(target_arch = "wasm32"))]
+    {
+        let _ = (input_id, first_key);
+        Vec::new()
+    }
+}
+
+/// Uploads a picked file to `POST /api/v1/artifacts`, reporting the percent sent.
+#[allow(clippy::unused_async)]
+pub async fn upload_file(
+    key: u64,
+    filename_header: &str,
+    on_progress: impl FnMut(u8) + 'static,
+) -> Result<ArtifactMeta, ApiError> {
+    #[cfg(target_arch = "wasm32")]
+    {
+        js::upload(key, filename_header, on_progress).await
+    }
+    #[cfg(not(target_arch = "wasm32"))]
+    {
+        let _ = (key, filename_header, on_progress);
+        Err(ApiError {
+            status: 0,
+            code: "NOT_IN_BROWSER".to_owned(),
+            message: "uploads run only in the browser".to_owned(),
+        })
+    }
+}
+
+/// Aborts the upload of a picked file and forgets it.
+pub fn drop_file(key: u64) {
+    #[cfg(target_arch = "wasm32")]
+    {
+        let removed = FILES.with(|f| f.borrow_mut().remove(&key));
+        if let Some((_, Some(abort))) = removed {
+            let _ = abort.call0(&wasm_bindgen::JsValue::NULL);
+        }
+    }
+    #[cfg(not(target_arch = "wasm32"))]
+    let _ = key;
 }
 
 /// Performs an authenticated JSON `GET` request to `ember-api`.
@@ -775,6 +972,53 @@ mod js {
         }
         let (status, response) = authed_fetch(method, path, headers, body).await?;
         Ok((status, response_text(&response).await?))
+    }
+
+    pub(super) async fn upload(
+        key: u64,
+        filename_header: &str,
+        mut on_progress: impl FnMut(u8) + 'static,
+    ) -> Result<super::ArtifactMeta, ApiError> {
+        let file = super::FILES
+            .with(|f| f.borrow().get(&key).map(|(file, _)| file.clone()))
+            .ok_or_else(|| net_err("the file is no longer available".to_owned()))?;
+        let bridge = get_bridge().ok_or_else(|| net_err("Firebase bridge not loaded".into()))?;
+        let progress = Closure::<dyn FnMut(f64)>::new(move |percent: f64| {
+            on_progress(percent.clamp(0.0, 100.0) as u8);
+        });
+        let upload = invoke(
+            &bridge,
+            "uploadArtifact",
+            &[
+                &file,
+                &JsValue::from_str(filename_header),
+                progress.as_ref(),
+            ],
+        )?;
+        let abort = get_fn(&upload, "abort");
+        super::FILES.with(|f| {
+            if let Some(entry) = f.borrow_mut().get_mut(&key) {
+                entry.1 = abort;
+            }
+        });
+        let done = Reflect::get(&upload, &JsValue::from_str("done")).map_err(js_err)?;
+        let reply = resolve(done).await?;
+        let status = Reflect::get(&reply, &JsValue::from_str("status"))
+            .ok()
+            .and_then(|s| s.as_f64())
+            .map_or(0, |s| s as u16);
+        let body = Reflect::get(&reply, &JsValue::from_str("body"))
+            .ok()
+            .and_then(|b| b.as_string())
+            .unwrap_or_default();
+        if !(200..300).contains(&status) {
+            return Err(super::parse_error_reply(status, &body));
+        }
+        serde_json::from_str(&body).map_err(|err| ApiError {
+            status,
+            code: "DECODE_ERROR".to_owned(),
+            message: format!("failed to parse response: {err}"),
+        })
     }
 
     pub(super) async fn download(path: &str, fallback_name: &str) -> Result<(), ApiError> {

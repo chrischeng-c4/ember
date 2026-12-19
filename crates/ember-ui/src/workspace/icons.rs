@@ -33,3 +33,10 @@ pub(super) const AGENTS: &str = "M8 8h8a3 3 0 0 1 3 3v5a3 3 0 0 1-3 3H8a3 3 0 0 
 a3 3 0 0 1 3-3zM12 4v4M9 13v1.5M15 13v1.5M3 12.5v2M21 12.5v2";
 pub(super) const MEMORIES: &str = "M6 4h10.5A1.5 1.5 0 0 1 18 5.5V20l-6-3.5L6 20zM9 8.5h6";
 pub(super) const CHEVRON: &str = "m6 9.5 6 6 6-6";
+pub(super) const REFRESH: &str = "M19.5 12a7.5 7.5 0 1 1-2.3-5.4M19.5 4.5v4h-4";
+pub(super) const BACK: &str = "m14.5 5-7 7 7 7M8 12h12";
+pub(super) const ATTACH: &str = "m20 11.5-8 8a5 5 0 0 1-7-7l8.5-8.5a3.3 3.3 0 0 1 4.7 4.7L9.5 17a1.7 1.7 \
+0 0 1-2.4-2.4l7.5-7.5";
+pub(super) const SEND: &str = "M4 12 20 4l-4 16-4.5-6zM11.5 14 20 4";
+pub(super) const CLOSE: &str = "m6 6 12 12M18 6 6 18";
+pub(super) const FILE: &str = "M7 3.5h6.5L18 8v12.5H7zM13.5 3.5V8H18";

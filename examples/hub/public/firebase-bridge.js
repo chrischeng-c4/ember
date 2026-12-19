@@ -304,6 +304,39 @@ async function getAppCheckToken() {
   return null;
 }
 
+// XMLHttpRequest, because `fetch` cannot report upload progress.
+function uploadArtifact(file, filenameHeader, onProgress) {
+  const xhr = new XMLHttpRequest();
+  let aborted = false;
+  const done = (async () => {
+    const token = await getIdToken();
+    const appCheck = await getAppCheckToken();
+    if (aborted) throw new Error("cancelled");
+    return new Promise((resolve, reject) => {
+      xhr.open("POST", "/api/v1/artifacts");
+      xhr.setRequestHeader("Accept", "application/json");
+      xhr.setRequestHeader("Content-Type", file.type || "application/octet-stream");
+      xhr.setRequestHeader("x-filename", filenameHeader);
+      if (token) xhr.setRequestHeader("Authorization", `Bearer ${token}`);
+      if (appCheck) xhr.setRequestHeader("x-firebase-appcheck", appCheck);
+      xhr.upload.onprogress = (ev) => {
+        if (ev.lengthComputable) onProgress(Math.round((ev.loaded / ev.total) * 100));
+      };
+      xhr.onload = () => resolve({ status: xhr.status, body: xhr.responseText });
+      xhr.onerror = () => reject(new Error("network error"));
+      xhr.onabort = () => reject(new Error("cancelled"));
+      xhr.send(file);
+    });
+  })();
+  return {
+    done,
+    abort: () => {
+      aborted = true;
+      xhr.abort();
+    },
+  };
+}
+
 function onAuthChange(callback) {
   if (typeof callback !== "function") {
     return () => {};
@@ -405,4 +438,5 @@ window.__emberFirebase = {
   onAuthChange,
   subscribeCollection,
   enablePush,
+  uploadArtifact,
 };

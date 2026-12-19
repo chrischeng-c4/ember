@@ -1,10 +1,11 @@
 //! State shared by every workspace screen.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 use ember_domain::{AgentProfile, ClientConfig, MemoryEntry, Message, Task, TaskStatus, Thread};
 use weave::{ReadSignal, WriteSignal, signal};
 
+use super::composer::Staged;
 use crate::bridge::AuthUser;
 
 /// Primary navigation tabs in the Ember workspace.
@@ -77,11 +78,30 @@ pub(super) struct WorkspaceState {
     pub(super) messages: SignalPair<Vec<Message>>,
     pub(super) new_thread_title: SignalPair<String>,
     pub(super) new_thread_nonce: SignalPair<u64>,
-    pub(super) composer_text: SignalPair<String>,
-    pub(super) composer_nonce: SignalPair<u64>,
+    /// Each thread's unsent text, by thread id.
+    pub(super) composer_texts: SignalPair<BTreeMap<String, String>>,
     pub(super) dispatch_as_task: SignalPair<bool>,
     pub(super) dispatch_max_steps: SignalPair<String>,
     pub(super) dispatch_agent_id: SignalPair<String>,
+
+    /// Phones show either the list or the conversation.
+    pub(super) conversation_open: SignalPair<bool>,
+    pub(super) threads_loaded: SignalPair<bool>,
+    /// The last load of the list failed.
+    pub(super) threads_failed: SignalPair<bool>,
+    /// The thread whose messages did not load the last time.
+    pub(super) messages_failed: SignalPair<Option<String>>,
+    /// The thread whose messages are in `messages`.
+    pub(super) messages_for: SignalPair<Option<String>>,
+    /// Threads with a message on its way.
+    pub(super) sending: SignalPair<BTreeSet<String>>,
+    pub(super) staged: SignalPair<Vec<Staged>>,
+    pub(super) next_staged_key: SignalPair<u64>,
+    /// Caret in the message field, as a UTF-16 offset.
+    pub(super) composer_caret: SignalPair<usize>,
+    pub(super) mention_index: SignalPair<usize>,
+    /// Start of the `@word` whose list was closed.
+    pub(super) mention_dismissed: SignalPair<Option<usize>>,
 
     // Tasks & approvals.
     pub(super) tasks: SignalPair<Vec<Task>>,
@@ -126,11 +146,22 @@ impl WorkspaceState {
             messages: signal(Vec::new()),
             new_thread_title: signal(String::new()),
             new_thread_nonce: signal(0),
-            composer_text: signal(String::new()),
-            composer_nonce: signal(0),
+            composer_texts: signal(BTreeMap::new()),
             dispatch_as_task: signal(false),
             dispatch_max_steps: signal("15".to_owned()),
             dispatch_agent_id: signal(String::new()),
+
+            conversation_open: signal(false),
+            threads_loaded: signal(false),
+            threads_failed: signal(false),
+            messages_failed: signal(None),
+            messages_for: signal(None),
+            sending: signal(BTreeSet::new()),
+            staged: signal(Vec::new()),
+            next_staged_key: signal(0),
+            composer_caret: signal(0),
+            mention_index: signal(0),
+            mention_dismissed: signal(None),
 
             tasks: signal(Vec::new()),
             task_filter: signal(TaskFilter::All),
