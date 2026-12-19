@@ -1,0 +1,358 @@
+use std::path::PathBuf;
+use std::sync::Arc;
+
+use ember_domain::{ClientConfig, DemoUser, DomainError};
+use serde::Deserialize;
+use tracing::info;
+
+use crate::artifacts::{ArtifactStore, GcsArtifactStore, LocalArtifactStore};
+use crate::auth::{AgentAuth, HumanAuth};
+use crate::firestore_repo::FirestoreRepository;
+use crate::memory_repo::InMemoryRepository;
+use crate::push::{FcmNotifier, PushNotifier, RecordingNotifier};
+use crate::repo::Repository;
+
+const DEFAULT_PROJECT_ID: &str = "demo-ember";
+const DEFAULT_REGION: &str = "asia-east1";
+const DEFAULT_LOCAL_DATA_DIR: &str = ".ember-data";
+const DEFAULT_PORT: u16 = 8080;
+
+/// Optional JSON file mounted at `EMBER_CONFIG_PATH` (e.g. `/etc/ember/config.json`).
+#[derive(Debug, Default, Deserialize)]
+struct FileConfigOverlay {
+    #[serde(default)]
+    project_id: Option<String>,
+    #[serde(default)]
+    firebase_project_id: Option<String>,
+    #[serde(default)]
+    firebase_api_key: Option<String>,
+    #[serde(default)]
+    firebase_auth_domain: Option<String>,
+    #[serde(default)]
+    firebase_storage_bucket: Option<String>,
+    #[serde(default)]
+    firebase_messaging_sender_id: Option<String>,
+    #[serde(default)]
+    firebase_app_id: Option<String>,
+    #[serde(default)]
+    vapid_key: Option<String>,
+    #[serde(default)]
+    app_check_project_number: Option<String>,
+    #[serde(default)]
+    app_check_site_key: Option<String>,
+    #[serde(default)]
+    artifact_bucket: Option<String>,
+    #[serde(default)]
+    allowed_uids: Option<Vec<String>>,
+    #[serde(default)]
+    demo_users: Option<Vec<DemoUser>>,
+}
+
+/// Runtime configuration loaded from environment variables and optional JSON config file.
+#[derive(Debug, Clone)]
+pub struct EmberRuntimeConfig {
+    pub project_id: String,
+    pub region: String,
+    pub allowed_uids: Vec<String>,
+    pub artifact_bucket: Option<String>,
+    pub local_data_dir: PathBuf,
+    pub config_path: Option<PathBuf>,
+    pub app_check_project_number: Option<String>,
+    pub app_check_site_key: Option<String>,
+    pub firestore_emulator_host: Option<String>,
+    pub firebase_auth_emulator_host: Option<String>,
+    pub port: u16,
+    pub firebase_api_key: String,
+    pub firebase_auth_domain: String,
+    pub firebase_storage_bucket: String,
+    pub firebase_messaging_sender_id: String,
+    pub firebase_app_id: String,
+    pub vapid_key: Option<String>,
+    pub demo_users: Vec<DemoUser>,
+    pub use_in_memory_repo: bool,
+}
+
+/// Assembled infrastructure dependencies ready to inject into the HTTP API layer.
+pub struct EmberInfra {
+    pub config: EmberRuntimeConfig,
+    pub repo: Arc<dyn Repository>,
+    pub artifacts: Arc<dyn ArtifactStore>,
+    pub push: Arc<dyn PushNotifier>,
+    pub human_auth: HumanAuth,
+    pub agent_auth: AgentAuth,
+    pub client_config: ClientConfig,
+}
+
+fn env_non_empty(key: &str) -> Option<String> {
+    std::env::var(key)
+        .ok()
+        .map(|v| v.trim().to_owned())
+        .filter(|v| !v.is_empty())
+}
+
+fn parse_csv_list(raw: &str) -> Vec<String> {
+    raw.split(',')
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_owned)
+        .collect()
+}
+
+fn format_emulator_url(host: &str) -> String {
+    if host.starts_with("http://") || host.starts_with("https://") {
+        host.to_owned()
+    } else {
+        format!("http://{host}")
+    }
+}
+
+impl EmberRuntimeConfig {
+    /// Loads configuration from environment variables, merging an optional JSON file
+    /// at `EMBER_CONFIG_PATH` when present.
+    pub fn from_env() -> Result<Self, DomainError> {
+        let config_path = env_non_empty("EMBER_CONFIG_PATH").map(PathBuf::from);
+        let overlay = match &config_path {
+            Some(path) if path.exists() => {
+                let raw = std::fs::read_to_string(path).map_err(|e| {
+                    DomainError::Internal(format!("read config {}: {e}", path.display()))
+                })?;
+                serde_json::from_str::<FileConfigOverlay>(&raw).map_err(|e| {
+                    DomainError::InvalidInput(format!("parse config {}: {e}", path.display()))
+                })?
+            }
+            _ => FileConfigOverlay::default(),
+        };
+
+        let project_id = env_non_empty("EMBER_PROJECT_ID")
+            .or_else(|| env_non_empty("FIREBASE_PROJECT_ID"))
+            .or(overlay.project_id)
+            .or(overlay.firebase_project_id)
+            .unwrap_or_else(|| DEFAULT_PROJECT_ID.to_owned());
+
+        let region = env_non_empty("EMBER_REGION").unwrap_or_else(|| DEFAULT_REGION.to_owned());
+
+        let allowed_uids = env_non_empty("EMBER_ALLOWED_UIDS")
+            .or_else(|| env_non_empty("ALLOWED_USER_UIDS"))
+            .map(|s| parse_csv_list(&s))
+            .or(overlay.allowed_uids)
+            .unwrap_or_default();
+
+        let artifact_bucket = env_non_empty("EMBER_ARTIFACT_BUCKET").or(overlay.artifact_bucket);
+
+        let local_data_dir = env_non_empty("EMBER_LOCAL_DATA_DIR")
+            .map(PathBuf::from)
+            .unwrap_or_else(|| PathBuf::from(DEFAULT_LOCAL_DATA_DIR));
+
+        let app_check_project_number =
+            env_non_empty("EMBER_APP_CHECK_PROJECT_NUMBER").or(overlay.app_check_project_number);
+        let app_check_site_key =
+            env_non_empty("EMBER_APP_CHECK_SITE_KEY").or(overlay.app_check_site_key);
+
+        let firestore_emulator_host = env_non_empty("FIRESTORE_EMULATOR_HOST");
+        let firebase_auth_emulator_host = env_non_empty("FIREBASE_AUTH_EMULATOR_HOST");
+
+        let port = env_non_empty("EMBER_PORT")
+            .or_else(|| env_non_empty("PORT"))
+            .and_then(|s| s.parse::<u16>().ok())
+            .unwrap_or(DEFAULT_PORT);
+
+        let firebase_api_key = env_non_empty("FIREBASE_API_KEY")
+            .or(overlay.firebase_api_key)
+            .unwrap_or_else(|| "demo-api-key".to_owned());
+        let firebase_auth_domain = env_non_empty("FIREBASE_AUTH_DOMAIN")
+            .or(overlay.firebase_auth_domain)
+            .unwrap_or_else(|| format!("{project_id}.firebaseapp.com"));
+        let firebase_storage_bucket = env_non_empty("FIREBASE_STORAGE_BUCKET")
+            .or(overlay.firebase_storage_bucket)
+            .unwrap_or_else(|| format!("{project_id}.appspot.com"));
+        let firebase_messaging_sender_id = env_non_empty("FIREBASE_MESSAGING_SENDER_ID")
+            .or(overlay.firebase_messaging_sender_id)
+            .unwrap_or_else(|| "000000000000".to_owned());
+        let firebase_app_id = env_non_empty("FIREBASE_APP_ID")
+            .or(overlay.firebase_app_id)
+            .unwrap_or_else(|| "1:000000000000:web:demo".to_owned());
+        let vapid_key = env_non_empty("FIREBASE_VAPID_KEY").or(overlay.vapid_key);
+
+        let demo_users = overlay.demo_users.unwrap_or_default();
+
+        let explicit_in_memory = env_non_empty("EMBER_IN_MEMORY")
+            .is_some_and(|v| matches!(v.to_ascii_lowercase().as_str(), "1" | "true" | "yes"));
+        let explicit_firestore = env_non_empty("EMBER_USE_FIRESTORE")
+            .is_some_and(|v| matches!(v.to_ascii_lowercase().as_str(), "1" | "true" | "yes"));
+        let running_on_cloud_run = env_non_empty("K_SERVICE").is_some();
+
+        let use_in_memory_repo = explicit_in_memory
+            || (!explicit_firestore && !running_on_cloud_run && firestore_emulator_host.is_none());
+
+        Ok(Self {
+            project_id,
+            region,
+            allowed_uids,
+            artifact_bucket,
+            local_data_dir,
+            config_path,
+            app_check_project_number,
+            app_check_site_key,
+            firestore_emulator_host,
+            firebase_auth_emulator_host,
+            port,
+            firebase_api_key,
+            firebase_auth_domain,
+            firebase_storage_bucket,
+            firebase_messaging_sender_id,
+            firebase_app_id,
+            vapid_key,
+            demo_users,
+            use_in_memory_repo,
+        })
+    }
+
+    /// Builds the browser-safe [`ClientConfig`] served by `/api/config`.
+    pub fn client_config(&self) -> ClientConfig {
+        ClientConfig {
+            firebase_api_key: self.firebase_api_key.clone(),
+            firebase_auth_domain: self.firebase_auth_domain.clone(),
+            firebase_project_id: self.project_id.clone(),
+            firebase_storage_bucket: self.firebase_storage_bucket.clone(),
+            firebase_messaging_sender_id: self.firebase_messaging_sender_id.clone(),
+            firebase_app_id: self.firebase_app_id.clone(),
+            vapid_key: self.vapid_key.clone(),
+            app_check_site_key: self.app_check_site_key.clone(),
+            auth_emulator_url: self
+                .firebase_auth_emulator_host
+                .as_deref()
+                .map(format_emulator_url),
+            firestore_emulator_host: self.firestore_emulator_host.clone(),
+            allowed_uids: self.allowed_uids.clone(),
+            demo_users: self.demo_users.clone(),
+        }
+    }
+
+    /// Assembles concrete `Repository`, `ArtifactStore`, `PushNotifier`, `HumanAuth`,
+    /// `AgentAuth`, and `ClientConfig` instances for this runtime configuration.
+    pub async fn build_infra(&self) -> Result<EmberInfra, DomainError> {
+        crate::install_crypto_provider();
+        let repo: Arc<dyn Repository> = if self.use_in_memory_repo {
+            info!("Using InMemoryRepository");
+            Arc::new(InMemoryRepository::new())
+        } else {
+            info!(
+                project_id = %self.project_id,
+                emulator = ?self.firestore_emulator_host,
+                "Connecting FirestoreRepository"
+            );
+            Arc::new(
+                FirestoreRepository::connect(
+                    self.project_id.clone(),
+                    self.firestore_emulator_host.as_deref(),
+                )
+                .await?,
+            )
+        };
+
+        let artifacts: Arc<dyn ArtifactStore> = match &self.artifact_bucket {
+            Some(bucket) => {
+                info!(%bucket, "Using GcsArtifactStore");
+                Arc::new(GcsArtifactStore::new(bucket.clone()))
+            }
+            None => {
+                info!(dir = %self.local_data_dir.display(), "Using LocalArtifactStore");
+                Arc::new(LocalArtifactStore::new(&self.local_data_dir))
+            }
+        };
+
+        let emulator_auth = self.firebase_auth_emulator_host.is_some();
+        let push: Arc<dyn PushNotifier> = if self.use_in_memory_repo || emulator_auth {
+            info!("Using RecordingNotifier");
+            Arc::new(RecordingNotifier::new())
+        } else {
+            info!(project_id = %self.project_id, "Using FcmNotifier");
+            Arc::new(FcmNotifier::new(self.project_id.clone(), Arc::clone(&repo)))
+        };
+
+        let human_auth =
+            HumanAuth::new(self.project_id.clone(), &self.allowed_uids, emulator_auth)?;
+        let agent_auth = AgentAuth::new();
+        let client_config = self.client_config();
+
+        Ok(EmberInfra {
+            config: self.clone(),
+            repo,
+            artifacts,
+            push,
+            human_auth,
+            agent_auth,
+            client_config,
+        })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn default_client_config_uses_project_id() {
+        let cfg = EmberRuntimeConfig {
+            project_id: "demo-ember".into(),
+            region: "asia-east1".into(),
+            allowed_uids: vec!["uid-1".into()],
+            artifact_bucket: None,
+            local_data_dir: PathBuf::from(".ember-data"),
+            config_path: None,
+            app_check_project_number: None,
+            app_check_site_key: None,
+            firestore_emulator_host: Some("127.0.0.1:8080".into()),
+            firebase_auth_emulator_host: Some("127.0.0.1:9099".into()),
+            port: 8080,
+            firebase_api_key: "key".into(),
+            firebase_auth_domain: "demo-ember.firebaseapp.com".into(),
+            firebase_storage_bucket: "demo-ember.appspot.com".into(),
+            firebase_messaging_sender_id: "123".into(),
+            firebase_app_id: "1:123:web:abc".into(),
+            vapid_key: None,
+            demo_users: Vec::new(),
+            use_in_memory_repo: true,
+        };
+
+        let client = cfg.client_config();
+        assert_eq!(client.firebase_project_id, "demo-ember");
+        assert_eq!(
+            client.auth_emulator_url.as_deref(),
+            Some("http://127.0.0.1:9099")
+        );
+        assert_eq!(
+            client.firestore_emulator_host.as_deref(),
+            Some("127.0.0.1:8080")
+        );
+    }
+
+    #[tokio::test]
+    async fn build_infra_assembles_in_memory_stack() {
+        let cfg = EmberRuntimeConfig {
+            project_id: "demo-ember".into(),
+            region: "asia-east1".into(),
+            allowed_uids: vec!["uid-1".into()],
+            artifact_bucket: None,
+            local_data_dir: std::env::temp_dir().join("ember-cfg-test"),
+            config_path: None,
+            app_check_project_number: None,
+            app_check_site_key: None,
+            firestore_emulator_host: None,
+            firebase_auth_emulator_host: Some("127.0.0.1:9099".into()),
+            port: 8080,
+            firebase_api_key: "key".into(),
+            firebase_auth_domain: "demo-ember.firebaseapp.com".into(),
+            firebase_storage_bucket: "demo-ember.appspot.com".into(),
+            firebase_messaging_sender_id: "123".into(),
+            firebase_app_id: "1:123:web:abc".into(),
+            vapid_key: None,
+            demo_users: Vec::new(),
+            use_in_memory_repo: true,
+        };
+
+        let infra = cfg.build_infra().await.expect("build infra");
+        assert_eq!(infra.client_config.firebase_project_id, "demo-ember");
+        assert!(infra.repo.list_agents().await.unwrap().is_empty());
+    }
+}

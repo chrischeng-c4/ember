@@ -1,0 +1,284 @@
+use async_trait::async_trait;
+use chrono::{DateTime, Utc};
+use ember_domain::{
+    AgentProfile, AgentSecret, AskApprovalRequest, CheckpointTaskRequest, CompleteTaskRequest,
+    DecideApprovalRequest, DeviceRegistration, DomainError, FailTaskRequest, MemoryEntry,
+    MemoryQuery, Message, Task, TaskStatus, Thread, UpdateThreadRequest,
+};
+
+/// Persistence boundary for all Ember entities.
+///
+/// Implementations must keep [`AgentProfile`] and [`AgentSecret`] strictly isolated:
+/// `AgentProfile` records must never store or expose `key_hash`.
+#[async_trait]
+pub trait Repository: Send + Sync {
+    // -------------------------------------------------------------------------
+    // Agents & Secrets
+    // -------------------------------------------------------------------------
+
+    async fn create_agent(
+        &self,
+        profile: AgentProfile,
+        secret: AgentSecret,
+    ) -> Result<AgentProfile, DomainError>;
+
+    async fn get_agent(&self, agent_id: &str) -> Result<AgentProfile, DomainError>;
+
+    async fn get_agent_by_slug(&self, slug: &str) -> Result<Option<AgentProfile>, DomainError>;
+
+    async fn list_agents(&self) -> Result<Vec<AgentProfile>, DomainError>;
+
+    async fn find_agent_by_key_hash(
+        &self,
+        key_hash: &str,
+    ) -> Result<Option<(AgentProfile, AgentSecret)>, DomainError>;
+
+    async fn rotate_agent_key(
+        &self,
+        agent_id: &str,
+        new_secret: AgentSecret,
+    ) -> Result<AgentProfile, DomainError>;
+
+    async fn revoke_agent(
+        &self,
+        agent_id: &str,
+        now: DateTime<Utc>,
+    ) -> Result<AgentProfile, DomainError>;
+
+    async fn touch_agent_poll(
+        &self,
+        agent_id: &str,
+        now: DateTime<Utc>,
+    ) -> Result<AgentProfile, DomainError>;
+
+    // -------------------------------------------------------------------------
+    // Threads & Messages
+    // -------------------------------------------------------------------------
+
+    async fn create_thread(&self, thread: Thread) -> Result<Thread, DomainError>;
+
+    async fn get_thread(&self, thread_id: &str) -> Result<Thread, DomainError>;
+
+    async fn list_threads(&self) -> Result<Vec<Thread>, DomainError>;
+
+    async fn update_thread(
+        &self,
+        thread_id: &str,
+        req: UpdateThreadRequest,
+        now: DateTime<Utc>,
+    ) -> Result<Thread, DomainError>;
+
+    async fn mark_thread_read(&self, thread_id: &str, uid: &str) -> Result<Thread, DomainError>;
+
+    async fn append_message(
+        &self,
+        msg: Message,
+        unread_uids: &[String],
+    ) -> Result<Message, DomainError>;
+
+    async fn list_messages(
+        &self,
+        thread_id: &str,
+        limit: usize,
+    ) -> Result<Vec<Message>, DomainError>;
+
+    async fn list_recent_mentions(
+        &self,
+        agent_slug: &str,
+        since: Option<DateTime<Utc>>,
+        limit: usize,
+    ) -> Result<Vec<Message>, DomainError>;
+
+    // -------------------------------------------------------------------------
+    // Tasks
+    // -------------------------------------------------------------------------
+
+    async fn create_task(&self, task: Task) -> Result<Task, DomainError>;
+
+    async fn get_task(&self, task_id: &str) -> Result<Task, DomainError>;
+
+    async fn list_tasks(
+        &self,
+        status: Option<TaskStatus>,
+        thread_id: Option<&str>,
+    ) -> Result<Vec<Task>, DomainError>;
+
+    async fn poll_claimable_tasks(
+        &self,
+        agent_id: &str,
+        now: DateTime<Utc>,
+    ) -> Result<Vec<Task>, DomainError>;
+
+    async fn claim_task(
+        &self,
+        task_id: &str,
+        agent_id: &str,
+        lease_secs: u64,
+        now: DateTime<Utc>,
+    ) -> Result<Task, DomainError>;
+
+    async fn checkpoint_task(
+        &self,
+        task_id: &str,
+        agent_id: &str,
+        req: CheckpointTaskRequest,
+        now: DateTime<Utc>,
+    ) -> Result<Task, DomainError>;
+
+    async fn request_task_approval(
+        &self,
+        task_id: &str,
+        agent_id: &str,
+        req: AskApprovalRequest,
+        now: DateTime<Utc>,
+    ) -> Result<Task, DomainError>;
+
+    async fn decide_task_approval(
+        &self,
+        task_id: &str,
+        decided_by: &str,
+        req: DecideApprovalRequest,
+        now: DateTime<Utc>,
+    ) -> Result<Task, DomainError>;
+
+    async fn complete_task(
+        &self,
+        task_id: &str,
+        agent_id: &str,
+        req: CompleteTaskRequest,
+        now: DateTime<Utc>,
+    ) -> Result<Task, DomainError>;
+
+    async fn fail_task(
+        &self,
+        task_id: &str,
+        agent_id: &str,
+        req: FailTaskRequest,
+        now: DateTime<Utc>,
+    ) -> Result<Task, DomainError>;
+
+    async fn cancel_task(&self, task_id: &str, now: DateTime<Utc>) -> Result<Task, DomainError>;
+
+    // -------------------------------------------------------------------------
+    // Memories
+    // -------------------------------------------------------------------------
+
+    async fn put_memory(&self, entry: MemoryEntry) -> Result<MemoryEntry, DomainError>;
+
+    async fn get_memory(&self, memory_id: &str) -> Result<MemoryEntry, DomainError>;
+
+    async fn query_memories(&self, query: &MemoryQuery) -> Result<Vec<MemoryEntry>, DomainError>;
+
+    async fn delete_memory(&self, memory_id: &str) -> Result<(), DomainError>;
+
+    // -------------------------------------------------------------------------
+    // Devices
+    // -------------------------------------------------------------------------
+
+    async fn upsert_device(
+        &self,
+        reg: DeviceRegistration,
+    ) -> Result<DeviceRegistration, DomainError>;
+
+    async fn list_devices_for_users(
+        &self,
+        uids: &[String],
+    ) -> Result<Vec<DeviceRegistration>, DomainError>;
+
+    async fn delete_device(&self, uid: &str, device_id: &str) -> Result<(), DomainError>;
+
+    async fn delete_device_by_token(&self, fcm_token: &str) -> Result<(), DomainError>;
+}
+
+/// Shared helper to apply [`UpdateThreadRequest`] onto a [`Thread`].
+pub(crate) fn apply_thread_update(
+    thread: &mut Thread,
+    req: UpdateThreadRequest,
+    now: DateTime<Utc>,
+) {
+    if let Some(title) = req.title {
+        thread.title = title;
+    }
+    if let Some(status) = req.status {
+        thread.status = status;
+    }
+    if let Some(active_agent_id) = req.active_agent_id {
+        thread.active_agent_id = Some(active_agent_id);
+    }
+    if let Some(participants) = req.participants {
+        thread.participants = participants;
+    }
+    thread.updated_at = now;
+}
+
+/// Shared helper to filter and sort memory entries for [`Repository::query_memories`].
+pub(crate) fn filter_memories(
+    entries: impl IntoIterator<Item = MemoryEntry>,
+    query: &MemoryQuery,
+) -> Vec<MemoryEntry> {
+    let needle = query
+        .q
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_ascii_lowercase);
+    let tag_filter = query
+        .tag
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_ascii_lowercase);
+
+    let mut matched: Vec<MemoryEntry> = entries
+        .into_iter()
+        .filter(|entry| {
+            if let Some(scope) = &query.scope
+                && &entry.scope != scope
+            {
+                return false;
+            }
+            if let Some(tag) = &tag_filter
+                && !entry.tags.iter().any(|t| t.to_ascii_lowercase() == *tag)
+            {
+                return false;
+            }
+            if let Some(q) = &needle {
+                let in_title = entry.title.to_ascii_lowercase().contains(q);
+                let in_summary = entry.summary.to_ascii_lowercase().contains(q);
+                let in_tags = entry
+                    .tags
+                    .iter()
+                    .any(|t| t.to_ascii_lowercase().contains(q));
+                if !(in_title || in_summary || in_tags) {
+                    return false;
+                }
+            }
+            true
+        })
+        .collect();
+
+    matched.sort_by_key(|a| std::cmp::Reverse(a.updated_at));
+
+    if let Some(limit) = query.limit {
+        matched.truncate(limit);
+    }
+    matched
+}
+
+/// Shared helper to determine whether a task is claimable by `agent_id` at `now`
+/// during polling (`Queued`, or `Running` with expired lease).
+pub(crate) fn is_poll_claimable(task: &Task, agent_id: &str, now: DateTime<Utc>) -> bool {
+    if let Some(assigned) = task.assigned_agent_id.as_deref()
+        && assigned != agent_id
+    {
+        return false;
+    }
+    match task.status {
+        TaskStatus::Queued => true,
+        TaskStatus::Running => task.lease_expires_at.is_some_and(|exp| exp <= now),
+        TaskStatus::WaitingApproval
+        | TaskStatus::Completed
+        | TaskStatus::Failed
+        | TaskStatus::Cancelled => false,
+    }
+}

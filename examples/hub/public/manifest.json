@@ -1,0 +1,17 @@
+{
+  "name": "Ember Hub",
+  "short_name": "Ember",
+  "description": "Private multi-agent collaboration workspace for threads, approvals, agents, and shared memories.",
+  "start_url": "/",
+  "display": "standalone",
+  "background_color": "#110e0c",
+  "theme_color": "#ea580c",
+  "icons": [
+    {
+      "src": "/icon.svg",
+      "sizes": "any",
+      "type": "image/svg+xml",
+      "purpose": "any maskable"
+    }
+  ]
+}

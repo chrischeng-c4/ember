@@ -1,0 +1,517 @@
+use std::collections::BTreeMap;
+use std::sync::Arc;
+
+use axum::Json;
+use axum::extract::{Path, Query, State};
+use axum::http::StatusCode;
+use chrono::Utc;
+use ember_domain::{
+    AgentProfile, AgentSecret, AgentStatus, ClientConfig, CreateAgentRequest, CreateAgentResponse,
+    CreateTaskRequest, CreateThreadRequest, DecideApprovalRequest, DeviceRegistration, DomainError,
+    Message, MessageRole, PostMessageRequest, RegisterDeviceRequest, RotateKeyResponse, Task,
+    TaskStatus, Thread, ThreadStatus, UpdateThreadRequest, clamp_max_steps, generate_api_key,
+    parse_mentions, slugify_agent_name, truncate_fcm_text,
+};
+use serde::Deserialize;
+use uuid::Uuid;
+
+use crate::auth::HumanUser;
+use crate::error::ApiError;
+use crate::state::AppState;
+
+const DEFAULT_MESSAGES_LIMIT: usize = 200;
+const MAX_MESSAGES_LIMIT: usize = 500;
+const DEFAULT_DISPATCH_TITLE_MAX_BYTES: usize = 120;
+
+/// Public `GET /config` handler returning browser-safe Firebase and emulator settings.
+pub async fn get_config(State(state): State<Arc<AppState>>) -> Json<ClientConfig> {
+    Json(state.client_config.clone())
+}
+
+// -----------------------------------------------------------------------------
+// Agents
+// -----------------------------------------------------------------------------
+
+pub async fn list_agents(
+    _user: HumanUser,
+    State(state): State<Arc<AppState>>,
+) -> Result<Json<Vec<AgentProfile>>, ApiError> {
+    let agents = state.repo.list_agents().await?;
+    Ok(Json(agents))
+}
+
+pub async fn create_agent(
+    _user: HumanUser,
+    State(state): State<Arc<AppState>>,
+    Json(req): Json<CreateAgentRequest>,
+) -> Result<(StatusCode, Json<CreateAgentResponse>), ApiError> {
+    let name = req.name.trim();
+    if name.is_empty() {
+        return Err(DomainError::InvalidInput("agent name must not be empty".into()).into());
+    }
+    let slug = slugify_agent_name(name);
+    if slug.is_empty() {
+        return Err(DomainError::InvalidInput(
+            "agent name must contain at least one alphanumeric character".into(),
+        )
+        .into());
+    }
+
+    let (raw_key, key_prefix, key_hash) = generate_api_key();
+    let now = Utc::now();
+    let id = Uuid::new_v4().to_string();
+
+    let profile = AgentProfile {
+        id: id.clone(),
+        name: name.to_owned(),
+        slug,
+        description: req.description,
+        capabilities: req.capabilities,
+        status: AgentStatus::Active,
+        key_prefix: key_prefix.clone(),
+        last_polled_at: None,
+        created_at: now,
+        updated_at: now,
+        revoked_at: None,
+    };
+    let secret = AgentSecret {
+        agent_id: id,
+        key_hash,
+        key_prefix,
+        created_at: now,
+        revoked_at: None,
+    };
+
+    let created = state.repo.create_agent(profile, secret).await?;
+    Ok((
+        StatusCode::CREATED,
+        Json(CreateAgentResponse {
+            agent: created,
+            api_key: raw_key,
+        }),
+    ))
+}
+
+pub async fn rotate_agent_key(
+    _user: HumanUser,
+    State(state): State<Arc<AppState>>,
+    Path(agent_id): Path<String>,
+) -> Result<Json<RotateKeyResponse>, ApiError> {
+    let (raw_key, key_prefix, key_hash) = generate_api_key();
+    let new_secret = AgentSecret {
+        agent_id: agent_id.clone(),
+        key_hash,
+        key_prefix,
+        created_at: Utc::now(),
+        revoked_at: None,
+    };
+    let agent = state.repo.rotate_agent_key(&agent_id, new_secret).await?;
+    Ok(Json(RotateKeyResponse {
+        agent,
+        api_key: raw_key,
+    }))
+}
+
+pub async fn revoke_agent(
+    _user: HumanUser,
+    State(state): State<Arc<AppState>>,
+    Path(agent_id): Path<String>,
+) -> Result<Json<AgentProfile>, ApiError> {
+    let agent = state.repo.revoke_agent(&agent_id, Utc::now()).await?;
+    Ok(Json(agent))
+}
+
+// -----------------------------------------------------------------------------
+// Threads & Messages
+// -----------------------------------------------------------------------------
+
+pub async fn list_threads(
+    _user: HumanUser,
+    State(state): State<Arc<AppState>>,
+) -> Result<Json<Vec<Thread>>, ApiError> {
+    let threads = state.repo.list_threads().await?;
+    Ok(Json(threads))
+}
+
+pub async fn create_thread(
+    user: HumanUser,
+    State(state): State<Arc<AppState>>,
+    Json(req): Json<CreateThreadRequest>,
+) -> Result<(StatusCode, Json<Thread>), ApiError> {
+    let title = req.title.trim();
+    if title.is_empty() {
+        return Err(DomainError::InvalidInput("thread title must not be empty".into()).into());
+    }
+
+    let mut participants = Vec::new();
+    for uid in req.participants {
+        let trimmed = uid.trim();
+        if !trimmed.is_empty() && !participants.iter().any(|p| p == trimmed) {
+            participants.push(trimmed.to_owned());
+        }
+    }
+    if !participants.iter().any(|p| p == user.uid()) {
+        participants.push(user.uid().to_owned());
+    }
+    for allowed in &state.config.allowed_uids {
+        if !participants.contains(allowed) {
+            participants.push(allowed.clone());
+        }
+    }
+
+    let now = Utc::now();
+    let thread = Thread {
+        id: Uuid::new_v4().to_string(),
+        title: title.to_owned(),
+        participants,
+        active_agent_id: req.active_agent_id,
+        status: ThreadStatus::Open,
+        last_message_at: None,
+        last_message_preview: None,
+        unread_by: BTreeMap::new(),
+        created_by: user.uid().to_owned(),
+        created_at: now,
+        updated_at: now,
+    };
+
+    let created = state.repo.create_thread(thread).await?;
+    Ok((StatusCode::CREATED, Json(created)))
+}
+
+pub async fn get_thread(
+    _user: HumanUser,
+    State(state): State<Arc<AppState>>,
+    Path(thread_id): Path<String>,
+) -> Result<Json<Thread>, ApiError> {
+    let thread = state.repo.get_thread(&thread_id).await?;
+    Ok(Json(thread))
+}
+
+pub async fn update_thread(
+    _user: HumanUser,
+    State(state): State<Arc<AppState>>,
+    Path(thread_id): Path<String>,
+    Json(req): Json<UpdateThreadRequest>,
+) -> Result<Json<Thread>, ApiError> {
+    let thread = state
+        .repo
+        .update_thread(&thread_id, req, Utc::now())
+        .await?;
+    Ok(Json(thread))
+}
+
+pub async fn mark_thread_read(
+    user: HumanUser,
+    State(state): State<Arc<AppState>>,
+    Path(thread_id): Path<String>,
+) -> Result<Json<Thread>, ApiError> {
+    let thread = state.repo.mark_thread_read(&thread_id, user.uid()).await?;
+    Ok(Json(thread))
+}
+
+#[derive(Debug, Default, Deserialize)]
+pub struct ListMessagesQuery {
+    #[serde(default)]
+    pub limit: Option<usize>,
+}
+
+pub async fn list_messages(
+    _user: HumanUser,
+    State(state): State<Arc<AppState>>,
+    Path(thread_id): Path<String>,
+    Query(query): Query<ListMessagesQuery>,
+) -> Result<Json<Vec<Message>>, ApiError> {
+    let limit = query
+        .limit
+        .unwrap_or(DEFAULT_MESSAGES_LIMIT)
+        .clamp(1, MAX_MESSAGES_LIMIT);
+    let messages = state.repo.list_messages(&thread_id, limit).await?;
+    Ok(Json(messages))
+}
+
+pub async fn post_human_message(
+    user: HumanUser,
+    State(state): State<Arc<AppState>>,
+    Path(thread_id): Path<String>,
+    Json(req): Json<PostMessageRequest>,
+) -> Result<(StatusCode, Json<Message>), ApiError> {
+    if req.content.trim().is_empty() && req.attachments.is_empty() {
+        return Err(
+            DomainError::InvalidInput("message content or attachments required".into()).into(),
+        );
+    }
+
+    let thread = state.repo.get_thread(&thread_id).await?;
+    let mentions = parse_mentions(&req.content);
+    let (content, content_offloaded, attachments) = state
+        .maybe_offload_message(&req.content, req.attachments, user.uid())
+        .await?;
+
+    let now = Utc::now();
+    let mut task_id = req.task_id;
+
+    if let Some(opts) = req.dispatch_task {
+        let mut assigned_agent_id = opts
+            .assigned_agent_id
+            .map(|s| s.trim().to_owned())
+            .filter(|s| !s.is_empty());
+
+        if assigned_agent_id.is_none() {
+            for slug in &mentions {
+                if let Some(agent) = state.repo.get_agent_by_slug(slug).await? {
+                    assigned_agent_id = Some(agent.id);
+                    break;
+                }
+            }
+        }
+
+        let title = opts
+            .title
+            .map(|s| s.trim().to_owned())
+            .filter(|s| !s.is_empty())
+            .unwrap_or_else(|| truncate_fcm_text(&req.content, DEFAULT_DISPATCH_TITLE_MAX_BYTES));
+
+        let task = Task {
+            id: Uuid::new_v4().to_string(),
+            thread_id: thread_id.clone(),
+            title,
+            description: content.clone(),
+            assigned_agent_id,
+            idempotency_key: opts.idempotency_key,
+            status: TaskStatus::Queued,
+            step_count: 0,
+            max_steps: clamp_max_steps(opts.max_steps),
+            checkpoint_state: None,
+            approval_request: None,
+            approval_decision: None,
+            claimed_by_agent_id: None,
+            lease_expires_at: None,
+            result_summary: None,
+            artifact_ids: Vec::new(),
+            error_msg: None,
+            created_by: user.uid().to_owned(),
+            created_at: now,
+            updated_at: now,
+        };
+        let created_task = state.repo.create_task(task).await?;
+        task_id = Some(created_task.id);
+    }
+
+    let msg = Message {
+        id: Uuid::new_v4().to_string(),
+        thread_id,
+        role: MessageRole::Human,
+        author_id: user.uid().to_owned(),
+        author_name: user.display_name(),
+        mentions,
+        content,
+        content_offloaded,
+        attachments,
+        task_id,
+        created_at: now,
+    };
+
+    let unread_uids: Vec<String> = thread
+        .participants
+        .into_iter()
+        .filter(|uid| uid != user.uid())
+        .collect();
+
+    let saved = state.repo.append_message(msg, &unread_uids).await?;
+    Ok((StatusCode::CREATED, Json(saved)))
+}
+
+// -----------------------------------------------------------------------------
+// Tasks
+// -----------------------------------------------------------------------------
+
+#[derive(Debug, Default, Deserialize)]
+pub struct ListTasksQuery {
+    #[serde(default)]
+    pub status: Option<String>,
+    #[serde(default)]
+    pub thread_id: Option<String>,
+}
+
+fn parse_task_status(raw: &str) -> Result<TaskStatus, DomainError> {
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "queued" => Ok(TaskStatus::Queued),
+        "running" => Ok(TaskStatus::Running),
+        "waiting_approval" => Ok(TaskStatus::WaitingApproval),
+        "completed" => Ok(TaskStatus::Completed),
+        "failed" => Ok(TaskStatus::Failed),
+        "cancelled" => Ok(TaskStatus::Cancelled),
+        other => Err(DomainError::InvalidInput(format!(
+            "unknown task status: {other}"
+        ))),
+    }
+}
+
+pub async fn list_tasks(
+    _user: HumanUser,
+    State(state): State<Arc<AppState>>,
+    Query(query): Query<ListTasksQuery>,
+) -> Result<Json<Vec<Task>>, ApiError> {
+    let status = match query
+        .status
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        Some(raw) => Some(parse_task_status(raw)?),
+        None => None,
+    };
+    let tasks = state
+        .repo
+        .list_tasks(status, query.thread_id.as_deref())
+        .await?;
+    Ok(Json(tasks))
+}
+
+pub async fn create_task(
+    user: HumanUser,
+    State(state): State<Arc<AppState>>,
+    Json(req): Json<CreateTaskRequest>,
+) -> Result<(StatusCode, Json<Task>), ApiError> {
+    let title = req.title.trim();
+    if title.is_empty() {
+        return Err(DomainError::InvalidInput("task title must not be empty".into()).into());
+    }
+    // Verify the parent thread exists before creating the task.
+    state.repo.get_thread(&req.thread_id).await?;
+
+    let now = Utc::now();
+    let task = Task {
+        id: Uuid::new_v4().to_string(),
+        thread_id: req.thread_id,
+        title: title.to_owned(),
+        description: req.description,
+        assigned_agent_id: req.assigned_agent_id,
+        idempotency_key: req.idempotency_key,
+        status: TaskStatus::Queued,
+        step_count: 0,
+        max_steps: clamp_max_steps(req.max_steps),
+        checkpoint_state: None,
+        approval_request: None,
+        approval_decision: None,
+        claimed_by_agent_id: None,
+        lease_expires_at: None,
+        result_summary: None,
+        artifact_ids: Vec::new(),
+        error_msg: None,
+        created_by: user.uid().to_owned(),
+        created_at: now,
+        updated_at: now,
+    };
+
+    let created = state.repo.create_task(task).await?;
+    Ok((StatusCode::CREATED, Json(created)))
+}
+
+pub async fn get_task(
+    _user: HumanUser,
+    State(state): State<Arc<AppState>>,
+    Path(task_id): Path<String>,
+) -> Result<Json<Task>, ApiError> {
+    let task = state.repo.get_task(&task_id).await?;
+    Ok(Json(task))
+}
+
+pub async fn decide_task(
+    user: HumanUser,
+    State(state): State<Arc<AppState>>,
+    Path(task_id): Path<String>,
+    Json(req): Json<DecideApprovalRequest>,
+) -> Result<Json<Task>, ApiError> {
+    let task = state
+        .repo
+        .decide_task_approval(&task_id, user.uid(), req, Utc::now())
+        .await?;
+    Ok(Json(task))
+}
+
+fn extract_optional_comment(body: Option<Json<serde_json::Value>>) -> Option<String> {
+    body.and_then(|Json(val)| {
+        val.get("comment")
+            .and_then(serde_json::Value::as_str)
+            .map(str::to_owned)
+    })
+}
+
+pub async fn approve_task(
+    user: HumanUser,
+    State(state): State<Arc<AppState>>,
+    Path(task_id): Path<String>,
+    body: Option<Json<serde_json::Value>>,
+) -> Result<Json<Task>, ApiError> {
+    let req = DecideApprovalRequest {
+        approved: true,
+        comment: extract_optional_comment(body),
+    };
+    let task = state
+        .repo
+        .decide_task_approval(&task_id, user.uid(), req, Utc::now())
+        .await?;
+    Ok(Json(task))
+}
+
+pub async fn reject_task(
+    user: HumanUser,
+    State(state): State<Arc<AppState>>,
+    Path(task_id): Path<String>,
+    body: Option<Json<serde_json::Value>>,
+) -> Result<Json<Task>, ApiError> {
+    let req = DecideApprovalRequest {
+        approved: false,
+        comment: extract_optional_comment(body),
+    };
+    let task = state
+        .repo
+        .decide_task_approval(&task_id, user.uid(), req, Utc::now())
+        .await?;
+    Ok(Json(task))
+}
+
+pub async fn cancel_task(
+    _user: HumanUser,
+    State(state): State<Arc<AppState>>,
+    Path(task_id): Path<String>,
+) -> Result<Json<Task>, ApiError> {
+    let task = state.repo.cancel_task(&task_id, Utc::now()).await?;
+    Ok(Json(task))
+}
+
+// -----------------------------------------------------------------------------
+// Devices
+// -----------------------------------------------------------------------------
+
+pub async fn register_device(
+    user: HumanUser,
+    State(state): State<Arc<AppState>>,
+    Json(req): Json<RegisterDeviceRequest>,
+) -> Result<(StatusCode, Json<DeviceRegistration>), ApiError> {
+    let token = req.fcm_token.trim();
+    if token.is_empty() {
+        return Err(DomainError::InvalidInput("fcm_token must not be empty".into()).into());
+    }
+
+    let reg = DeviceRegistration {
+        id: Uuid::new_v4().to_string(),
+        uid: user.uid().to_owned(),
+        fcm_token: token.to_owned(),
+        platform: req.platform,
+        user_agent: req.user_agent,
+        last_seen_at: Utc::now(),
+    };
+    let saved = state.repo.upsert_device(reg).await?;
+    Ok((StatusCode::CREATED, Json(saved)))
+}
+
+pub async fn delete_device(
+    user: HumanUser,
+    State(state): State<Arc<AppState>>,
+    Path(device_id): Path<String>,
+) -> Result<StatusCode, ApiError> {
+    state.repo.delete_device(user.uid(), &device_id).await?;
+    Ok(StatusCode::NO_CONTENT)
+}

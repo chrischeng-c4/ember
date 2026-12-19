@@ -1,0 +1,26 @@
+[package]
+name = "ember-infra"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]
+async-trait.workspace = true
+base64 = "0.23"
+chrono.workspace = true
+ember-domain.workspace = true
+firestore = "0.47"
+gcloud-sdk = { version = "0.28", default-features = false }
+reqwest.workspace = true
+rustls = { version = "0.23", default-features = false, features = ["aws-lc-rs"] }
+serde.workspace = true
+serde_json.workspace = true
+sha2.workspace = true
+thiserror.workspace = true
+tokio.workspace = true
+tracing.workspace = true
+uuid.workspace = true
+weave-firebase = { workspace = true, features = ["ssr"] }

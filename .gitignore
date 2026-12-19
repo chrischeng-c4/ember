@@ -1,0 +1,11 @@
+/target/
+target/
+.ember-data/
+*.log
+.DS_Store
+.terraform/
+.terraform.lock.hcl
+*.tfstate
+*.tfstate.*
+*.tfvars
+pkg/

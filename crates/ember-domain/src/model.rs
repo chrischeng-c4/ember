@@ -1,0 +1,547 @@
+use std::collections::BTreeMap;
+
+use chrono::{DateTime, Utc};
+use serde::{Deserialize, Serialize};
+
+use crate::error::DomainError;
+
+/// Lifecycle status of a registered agent.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum AgentStatus {
+    Active,
+    Revoked,
+}
+
+/// Publicly visible agent metadata. Never includes `key_hash`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AgentProfile {
+    pub id: String,
+    pub name: String,
+    pub slug: String,
+    #[serde(default)]
+    pub description: String,
+    #[serde(default)]
+    pub capabilities: Vec<String>,
+    pub status: AgentStatus,
+    pub key_prefix: String,
+    #[serde(default)]
+    pub last_polled_at: Option<DateTime<Utc>>,
+    pub created_at: DateTime<Utc>,
+    pub updated_at: DateTime<Utc>,
+    #[serde(default)]
+    pub revoked_at: Option<DateTime<Utc>>,
+}
+
+/// Private server-side credential record stored separately from `AgentProfile`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AgentSecret {
+    pub agent_id: String,
+    pub key_hash: String,
+    pub key_prefix: String,
+    pub created_at: DateTime<Utc>,
+    #[serde(default)]
+    pub revoked_at: Option<DateTime<Utc>>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CreateAgentRequest {
+    pub name: String,
+    #[serde(default)]
+    pub description: String,
+    #[serde(default)]
+    pub capabilities: Vec<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CreateAgentResponse {
+    pub agent: AgentProfile,
+    pub api_key: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RotateKeyResponse {
+    pub agent: AgentProfile,
+    pub api_key: String,
+}
+
+/// Status of a conversation thread.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ThreadStatus {
+    Open,
+    Archived,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Thread {
+    pub id: String,
+    pub title: String,
+    #[serde(default)]
+    pub participants: Vec<String>,
+    #[serde(default)]
+    pub active_agent_id: Option<String>,
+    pub status: ThreadStatus,
+    #[serde(default)]
+    pub last_message_at: Option<DateTime<Utc>>,
+    #[serde(default)]
+    pub last_message_preview: Option<String>,
+    #[serde(default)]
+    pub unread_by: BTreeMap<String, bool>,
+    pub created_by: String,
+    pub created_at: DateTime<Utc>,
+    pub updated_at: DateTime<Utc>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CreateThreadRequest {
+    pub title: String,
+    #[serde(default)]
+    pub participants: Vec<String>,
+    #[serde(default)]
+    pub active_agent_id: Option<String>,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct UpdateThreadRequest {
+    #[serde(default)]
+    pub title: Option<String>,
+    #[serde(default)]
+    pub status: Option<ThreadStatus>,
+    #[serde(default)]
+    pub active_agent_id: Option<String>,
+    #[serde(default)]
+    pub participants: Option<Vec<String>>,
+}
+
+/// Author role for a thread message.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum MessageRole {
+    Human,
+    Agent,
+    System,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AttachmentRef {
+    pub artifact_id: String,
+    pub filename: String,
+    pub content_type: String,
+    pub size_bytes: u64,
+    #[serde(default)]
+    pub gcs_uri: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Message {
+    pub id: String,
+    pub thread_id: String,
+    pub role: MessageRole,
+    pub author_id: String,
+    pub author_name: String,
+    #[serde(default)]
+    pub mentions: Vec<String>,
+    pub content: String,
+    #[serde(default)]
+    pub content_offloaded: bool,
+    #[serde(default)]
+    pub attachments: Vec<AttachmentRef>,
+    #[serde(default)]
+    pub task_id: Option<String>,
+    pub created_at: DateTime<Utc>,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DispatchTaskOptions {
+    #[serde(default)]
+    pub title: Option<String>,
+    #[serde(default)]
+    pub assigned_agent_id: Option<String>,
+    #[serde(default)]
+    pub max_steps: Option<u32>,
+    #[serde(default)]
+    pub idempotency_key: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PostMessageRequest {
+    pub content: String,
+    #[serde(default)]
+    pub attachments: Vec<AttachmentRef>,
+    #[serde(default)]
+    pub task_id: Option<String>,
+    #[serde(default)]
+    pub dispatch_task: Option<DispatchTaskOptions>,
+}
+
+/// Execution state of a durable task.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum TaskStatus {
+    Queued,
+    Running,
+    WaitingApproval,
+    Completed,
+    Failed,
+    Cancelled,
+}
+
+impl TaskStatus {
+    /// Returns `true` if no further execution transitions are permitted.
+    pub fn is_terminal(self) -> bool {
+        matches!(self, Self::Completed | Self::Failed | Self::Cancelled)
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct ApprovalRequest {
+    pub summary: String,
+    pub action_type: String,
+    #[serde(default)]
+    pub payload: Option<serde_json::Value>,
+    pub requested_at: DateTime<Utc>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ApprovalDecision {
+    pub approved: bool,
+    pub decided_by: String,
+    #[serde(default)]
+    pub comment: Option<String>,
+    pub decided_at: DateTime<Utc>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct Task {
+    pub id: String,
+    pub thread_id: String,
+    pub title: String,
+    #[serde(default)]
+    pub description: String,
+    #[serde(default)]
+    pub assigned_agent_id: Option<String>,
+    #[serde(default)]
+    pub idempotency_key: Option<String>,
+    pub status: TaskStatus,
+    #[serde(default)]
+    pub step_count: u32,
+    pub max_steps: u32,
+    #[serde(default)]
+    pub checkpoint_state: Option<serde_json::Value>,
+    #[serde(default)]
+    pub approval_request: Option<ApprovalRequest>,
+    #[serde(default)]
+    pub approval_decision: Option<ApprovalDecision>,
+    #[serde(default)]
+    pub claimed_by_agent_id: Option<String>,
+    #[serde(default)]
+    pub lease_expires_at: Option<DateTime<Utc>>,
+    #[serde(default)]
+    pub result_summary: Option<String>,
+    #[serde(default)]
+    pub artifact_ids: Vec<String>,
+    #[serde(default)]
+    pub error_msg: Option<String>,
+    pub created_by: String,
+    pub created_at: DateTime<Utc>,
+    pub updated_at: DateTime<Utc>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CreateTaskRequest {
+    pub thread_id: String,
+    pub title: String,
+    #[serde(default)]
+    pub description: String,
+    #[serde(default)]
+    pub assigned_agent_id: Option<String>,
+    #[serde(default)]
+    pub max_steps: Option<u32>,
+    #[serde(default)]
+    pub idempotency_key: Option<String>,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ClaimTaskRequest {
+    #[serde(default)]
+    pub lease_secs: Option<u64>,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+pub struct CheckpointTaskRequest {
+    #[serde(default)]
+    pub checkpoint_state: Option<serde_json::Value>,
+    #[serde(default)]
+    pub progress_message: Option<String>,
+    #[serde(default)]
+    pub lease_secs: Option<u64>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct AskApprovalRequest {
+    pub summary: String,
+    pub action_type: String,
+    #[serde(default)]
+    pub payload: Option<serde_json::Value>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DecideApprovalRequest {
+    pub approved: bool,
+    #[serde(default)]
+    pub comment: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CompleteTaskRequest {
+    pub result_summary: String,
+    #[serde(default)]
+    pub artifact_ids: Vec<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct FailTaskRequest {
+    pub error_msg: String,
+}
+
+/// Visibility scope of a long-term memory entry.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum MemoryScope {
+    Shared,
+    Agent(String),
+}
+
+impl MemoryScope {
+    /// Serializes the scope to a canonical index key (`"shared"` or `"agent:<id>"`).
+    pub fn as_scope_key(&self) -> String {
+        match self {
+            Self::Shared => "shared".to_owned(),
+            Self::Agent(id) => format!("agent:{id}"),
+        }
+    }
+
+    /// Parses a canonical index key produced by [`Self::as_scope_key`].
+    pub fn from_scope_key(key: &str) -> Result<Self, DomainError> {
+        if key == "shared" {
+            return Ok(Self::Shared);
+        }
+        if let Some(agent_id) = key.strip_prefix("agent:")
+            && !agent_id.is_empty()
+        {
+            return Ok(Self::Agent(agent_id.to_owned()));
+        }
+        Err(DomainError::InvalidInput(format!(
+            "invalid memory scope key: {key}"
+        )))
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct MemoryEntry {
+    pub id: String,
+    pub scope: MemoryScope,
+    pub title: String,
+    pub summary: String,
+    #[serde(default)]
+    pub tags: Vec<String>,
+    #[serde(default)]
+    pub source_thread_id: Option<String>,
+    #[serde(default)]
+    pub embedding: Option<Vec<f32>>,
+    pub created_by: String,
+    pub created_at: DateTime<Utc>,
+    pub updated_at: DateTime<Utc>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct PutMemoryRequest {
+    #[serde(default)]
+    pub id: Option<String>,
+    pub scope: MemoryScope,
+    pub title: String,
+    pub summary: String,
+    #[serde(default)]
+    pub tags: Vec<String>,
+    #[serde(default)]
+    pub source_thread_id: Option<String>,
+    #[serde(default)]
+    pub embedding: Option<Vec<f32>>,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct MemoryQuery {
+    #[serde(default)]
+    pub scope: Option<MemoryScope>,
+    #[serde(default)]
+    pub q: Option<String>,
+    #[serde(default)]
+    pub tag: Option<String>,
+    #[serde(default)]
+    pub limit: Option<usize>,
+}
+
+/// Push notification client platform.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum DevicePlatform {
+    WebPwa,
+    Ios,
+    Android,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DeviceRegistration {
+    pub id: String,
+    pub uid: String,
+    pub fcm_token: String,
+    pub platform: DevicePlatform,
+    #[serde(default)]
+    pub user_agent: Option<String>,
+    pub last_seen_at: DateTime<Utc>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RegisterDeviceRequest {
+    pub fcm_token: String,
+    pub platform: DevicePlatform,
+    #[serde(default)]
+    pub user_agent: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct PollResponse {
+    pub agent: AgentProfile,
+    #[serde(default)]
+    pub tasks: Vec<Task>,
+    #[serde(default)]
+    pub unread_mentions: Vec<Message>,
+    pub server_time: DateTime<Utc>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DemoUser {
+    pub uid: String,
+    pub email: String,
+    pub display_name: String,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ClientConfig {
+    pub firebase_api_key: String,
+    pub firebase_auth_domain: String,
+    pub firebase_project_id: String,
+    pub firebase_storage_bucket: String,
+    pub firebase_messaging_sender_id: String,
+    pub firebase_app_id: String,
+    #[serde(default)]
+    pub vapid_key: Option<String>,
+    #[serde(default)]
+    pub app_check_site_key: Option<String>,
+    #[serde(default)]
+    pub auth_emulator_url: Option<String>,
+    #[serde(default)]
+    pub firestore_emulator_host: Option<String>,
+    #[serde(default)]
+    pub allowed_uids: Vec<String>,
+    #[serde(default)]
+    pub demo_users: Vec<DemoUser>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ArtifactMeta {
+    pub id: String,
+    pub filename: String,
+    pub content_type: String,
+    pub size_bytes: u64,
+    #[serde(default)]
+    pub gcs_uri: Option<String>,
+    pub created_by: String,
+    pub created_at: DateTime<Utc>,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn agent_profile_serialization_never_contains_key_hash() {
+        let now = Utc::now();
+        let profile = AgentProfile {
+            id: "agent-1".into(),
+            name: "Research Bot".into(),
+            slug: "research-bot".into(),
+            description: "Finds papers".into(),
+            capabilities: vec!["search".into()],
+            status: AgentStatus::Active,
+            key_prefix: "emb_12345678".into(),
+            last_polled_at: None,
+            created_at: now,
+            updated_at: now,
+            revoked_at: None,
+        };
+
+        let json = serde_json::to_string(&profile).expect("serialize AgentProfile");
+        assert!(!json.contains("key_hash"));
+
+        let roundtrip: AgentProfile =
+            serde_json::from_str(&json).expect("deserialize AgentProfile");
+        assert_eq!(roundtrip, profile);
+    }
+
+    #[test]
+    fn memory_scope_key_roundtrip() {
+        assert_eq!(MemoryScope::Shared.as_scope_key(), "shared");
+        assert_eq!(
+            MemoryScope::from_scope_key("shared").unwrap(),
+            MemoryScope::Shared
+        );
+
+        let agent_scope = MemoryScope::Agent("agent-42".into());
+        assert_eq!(agent_scope.as_scope_key(), "agent:agent-42");
+        assert_eq!(
+            MemoryScope::from_scope_key("agent:agent-42").unwrap(),
+            agent_scope
+        );
+
+        assert!(MemoryScope::from_scope_key("agent:").is_err());
+        assert!(MemoryScope::from_scope_key("unknown").is_err());
+    }
+
+    #[test]
+    fn task_status_terminal_flags() {
+        assert!(!TaskStatus::Queued.is_terminal());
+        assert!(!TaskStatus::Running.is_terminal());
+        assert!(!TaskStatus::WaitingApproval.is_terminal());
+        assert!(TaskStatus::Completed.is_terminal());
+        assert!(TaskStatus::Failed.is_terminal());
+        assert!(TaskStatus::Cancelled.is_terminal());
+    }
+
+    #[test]
+    fn client_config_and_poll_response_serde_roundtrip() {
+        let cfg = ClientConfig {
+            firebase_api_key: "key".into(),
+            firebase_auth_domain: "proj.firebaseapp.com".into(),
+            firebase_project_id: "proj".into(),
+            firebase_storage_bucket: "proj.appspot.com".into(),
+            firebase_messaging_sender_id: "123".into(),
+            firebase_app_id: "1:123:web:abc".into(),
+            vapid_key: Some("vapid".into()),
+            app_check_site_key: None,
+            auth_emulator_url: Some("http://127.0.0.1:9099".into()),
+            firestore_emulator_host: Some("127.0.0.1:8080".into()),
+            allowed_uids: vec!["uid-1".into()],
+            demo_users: vec![DemoUser {
+                uid: "uid-1".into(),
+                email: "alice@example.com".into(),
+                display_name: "Alice".into(),
+            }],
+        };
+
+        let json = serde_json::to_string(&cfg).expect("serialize ClientConfig");
+        let parsed: ClientConfig = serde_json::from_str(&json).expect("deserialize ClientConfig");
+        assert_eq!(parsed, cfg);
+    }
+}

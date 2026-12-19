@@ -1,0 +1,669 @@
+use std::path::PathBuf;
+use std::sync::Arc;
+
+use axum::Router;
+use axum::body::{Body, to_bytes};
+use axum::http::header::{AUTHORIZATION, CONTENT_TYPE};
+use axum::http::{Method, Request, StatusCode};
+use chrono::Utc;
+use ember_api::{AppState, router};
+use ember_domain::{
+    AgentProfile, AgentStatus, ArtifactMeta, ClientConfig, CreateAgentResponse,
+    INLINE_CONTENT_LIMIT_BYTES, MemoryEntry, MemoryScope, Message, PollResponse, RotateKeyResponse,
+    Task, TaskStatus, Thread,
+};
+use ember_infra::{
+    AgentAuth, EmberInfra, EmberRuntimeConfig, HumanAuth, InMemoryRepository, LocalArtifactStore,
+    RecordingNotifier,
+};
+use serde::de::DeserializeOwned;
+use serde_json::{Value, json};
+use tower::ServiceExt;
+use uuid::Uuid;
+
+struct TestHarness {
+    app: Router,
+    notifier: Arc<RecordingNotifier>,
+    data_dir: PathBuf,
+    allowed_token: String,
+    disallowed_token: String,
+}
+
+impl Drop for TestHarness {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.data_dir);
+    }
+}
+
+fn b64url_encode(input: &[u8]) -> String {
+    const TABLE: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_";
+    let mut out = String::with_capacity(input.len().div_ceil(3) * 4);
+    for chunk in input.chunks(3) {
+        let b0 = u32::from(chunk[0]);
+        let b1 = chunk.get(1).copied().map_or(0, u32::from);
+        let b2 = chunk.get(2).copied().map_or(0, u32::from);
+        let triple = (b0 << 16) | (b1 << 8) | b2;
+        out.push(TABLE[((triple >> 18) & 0x3f) as usize] as char);
+        out.push(TABLE[((triple >> 12) & 0x3f) as usize] as char);
+        if chunk.len() > 1 {
+            out.push(TABLE[((triple >> 6) & 0x3f) as usize] as char);
+        }
+        if chunk.len() > 2 {
+            out.push(TABLE[(triple & 0x3f) as usize] as char);
+        }
+    }
+    out
+}
+
+fn unsigned_emulator_jwt(project_id: &str, uid: &str) -> String {
+    let now = Utc::now().timestamp() as u64;
+    let header = b64url_encode(br#"{"alg":"none","typ":"JWT"}"#);
+    let payload_str = json!({
+        "iss": format!("https://securetoken.google.com/{project_id}"),
+        "aud": project_id,
+        "sub": uid,
+        "iat": now,
+        "exp": now + 3600,
+        "email": format!("{uid}@ember.local"),
+        "email_verified": true,
+    })
+    .to_string();
+    let payload = b64url_encode(payload_str.as_bytes());
+    format!("{header}.{payload}.")
+}
+
+fn build_harness() -> TestHarness {
+    let project_id = "demo-ember";
+    let allowed_uids = vec!["demo-user-a".to_owned(), "demo-user-b".to_owned()];
+    let data_dir = std::env::temp_dir().join(format!("ember-api-test-{}", Uuid::new_v4()));
+
+    let config = EmberRuntimeConfig {
+        project_id: project_id.to_owned(),
+        region: "asia-east1".to_owned(),
+        allowed_uids: allowed_uids.clone(),
+        artifact_bucket: None,
+        local_data_dir: data_dir.clone(),
+        config_path: None,
+        app_check_project_number: None,
+        app_check_site_key: None,
+        firestore_emulator_host: None,
+        firebase_auth_emulator_host: Some("127.0.0.1:9099".to_owned()),
+        port: 8080,
+        firebase_api_key: "demo-api-key".to_owned(),
+        firebase_auth_domain: "demo-ember.firebaseapp.com".to_owned(),
+        firebase_storage_bucket: "demo-ember.appspot.com".to_owned(),
+        firebase_messaging_sender_id: "000000000000".to_owned(),
+        firebase_app_id: "1:000000000000:web:demo".to_owned(),
+        vapid_key: None,
+        demo_users: Vec::new(),
+        use_in_memory_repo: true,
+    };
+
+    let client_config = config.client_config();
+    let repo = Arc::new(InMemoryRepository::new());
+    let artifacts = Arc::new(LocalArtifactStore::new(&data_dir));
+    let notifier = Arc::new(RecordingNotifier::new());
+    let human_auth = HumanAuth::new(project_id, &allowed_uids, true).expect("human auth");
+    let agent_auth = AgentAuth::new();
+
+    let infra = EmberInfra {
+        config,
+        repo,
+        artifacts,
+        push: Arc::clone(&notifier) as _,
+        human_auth,
+        agent_auth,
+        client_config,
+    };
+
+    let state = Arc::new(AppState::from_infra(infra));
+    let app = router(state, None);
+
+    TestHarness {
+        app,
+        notifier,
+        data_dir,
+        allowed_token: unsigned_emulator_jwt(project_id, "demo-user-a"),
+        disallowed_token: unsigned_emulator_jwt(project_id, "intruder-uid"),
+    }
+}
+
+async fn send_json(
+    app: &Router,
+    method: Method,
+    uri: &str,
+    bearer: Option<&str>,
+    body: Option<Value>,
+) -> (StatusCode, Vec<u8>) {
+    let mut builder = Request::builder().method(method).uri(uri);
+    if let Some(tok) = bearer {
+        builder = builder.header(AUTHORIZATION, format!("Bearer {tok}"));
+    }
+    let req = if let Some(val) = body {
+        builder
+            .header(CONTENT_TYPE, "application/json")
+            .body(Body::from(val.to_string()))
+            .expect("build json request")
+    } else {
+        builder.body(Body::empty()).expect("build empty request")
+    };
+
+    let resp = app.clone().oneshot(req).await.expect("oneshot");
+    let status = resp.status();
+    let bytes = to_bytes(resp.into_body(), 10 * 1024 * 1024)
+        .await
+        .expect("read body");
+    (status, bytes.to_vec())
+}
+
+fn parse_json<T: DeserializeOwned>(bytes: &[u8]) -> T {
+    serde_json::from_slice(bytes).expect("parse json response")
+}
+
+#[tokio::test]
+async fn healthz_and_config_endpoints_work_under_v1_and_api_aliases() {
+    let h = build_harness();
+
+    let (status, body) = send_json(&h.app, Method::GET, "/healthz", None, None).await;
+    assert_eq!(status, StatusCode::OK);
+    let health: Value = parse_json(&body);
+    assert_eq!(health, json!({ "status": "ok" }));
+
+    for path in ["/api/v1/config", "/api/config"] {
+        let (status, body) = send_json(&h.app, Method::GET, path, None, None).await;
+        assert_eq!(status, StatusCode::OK);
+        let cfg: ClientConfig = parse_json(&body);
+        assert_eq!(cfg.firebase_project_id, "demo-ember");
+        assert_eq!(
+            cfg.auth_emulator_url.as_deref(),
+            Some("http://127.0.0.1:9099")
+        );
+    }
+}
+
+#[tokio::test]
+async fn human_auth_enforces_401_403_and_200() {
+    let h = build_harness();
+
+    let (status, _) = send_json(&h.app, Method::GET, "/api/v1/agents", None, None).await;
+    assert_eq!(status, StatusCode::UNAUTHORIZED);
+
+    let (status, _) = send_json(
+        &h.app,
+        Method::GET,
+        "/api/v1/agents",
+        Some(&h.disallowed_token),
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::FORBIDDEN);
+
+    let (status, body) = send_json(
+        &h.app,
+        Method::GET,
+        "/api/v1/agents",
+        Some(&h.allowed_token),
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    let agents: Vec<AgentProfile> = parse_json(&body);
+    assert!(agents.is_empty());
+}
+
+#[tokio::test]
+async fn agent_lifecycle_never_leaks_key_hash_and_enforces_rotation_and_revocation() {
+    let h = build_harness();
+
+    let (status, body) = send_json(
+        &h.app,
+        Method::POST,
+        "/api/v1/agents",
+        Some(&h.allowed_token),
+        Some(json!({
+            "name": "Research Bot",
+            "description": "Summarizes docs",
+            "capabilities": ["search"]
+        })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED);
+    assert!(!String::from_utf8_lossy(&body).contains("key_hash"));
+
+    let created: CreateAgentResponse = parse_json(&body);
+    assert_eq!(created.agent.slug, "research-bot");
+    assert!(created.api_key.starts_with("emb_"));
+
+    // Listing agents never leaks key_hash.
+    let (status, list_body) = send_json(
+        &h.app,
+        Method::GET,
+        "/api/v1/agents",
+        Some(&h.allowed_token),
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    assert!(!String::from_utf8_lossy(&list_body).contains("key_hash"));
+
+    // Agent can call /api/v1/agent/me and /api/agents/me.
+    for path in ["/api/v1/agent/me", "/api/agents/me"] {
+        let (status, me_body) =
+            send_json(&h.app, Method::GET, path, Some(&created.api_key), None).await;
+        assert_eq!(status, StatusCode::OK);
+        let me: AgentProfile = parse_json(&me_body);
+        assert_eq!(me.id, created.agent.id);
+    }
+
+    // Rotate key -> old key rejected, new key accepted.
+    let (status, rot_body) = send_json(
+        &h.app,
+        Method::POST,
+        &format!("/api/v1/agents/{}/rotate-key", created.agent.id),
+        Some(&h.allowed_token),
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    let rotated: RotateKeyResponse = parse_json(&rot_body);
+    assert_ne!(rotated.api_key, created.api_key);
+
+    let (status, _) = send_json(
+        &h.app,
+        Method::GET,
+        "/api/v1/agent/me",
+        Some(&created.api_key),
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::UNAUTHORIZED);
+
+    let (status, _) = send_json(
+        &h.app,
+        Method::GET,
+        "/api/v1/agent/me",
+        Some(&rotated.api_key),
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+
+    // Revoke agent -> new key rejected too.
+    let (status, rev_body) = send_json(
+        &h.app,
+        Method::POST,
+        &format!("/api/v1/agents/{}/revoke", created.agent.id),
+        Some(&h.allowed_token),
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    let revoked: AgentProfile = parse_json(&rev_body);
+    assert_eq!(revoked.status, AgentStatus::Revoked);
+
+    let (status, _) = send_json(
+        &h.app,
+        Method::GET,
+        "/api/v1/agent/me",
+        Some(&rotated.api_key),
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::UNAUTHORIZED);
+}
+
+#[tokio::test]
+async fn thread_message_offload_and_artifact_download_flow() {
+    let h = build_harness();
+
+    let (status, body) = send_json(
+        &h.app,
+        Method::POST,
+        "/api/v1/threads",
+        Some(&h.allowed_token),
+        Some(json!({ "title": "Offload Test" })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED);
+    let thread: Thread = parse_json(&body);
+    assert!(thread.participants.contains(&"demo-user-a".to_owned()));
+    assert!(thread.participants.contains(&"demo-user-b".to_owned()));
+
+    let huge_content = "X".repeat(INLINE_CONTENT_LIMIT_BYTES + 1024);
+    let (status, body) = send_json(
+        &h.app,
+        Method::POST,
+        &format!("/api/v1/threads/{}/messages", thread.id),
+        Some(&h.allowed_token),
+        Some(json!({ "content": huge_content })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED);
+    let msg: Message = parse_json(&body);
+    assert!(msg.content_offloaded);
+    assert!(msg.content.contains("[Offloaded full message to artifact"));
+    assert_eq!(msg.attachments.len(), 1);
+    let artifact_id = &msg.attachments[0].artifact_id;
+
+    // Unauthenticated download is strictly 401.
+    let (status, _) = send_json(
+        &h.app,
+        Method::GET,
+        &format!("/api/v1/artifacts/{artifact_id}"),
+        None,
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::UNAUTHORIZED);
+
+    // Header-authenticated download returns exact original bytes.
+    let (status, downloaded) = send_json(
+        &h.app,
+        Method::GET,
+        &format!("/api/v1/artifacts/{artifact_id}"),
+        Some(&h.allowed_token),
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(downloaded, huge_content.as_bytes());
+
+    // Query ?token= fallback also works for browser <a href> downloads.
+    let (status, downloaded_q) = send_json(
+        &h.app,
+        Method::GET,
+        &format!("/api/v1/artifacts/{artifact_id}?token={}", h.allowed_token),
+        None,
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(downloaded_q, huge_content.as_bytes());
+
+    // Raw binary upload via POST /api/v1/artifacts.
+    let upload_req = Request::builder()
+        .method(Method::POST)
+        .uri("/api/v1/artifacts")
+        .header(AUTHORIZATION, format!("Bearer {}", h.allowed_token))
+        .header("x-filename", "notes.bin")
+        .header(CONTENT_TYPE, "application/octet-stream")
+        .body(Body::from(vec![1u8, 2, 3, 4, 5]))
+        .expect("upload request");
+    let resp = h.app.clone().oneshot(upload_req).await.expect("upload");
+    assert_eq!(resp.status(), StatusCode::CREATED);
+    let meta_bytes = to_bytes(resp.into_body(), 1024 * 1024).await.unwrap();
+    let meta: ArtifactMeta = parse_json(&meta_bytes);
+    assert_eq!(meta.filename, "notes.bin");
+    assert_eq!(meta.size_bytes, 5);
+}
+
+#[tokio::test]
+async fn full_task_dispatch_poll_double_claim_max_steps_approval_push_complete_and_memories() {
+    let h = build_harness();
+
+    // Register two agents: Alpha and Beta.
+    let (_, body_a) = send_json(
+        &h.app,
+        Method::POST,
+        "/api/v1/agents",
+        Some(&h.allowed_token),
+        Some(json!({ "name": "Alpha Worker" })),
+    )
+    .await;
+    let agent_a: CreateAgentResponse = parse_json(&body_a);
+
+    let (_, body_b) = send_json(
+        &h.app,
+        Method::POST,
+        "/api/v1/agents",
+        Some(&h.allowed_token),
+        Some(json!({ "name": "Beta Worker" })),
+    )
+    .await;
+    let agent_b: CreateAgentResponse = parse_json(&body_b);
+
+    // Create thread.
+    let (status, thread_body) = send_json(
+        &h.app,
+        Method::POST,
+        "/api/v1/threads",
+        Some(&h.allowed_token),
+        Some(json!({ "title": "Release Prep" })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED);
+    let thread: Thread = parse_json(&thread_body);
+
+    // Post message with @alpha-worker mention and dispatch_task (without explicit assigned_agent_id).
+    let (status, msg_body) = send_json(
+        &h.app,
+        Method::POST,
+        &format!("/api/v1/threads/{}/messages", thread.id),
+        Some(&h.allowed_token),
+        Some(json!({
+            "content": "@alpha-worker please prepare release notes",
+            "dispatch_task": {
+                "title": "Prepare release notes",
+                "max_steps": 2
+            }
+        })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED);
+    let msg: Message = parse_json(&msg_body);
+    assert_eq!(msg.mentions, vec!["alpha-worker".to_owned()]);
+    let task_id = msg.task_id.expect("dispatched task_id");
+
+    // Agent A polls and receives the task + unread mention.
+    let (status, poll_body) = send_json(
+        &h.app,
+        Method::GET,
+        "/api/v1/agent/poll",
+        Some(&agent_a.api_key),
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    let poll: PollResponse = parse_json(&poll_body);
+    assert_eq!(poll.tasks.len(), 1);
+    assert_eq!(poll.tasks[0].id, task_id);
+    assert_eq!(
+        poll.tasks[0].assigned_agent_id.as_deref(),
+        Some(agent_a.agent.id.as_str())
+    );
+    assert_eq!(poll.unread_mentions.len(), 1);
+
+    // Create an unassigned task to test concurrent double-claim 409 Conflict.
+    let (status, unassigned_body) = send_json(
+        &h.app,
+        Method::POST,
+        "/api/v1/tasks",
+        Some(&h.allowed_token),
+        Some(json!({
+            "thread_id": thread.id,
+            "title": "Unassigned race task",
+            "max_steps": 2
+        })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED);
+    let unassigned: Task = parse_json(&unassigned_body);
+
+    let (status, _) = send_json(
+        &h.app,
+        Method::POST,
+        &format!("/api/v1/agent/tasks/{}/claim", unassigned.id),
+        Some(&agent_a.api_key),
+        Some(json!({ "lease_secs": 300 })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+
+    // Second agent attempting to claim the leased task receives 409 Conflict.
+    let (status, _) = send_json(
+        &h.app,
+        Method::POST,
+        &format!("/api/v1/agent/tasks/{}/claim", unassigned.id),
+        Some(&agent_b.api_key),
+        Some(json!({ "lease_secs": 300 })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CONFLICT);
+
+    // Claim the assigned task with Agent A and checkpoint up to max_steps = 2.
+    let (status, _) = send_json(
+        &h.app,
+        Method::POST,
+        &format!("/api/v1/agent/tasks/{task_id}/claim"),
+        Some(&agent_a.api_key),
+        Some(json!({ "lease_secs": 300 })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+
+    for step in 1..=2 {
+        let (status, cp_body) = send_json(
+            &h.app,
+            Method::POST,
+            &format!("/api/v1/agent/tasks/{task_id}/checkpoint"),
+            Some(&agent_a.api_key),
+            Some(json!({ "checkpoint_state": { "step": step } })),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        let cp: Task = parse_json(&cp_body);
+        assert_eq!(cp.step_count, step);
+    }
+
+    // 3rd checkpoint exceeds max_steps = 2 -> 409 Conflict (MAX_STEPS_EXCEEDED).
+    let (status, err_body) = send_json(
+        &h.app,
+        Method::POST,
+        &format!("/api/v1/agent/tasks/{task_id}/checkpoint"),
+        Some(&agent_a.api_key),
+        Some(json!({ "checkpoint_state": { "step": 3 } })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CONFLICT);
+    let err_val: Value = parse_json(&err_body);
+    assert_eq!(err_val["code"], "MAX_STEPS_EXCEEDED");
+
+    // Request approval -> task enters WaitingApproval and RecordingNotifier receives push!
+    h.notifier.clear().await;
+    let (status, ap_body) = send_json(
+        &h.app,
+        Method::POST,
+        &format!("/api/v1/agent/tasks/{task_id}/ask-approval"),
+        Some(&agent_a.api_key),
+        Some(json!({
+            "summary": "Publish v0.1.0 release notes",
+            "action_type": "publish"
+        })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    let waiting: Task = parse_json(&ap_body);
+    assert_eq!(waiting.status, TaskStatus::WaitingApproval);
+
+    let pushes = h.notifier.recorded().await;
+    assert!(
+        pushes
+            .iter()
+            .any(|(uid, ev)| uid == "demo-user-a" && ev.event_type == "task_waiting_approval"),
+        "expected approval push notification, got {pushes:?}"
+    );
+
+    // Human approves via /decide -> task returns to Queued.
+    let (status, dec_body) = send_json(
+        &h.app,
+        Method::POST,
+        &format!("/api/v1/tasks/{task_id}/decide"),
+        Some(&h.allowed_token),
+        Some(json!({ "approved": true, "comment": "Ship it" })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    let resumed: Task = parse_json(&dec_body);
+    assert_eq!(resumed.status, TaskStatus::Queued);
+
+    // Re-claim and complete with ?post_to_thread=true.
+    let (status, _) = send_json(
+        &h.app,
+        Method::POST,
+        &format!("/api/v1/agent/tasks/{task_id}/claim"),
+        Some(&agent_a.api_key),
+        Some(json!({})),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+
+    let (status, done_body) = send_json(
+        &h.app,
+        Method::POST,
+        &format!("/api/v1/agent/tasks/{task_id}/complete?post_to_thread=true"),
+        Some(&agent_a.api_key),
+        Some(json!({
+            "result_summary": "Release notes published.",
+            "artifact_ids": []
+        })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    let done: Task = parse_json(&done_body);
+    assert_eq!(done.status, TaskStatus::Completed);
+
+    // Thread should now contain the posted agent summary message.
+    let (status, msgs_body) = send_json(
+        &h.app,
+        Method::GET,
+        &format!("/api/v1/threads/{}/messages", thread.id),
+        Some(&h.allowed_token),
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    let msgs: Vec<Message> = parse_json(&msgs_body);
+    assert_eq!(msgs.len(), 2);
+    assert_eq!(msgs[1].content, "Release notes published.");
+
+    // Memories: write shared + agent-scoped, query via RawMemoryQuery.
+    let (status, mem_body) = send_json(
+        &h.app,
+        Method::POST,
+        "/api/v1/memories",
+        Some(&agent_a.api_key),
+        Some(json!({
+            "scope": "shared",
+            "title": "Release Checklist",
+            "summary": "Always verify WASM bundle",
+            "tags": ["release", "wasm"]
+        })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED);
+    let mem: MemoryEntry = parse_json(&mem_body);
+    assert_eq!(mem.scope, MemoryScope::Shared);
+
+    let (status, list_mem_body) = send_json(
+        &h.app,
+        Method::GET,
+        "/api/v1/memories?scope=shared&q=WASM",
+        Some(&h.allowed_token),
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    let mems: Vec<MemoryEntry> = parse_json(&list_mem_body);
+    assert_eq!(mems.len(), 1);
+    assert_eq!(mems[0].id, mem.id);
+
+    let (status, _) = send_json(
+        &h.app,
+        Method::DELETE,
+        &format!("/api/v1/memories/{}", mem.id),
+        Some(&h.allowed_token),
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::NO_CONTENT);
+}

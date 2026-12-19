@@ -1,0 +1,133 @@
+rules_version = '2';
+
+// =============================================================================
+// Ember Hub — Cloud Firestore Security Rules (Prototype)
+// =============================================================================
+//
+// WARNING — LOCAL DEMO ALLOWLIST:
+//   This example (`examples/hub`) uses local Firebase Auth Emulator demo UIDs
+//   ('demo-user-a' and 'demo-user-b') inside `isAllowedHuman()`.
+//   A production deployment project MUST replace these demo UIDs with its two
+//   real Firebase Auth UIDs before deploying to production.
+//
+// ARCHITECTURE — BACKEND-ENFORCED WRITES:
+//   All client writes (`create`, `update`, `delete`) are strictly denied (`false`).
+//   Mutations must go through the Rust `ember-api` backend, which uses a
+//   trusted Service Account (bypassing Firestore Rules) to enforce:
+//     - Strict schema & payload validation
+//     - `@agent` mention routing
+//     - >200 KiB payload offloading to Google Cloud Storage (GCS)
+//     - Atomic task state transactions
+//     - Firebase Cloud Messaging (FCM) push notifications
+//
+// =============================================================================
+// Assumed Data Model & Access Matrix
+// =============================================================================
+//
+// Collection: agent_secrets/{agentId}
+//   - Contains sensitive agent credentials / API keys.
+//   - Access: Backend Service Account ONLY (`allow read, write: if false;`).
+//
+// Collection: agents/{agentId}
+//   - Public-to-workspace agent metadata and configuration (no secrets).
+//   - Access: Allowlisted humans read-only; all client writes denied.
+//
+// Collection: threads/{threadId}
+//   - Conversation threads shared between the two allowlisted humans & agents.
+//   - Access: Allowlisted humans read-only; all client writes denied.
+//
+// Subcollection: threads/{threadId}/messages/{msgId}
+//   - Messages within a thread (large payloads >200 KiB offloaded to GCS).
+//   - Access: Allowlisted humans read-only; all client writes denied.
+//
+// Collection: tasks/{taskId}
+//   - Agent/human tasks managed via atomic backend transactions.
+//   - Access: Allowlisted humans read-only; all client writes denied.
+//
+// Collection: memories/{memId}
+//   - Shared workspace memories indexed/managed by `ember-api`.
+//   - Access: Allowlisted humans read-only; all client writes denied.
+//
+// Subcollection: users/{uid}/devices/{deviceId}
+//   - Per-user FCM registration tokens and device metadata (PII / private).
+//   - Access: Strictly owner-scoped read-only for the matching allowlisted
+//     human (`request.auth.uid == uid`); all client writes denied.
+//   - Note: Parent `users/{uid}` documents are NOT matched and remain denied
+//     by the default-deny fallback.
+//
+// =============================================================================
+
+service cloud.firestore {
+  match /databases/{database}/documents {
+
+    // =========================================================================
+    // Helper Functions
+    // =========================================================================
+
+    // Verify the request carries a valid Firebase Auth token.
+    function isAuthenticated() {
+      return request.auth != null;
+    }
+
+    // Two-human workspace allowlist.
+    // PRODUCTION NOTICE: Replace 'demo-user-a' and 'demo-user-b' with the two
+    // real Firebase Auth UIDs for your deployment before going to production.
+    function isAllowedHuman() {
+      return isAuthenticated() &&
+             request.auth.uid in ['demo-user-a', 'demo-user-b'];
+    }
+
+    // =========================================================================
+    // Default-Deny Fallback (Zero Implicit Access)
+    // =========================================================================
+    // Explicitly deny all reads and writes on any path not matched below.
+    match /{document=**} {
+      allow read, write: if false;
+    }
+
+    // =========================================================================
+    // Strict Credential Isolation
+    // =========================================================================
+    // Backend Service Account only; never readable or writable by any client.
+    match /agent_secrets/{agentId} {
+      allow read, write: if false;
+    }
+
+    // =========================================================================
+    // Client Read-Only Workspace Collections (Mutated Only by `ember-api`)
+    // =========================================================================
+    match /agents/{agentId} {
+      allow read: if isAllowedHuman();
+      allow write: if false;
+    }
+
+    match /threads/{threadId} {
+      allow read: if isAllowedHuman();
+      allow write: if false;
+
+      match /messages/{msgId} {
+        allow read: if isAllowedHuman();
+        allow write: if false;
+      }
+    }
+
+    match /tasks/{taskId} {
+      allow read: if isAllowedHuman();
+      allow write: if false;
+    }
+
+    match /memories/{memId} {
+      allow read: if isAllowedHuman();
+      allow write: if false;
+    }
+
+    // =========================================================================
+    // Per-User Devices (Strict Ownership + Allowlist Isolation)
+    // =========================================================================
+    // Protects per-user FCM tokens / device metadata from cross-user reads.
+    match /users/{uid}/devices/{deviceId} {
+      allow read: if isAllowedHuman() && request.auth.uid == uid;
+      allow write: if false;
+    }
+  }
+}

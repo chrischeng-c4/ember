@@ -1,0 +1,1210 @@
+use async_trait::async_trait;
+use chrono::{DateTime, Duration, Utc};
+use ember_domain::{
+    AgentProfile, AgentSecret, AgentStatus, ApprovalDecision, ApprovalRequest, AskApprovalRequest,
+    CheckpointTaskRequest, CompleteTaskRequest, DecideApprovalRequest, DeviceRegistration,
+    DomainError, FailTaskRequest, MemoryEntry, MemoryQuery, Message, Task, TaskStatus, Thread,
+    UpdateThreadRequest, can_claim_task, clamp_lease_secs, ensure_running_by, truncate_fcm_text,
+    validate_next_step, verify_hash_ct,
+};
+use firestore::errors::FirestoreError;
+use firestore::{
+    FirestoreConsistencySelector, FirestoreDb, FirestoreDbOptions, FirestoreQueryCollection,
+    FirestoreQueryDirection,
+};
+use gcloud_sdk::{ExternalJwtFunctionSource, SecretValue, Token, TokenSourceType};
+
+use crate::repo::{Repository, apply_thread_update, filter_memories, is_poll_claimable};
+
+const COL_AGENTS: &str = "agents";
+const COL_AGENT_SECRETS: &str = "agent_secrets";
+const COL_THREADS: &str = "threads";
+const COL_MESSAGES: &str = "messages";
+const COL_TASKS: &str = "tasks";
+const COL_MEMORIES: &str = "memories";
+const COL_USERS: &str = "users";
+const COL_DEVICES: &str = "devices";
+
+const PREVIEW_MAX_BYTES: usize = 160;
+
+/// Cloud Firestore implementation of [`Repository`] backed by `firestore-rs`.
+///
+/// Connects cleanly to the Firestore Emulator when `FIRESTORE_EMULATOR_HOST` is set
+/// (or an explicit `emulator_host` is supplied) and uses GCP Application Default
+/// Credentials in Cloud Run.
+#[derive(Clone)]
+pub struct FirestoreRepository {
+    db: FirestoreDb,
+}
+
+impl FirestoreRepository {
+    /// Connects to Firestore for `project_id`.
+    ///
+    /// When `emulator_host` is `Some`, routes gRPC traffic to that emulator host
+    /// (adding an `http://` scheme if omitted). Otherwise `firestore-rs` checks
+    /// `FIRESTORE_EMULATOR_HOST` and falls back to production Firestore with ADC.
+    pub async fn connect(
+        project_id: impl Into<String>,
+        emulator_host: Option<&str>,
+    ) -> Result<Self, DomainError> {
+        crate::install_crypto_provider();
+        let mut options = FirestoreDbOptions::new(project_id.into());
+        let resolved_emulator = emulator_host
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_owned)
+            .or_else(|| {
+                std::env::var("FIRESTORE_EMULATOR_HOST")
+                    .ok()
+                    .map(|v| v.trim().to_owned())
+                    .filter(|v| !v.is_empty())
+            });
+
+        let db = if let Some(host) = resolved_emulator {
+            let url = if host.starts_with("http://") || host.starts_with("https://") {
+                host
+            } else {
+                format!("http://{host}")
+            };
+            options = options.with_firebase_api_url(url);
+            let token_source = ExternalJwtFunctionSource::new(|| async {
+                Ok(Token::new(
+                    "Bearer".to_owned(),
+                    SecretValue::from("owner".to_owned()),
+                    Utc::now() + Duration::hours(24),
+                ))
+            });
+            FirestoreDb::with_options_token_source(
+                options,
+                Vec::new(),
+                TokenSourceType::ExternalSource(Box::new(token_source)),
+            )
+            .await
+            .map_err(map_fs_err)?
+        } else {
+            FirestoreDb::with_options(options)
+                .await
+                .map_err(map_fs_err)?
+        };
+        Ok(Self { db })
+    }
+
+    /// Wraps an already-constructed [`FirestoreDb`].
+    pub fn from_db(db: FirestoreDb) -> Self {
+        Self { db }
+    }
+
+    /// Returns a reference to the underlying [`FirestoreDb`].
+    pub fn db(&self) -> &FirestoreDb {
+        &self.db
+    }
+
+    fn thread_parent(&self, thread_id: &str) -> Result<String, DomainError> {
+        self.db
+            .parent_path(COL_THREADS, thread_id)
+            .map(Into::into)
+            .map_err(map_fs_err)
+    }
+
+    fn user_parent(&self, uid: &str) -> Result<String, DomainError> {
+        self.db
+            .parent_path(COL_USERS, uid)
+            .map(Into::into)
+            .map_err(map_fs_err)
+    }
+}
+
+fn map_fs_err(err: FirestoreError) -> DomainError {
+    let msg = err.to_string();
+    match &err {
+        FirestoreError::DatabaseError(db_err) => {
+            let code = db_err.public.code.to_ascii_uppercase();
+            if code.contains("NOT_FOUND") {
+                DomainError::NotFound(msg)
+            } else if code.contains("ALREADY_EXISTS")
+                || code.contains("ABORTED")
+                || code.contains("FAILED_PRECONDITION")
+            {
+                DomainError::Conflict(msg)
+            } else if code.contains("PERMISSION_DENIED") {
+                DomainError::Forbidden(msg)
+            } else if code.contains("UNAUTHENTICATED") {
+                DomainError::Unauthorized(msg)
+            } else if code.contains("INVALID_ARGUMENT") {
+                DomainError::InvalidInput(msg)
+            } else {
+                DomainError::Internal(msg)
+            }
+        }
+        FirestoreError::DataConflictError(_) => DomainError::Conflict(msg),
+        FirestoreError::DataNotFoundError(_) => DomainError::NotFound(msg),
+        FirestoreError::InvalidParametersError(_) => DomainError::InvalidInput(msg),
+        _ => DomainError::Internal(msg),
+    }
+}
+
+#[async_trait]
+impl Repository for FirestoreRepository {
+    // -------------------------------------------------------------------------
+    // Agents & Secrets
+    // -------------------------------------------------------------------------
+
+    async fn create_agent(
+        &self,
+        profile: AgentProfile,
+        secret: AgentSecret,
+    ) -> Result<AgentProfile, DomainError> {
+        if self.get_agent_by_slug(&profile.slug).await?.is_some() {
+            return Err(DomainError::Conflict(format!(
+                "agent slug {} already exists",
+                profile.slug
+            )));
+        }
+
+        let mut tx = self.db.begin_transaction().await.map_err(map_fs_err)?;
+        if let Err(err) = self
+            .db
+            .fluent()
+            .update()
+            .in_col(COL_AGENTS)
+            .document_id(&profile.id)
+            .object(&profile)
+            .add_to_transaction(&mut tx)
+        {
+            let _ = tx.rollback().await;
+            return Err(map_fs_err(err));
+        }
+        if let Err(err) = self
+            .db
+            .fluent()
+            .update()
+            .in_col(COL_AGENT_SECRETS)
+            .document_id(&profile.id)
+            .object(&secret)
+            .add_to_transaction(&mut tx)
+        {
+            let _ = tx.rollback().await;
+            return Err(map_fs_err(err));
+        }
+        tx.commit().await.map_err(map_fs_err)?;
+        Ok(profile)
+    }
+
+    async fn get_agent(&self, agent_id: &str) -> Result<AgentProfile, DomainError> {
+        self.db
+            .fluent()
+            .select()
+            .by_id_in(COL_AGENTS)
+            .obj::<AgentProfile>()
+            .one(agent_id)
+            .await
+            .map_err(map_fs_err)?
+            .ok_or_else(|| DomainError::NotFound(format!("agent {agent_id}")))
+    }
+
+    async fn get_agent_by_slug(&self, slug: &str) -> Result<Option<AgentProfile>, DomainError> {
+        let mut results: Vec<AgentProfile> = self
+            .db
+            .fluent()
+            .select()
+            .from(COL_AGENTS)
+            .filter(|q| q.field("slug").eq(slug))
+            .limit(1)
+            .obj()
+            .query()
+            .await
+            .map_err(map_fs_err)?;
+        Ok(results.pop())
+    }
+
+    async fn list_agents(&self) -> Result<Vec<AgentProfile>, DomainError> {
+        let mut agents: Vec<AgentProfile> = self
+            .db
+            .fluent()
+            .select()
+            .from(COL_AGENTS)
+            .obj()
+            .query()
+            .await
+            .map_err(map_fs_err)?;
+        agents.sort_by_key(|a| a.created_at);
+        Ok(agents)
+    }
+
+    async fn find_agent_by_key_hash(
+        &self,
+        key_hash: &str,
+    ) -> Result<Option<(AgentProfile, AgentSecret)>, DomainError> {
+        let secrets: Vec<AgentSecret> = self
+            .db
+            .fluent()
+            .select()
+            .from(COL_AGENT_SECRETS)
+            .filter(|q| q.field("key_hash").eq(key_hash))
+            .limit(1)
+            .obj()
+            .query()
+            .await
+            .map_err(map_fs_err)?;
+        for secret in secrets {
+            if verify_hash_ct(&secret.key_hash, key_hash) {
+                let profile = self.get_agent(&secret.agent_id).await?;
+                return Ok(Some((profile, secret)));
+            }
+        }
+        Ok(None)
+    }
+
+    async fn rotate_agent_key(
+        &self,
+        agent_id: &str,
+        new_secret: AgentSecret,
+    ) -> Result<AgentProfile, DomainError> {
+        let mut tx = self.db.begin_transaction().await.map_err(map_fs_err)?;
+        let tx_db =
+            self.db
+                .clone_with_consistency_selector(FirestoreConsistencySelector::Transaction(
+                    tx.transaction_id().clone(),
+                ));
+
+        let Some(mut profile) = tx_db
+            .fluent()
+            .select()
+            .by_id_in(COL_AGENTS)
+            .obj::<AgentProfile>()
+            .one(agent_id)
+            .await
+            .map_err(map_fs_err)?
+        else {
+            let _ = tx.rollback().await;
+            return Err(DomainError::NotFound(format!("agent {agent_id}")));
+        };
+
+        if profile.status == AgentStatus::Revoked {
+            let _ = tx.rollback().await;
+            return Err(DomainError::Conflict(format!(
+                "agent {agent_id} is revoked"
+            )));
+        }
+
+        profile.key_prefix = new_secret.key_prefix.clone();
+        profile.updated_at = new_secret.created_at;
+
+        if let Err(err) = self
+            .db
+            .fluent()
+            .update()
+            .in_col(COL_AGENTS)
+            .document_id(agent_id)
+            .object(&profile)
+            .add_to_transaction(&mut tx)
+        {
+            let _ = tx.rollback().await;
+            return Err(map_fs_err(err));
+        }
+        if let Err(err) = self
+            .db
+            .fluent()
+            .update()
+            .in_col(COL_AGENT_SECRETS)
+            .document_id(agent_id)
+            .object(&new_secret)
+            .add_to_transaction(&mut tx)
+        {
+            let _ = tx.rollback().await;
+            return Err(map_fs_err(err));
+        }
+        tx.commit().await.map_err(map_fs_err)?;
+        Ok(profile)
+    }
+
+    async fn revoke_agent(
+        &self,
+        agent_id: &str,
+        now: DateTime<Utc>,
+    ) -> Result<AgentProfile, DomainError> {
+        let mut tx = self.db.begin_transaction().await.map_err(map_fs_err)?;
+        let tx_db =
+            self.db
+                .clone_with_consistency_selector(FirestoreConsistencySelector::Transaction(
+                    tx.transaction_id().clone(),
+                ));
+
+        let Some(mut profile) = tx_db
+            .fluent()
+            .select()
+            .by_id_in(COL_AGENTS)
+            .obj::<AgentProfile>()
+            .one(agent_id)
+            .await
+            .map_err(map_fs_err)?
+        else {
+            let _ = tx.rollback().await;
+            return Err(DomainError::NotFound(format!("agent {agent_id}")));
+        };
+
+        profile.status = AgentStatus::Revoked;
+        profile.revoked_at = Some(now);
+        profile.updated_at = now;
+
+        if let Err(err) = self
+            .db
+            .fluent()
+            .update()
+            .in_col(COL_AGENTS)
+            .document_id(agent_id)
+            .object(&profile)
+            .add_to_transaction(&mut tx)
+        {
+            let _ = tx.rollback().await;
+            return Err(map_fs_err(err));
+        }
+
+        if let Some(mut secret) = tx_db
+            .fluent()
+            .select()
+            .by_id_in(COL_AGENT_SECRETS)
+            .obj::<AgentSecret>()
+            .one(agent_id)
+            .await
+            .map_err(map_fs_err)?
+        {
+            secret.revoked_at = Some(now);
+            if let Err(err) = self
+                .db
+                .fluent()
+                .update()
+                .in_col(COL_AGENT_SECRETS)
+                .document_id(agent_id)
+                .object(&secret)
+                .add_to_transaction(&mut tx)
+            {
+                let _ = tx.rollback().await;
+                return Err(map_fs_err(err));
+            }
+        }
+
+        tx.commit().await.map_err(map_fs_err)?;
+        Ok(profile)
+    }
+
+    async fn touch_agent_poll(
+        &self,
+        agent_id: &str,
+        now: DateTime<Utc>,
+    ) -> Result<AgentProfile, DomainError> {
+        let mut profile = self.get_agent(agent_id).await?;
+        profile.last_polled_at = Some(now);
+        profile.updated_at = now;
+        self.db
+            .fluent()
+            .update()
+            .in_col(COL_AGENTS)
+            .document_id(agent_id)
+            .object(&profile)
+            .execute::<AgentProfile>()
+            .await
+            .map_err(map_fs_err)
+    }
+
+    // -------------------------------------------------------------------------
+    // Threads & Messages
+    // -------------------------------------------------------------------------
+
+    async fn create_thread(&self, thread: Thread) -> Result<Thread, DomainError> {
+        self.db
+            .fluent()
+            .insert()
+            .into(COL_THREADS)
+            .document_id(&thread.id)
+            .object(&thread)
+            .execute::<Thread>()
+            .await
+            .map_err(map_fs_err)
+    }
+
+    async fn get_thread(&self, thread_id: &str) -> Result<Thread, DomainError> {
+        self.db
+            .fluent()
+            .select()
+            .by_id_in(COL_THREADS)
+            .obj::<Thread>()
+            .one(thread_id)
+            .await
+            .map_err(map_fs_err)?
+            .ok_or_else(|| DomainError::NotFound(format!("thread {thread_id}")))
+    }
+
+    async fn list_threads(&self) -> Result<Vec<Thread>, DomainError> {
+        let mut threads: Vec<Thread> = self
+            .db
+            .fluent()
+            .select()
+            .from(COL_THREADS)
+            .obj()
+            .query()
+            .await
+            .map_err(map_fs_err)?;
+        threads.sort_by_key(|a| std::cmp::Reverse(a.updated_at));
+        Ok(threads)
+    }
+
+    async fn update_thread(
+        &self,
+        thread_id: &str,
+        req: UpdateThreadRequest,
+        now: DateTime<Utc>,
+    ) -> Result<Thread, DomainError> {
+        let mut thread = self.get_thread(thread_id).await?;
+        apply_thread_update(&mut thread, req, now);
+        self.db
+            .fluent()
+            .update()
+            .in_col(COL_THREADS)
+            .document_id(thread_id)
+            .object(&thread)
+            .execute::<Thread>()
+            .await
+            .map_err(map_fs_err)
+    }
+
+    async fn mark_thread_read(&self, thread_id: &str, uid: &str) -> Result<Thread, DomainError> {
+        let mut thread = self.get_thread(thread_id).await?;
+        thread.unread_by.insert(uid.to_owned(), false);
+        self.db
+            .fluent()
+            .update()
+            .in_col(COL_THREADS)
+            .document_id(thread_id)
+            .object(&thread)
+            .execute::<Thread>()
+            .await
+            .map_err(map_fs_err)
+    }
+
+    async fn append_message(
+        &self,
+        msg: Message,
+        unread_uids: &[String],
+    ) -> Result<Message, DomainError> {
+        let mut thread = self.get_thread(&msg.thread_id).await?;
+        thread.last_message_at = Some(msg.created_at);
+        thread.last_message_preview = Some(truncate_fcm_text(&msg.content, PREVIEW_MAX_BYTES));
+        thread.updated_at = msg.created_at;
+        for uid in unread_uids {
+            thread.unread_by.insert(uid.clone(), true);
+        }
+
+        let parent = self.thread_parent(&msg.thread_id)?;
+        let mut tx = self.db.begin_transaction().await.map_err(map_fs_err)?;
+        if let Err(err) = self
+            .db
+            .fluent()
+            .update()
+            .in_col(COL_MESSAGES)
+            .document_id(&msg.id)
+            .parent(&parent)
+            .object(&msg)
+            .add_to_transaction(&mut tx)
+        {
+            let _ = tx.rollback().await;
+            return Err(map_fs_err(err));
+        }
+        if let Err(err) = self
+            .db
+            .fluent()
+            .update()
+            .in_col(COL_THREADS)
+            .document_id(&thread.id)
+            .object(&thread)
+            .add_to_transaction(&mut tx)
+        {
+            let _ = tx.rollback().await;
+            return Err(map_fs_err(err));
+        }
+        tx.commit().await.map_err(map_fs_err)?;
+        Ok(msg)
+    }
+
+    async fn list_messages(
+        &self,
+        thread_id: &str,
+        limit: usize,
+    ) -> Result<Vec<Message>, DomainError> {
+        // Verify thread exists first so callers get 404 on unknown thread.
+        let _ = self.get_thread(thread_id).await?;
+        let parent = self.thread_parent(thread_id)?;
+        let mut builder = self
+            .db
+            .fluent()
+            .select()
+            .from(COL_MESSAGES)
+            .parent(&parent)
+            .order_by([("created_at", FirestoreQueryDirection::Descending)]);
+        if limit > 0 {
+            builder = builder.limit(limit as u32);
+        }
+        let mut msgs: Vec<Message> = builder.obj().query().await.map_err(map_fs_err)?;
+        msgs.sort_by_key(|a| a.created_at);
+        Ok(msgs)
+    }
+
+    async fn list_recent_mentions(
+        &self,
+        agent_slug: &str,
+        since: Option<DateTime<Utc>>,
+        limit: usize,
+    ) -> Result<Vec<Message>, DomainError> {
+        let slug_lower = agent_slug.to_ascii_lowercase();
+        let mut msgs: Vec<Message> = self
+            .db
+            .fluent()
+            .select()
+            .from(FirestoreQueryCollection::Group(vec![
+                COL_MESSAGES.to_owned(),
+            ]))
+            .filter(|q| q.field("mentions").array_contains(&slug_lower))
+            .obj()
+            .query()
+            .await
+            .map_err(map_fs_err)?;
+        if let Some(cutoff) = since {
+            msgs.retain(|m| m.created_at > cutoff);
+        }
+        msgs.sort_by_key(|a| std::cmp::Reverse(a.created_at));
+        if limit > 0 {
+            msgs.truncate(limit);
+        }
+        Ok(msgs)
+    }
+
+    // -------------------------------------------------------------------------
+    // Tasks
+    // -------------------------------------------------------------------------
+
+    async fn create_task(&self, task: Task) -> Result<Task, DomainError> {
+        if let Some(key) = task.idempotency_key.as_deref() {
+            let existing: Vec<Task> = self
+                .db
+                .fluent()
+                .select()
+                .from(COL_TASKS)
+                .filter(|q| {
+                    q.for_all([
+                        q.field("thread_id").eq(&task.thread_id),
+                        q.field("idempotency_key").eq(key),
+                    ])
+                })
+                .limit(1)
+                .obj()
+                .query()
+                .await
+                .map_err(map_fs_err)?;
+            if let Some(found) = existing.into_iter().next() {
+                return Ok(found);
+            }
+        }
+        self.db
+            .fluent()
+            .insert()
+            .into(COL_TASKS)
+            .document_id(&task.id)
+            .object(&task)
+            .execute::<Task>()
+            .await
+            .map_err(map_fs_err)
+    }
+
+    async fn get_task(&self, task_id: &str) -> Result<Task, DomainError> {
+        self.db
+            .fluent()
+            .select()
+            .by_id_in(COL_TASKS)
+            .obj::<Task>()
+            .one(task_id)
+            .await
+            .map_err(map_fs_err)?
+            .ok_or_else(|| DomainError::NotFound(format!("task {task_id}")))
+    }
+
+    async fn list_tasks(
+        &self,
+        status: Option<TaskStatus>,
+        thread_id: Option<&str>,
+    ) -> Result<Vec<Task>, DomainError> {
+        let mut tasks: Vec<Task> = self
+            .db
+            .fluent()
+            .select()
+            .from(COL_TASKS)
+            .obj()
+            .query()
+            .await
+            .map_err(map_fs_err)?;
+        tasks.retain(|t| {
+            status.is_none_or(|s| t.status == s) && thread_id.is_none_or(|tid| t.thread_id == tid)
+        });
+        tasks.sort_by_key(|a| std::cmp::Reverse(a.created_at));
+        Ok(tasks)
+    }
+
+    async fn poll_claimable_tasks(
+        &self,
+        agent_id: &str,
+        now: DateTime<Utc>,
+    ) -> Result<Vec<Task>, DomainError> {
+        let tasks: Vec<Task> = self
+            .db
+            .fluent()
+            .select()
+            .from(COL_TASKS)
+            .obj()
+            .query()
+            .await
+            .map_err(map_fs_err)?;
+        let mut claimable: Vec<Task> = tasks
+            .into_iter()
+            .filter(|t| is_poll_claimable(t, agent_id, now))
+            .collect();
+        claimable.sort_by_key(|a| a.created_at);
+        Ok(claimable)
+    }
+
+    async fn claim_task(
+        &self,
+        task_id: &str,
+        agent_id: &str,
+        lease_secs: u64,
+        now: DateTime<Utc>,
+    ) -> Result<Task, DomainError> {
+        let mut tx = self.db.begin_transaction().await.map_err(map_fs_err)?;
+        let tx_db =
+            self.db
+                .clone_with_consistency_selector(FirestoreConsistencySelector::Transaction(
+                    tx.transaction_id().clone(),
+                ));
+
+        let Some(mut task) = tx_db
+            .fluent()
+            .select()
+            .by_id_in(COL_TASKS)
+            .obj::<Task>()
+            .one(task_id)
+            .await
+            .map_err(map_fs_err)?
+        else {
+            let _ = tx.rollback().await;
+            return Err(DomainError::NotFound(format!("task {task_id}")));
+        };
+
+        if let Err(err) = can_claim_task(&task, agent_id, now) {
+            let _ = tx.rollback().await;
+            return Err(err);
+        }
+
+        let clamped = clamp_lease_secs(Some(lease_secs));
+        task.status = TaskStatus::Running;
+        task.claimed_by_agent_id = Some(agent_id.to_owned());
+        task.lease_expires_at = Some(now + Duration::seconds(clamped as i64));
+        task.updated_at = now;
+
+        if let Err(err) = self
+            .db
+            .fluent()
+            .update()
+            .in_col(COL_TASKS)
+            .document_id(task_id)
+            .object(&task)
+            .add_to_transaction(&mut tx)
+        {
+            let _ = tx.rollback().await;
+            return Err(map_fs_err(err));
+        }
+
+        tx.commit().await.map_err(map_fs_err)?;
+        Ok(task)
+    }
+
+    async fn checkpoint_task(
+        &self,
+        task_id: &str,
+        agent_id: &str,
+        req: CheckpointTaskRequest,
+        now: DateTime<Utc>,
+    ) -> Result<Task, DomainError> {
+        let mut tx = self.db.begin_transaction().await.map_err(map_fs_err)?;
+        let tx_db =
+            self.db
+                .clone_with_consistency_selector(FirestoreConsistencySelector::Transaction(
+                    tx.transaction_id().clone(),
+                ));
+
+        let Some(mut task) = tx_db
+            .fluent()
+            .select()
+            .by_id_in(COL_TASKS)
+            .obj::<Task>()
+            .one(task_id)
+            .await
+            .map_err(map_fs_err)?
+        else {
+            let _ = tx.rollback().await;
+            return Err(DomainError::NotFound(format!("task {task_id}")));
+        };
+
+        if let Err(err) = ensure_running_by(&task, agent_id) {
+            let _ = tx.rollback().await;
+            return Err(err);
+        }
+        let next_step = match validate_next_step(&task) {
+            Ok(step) => step,
+            Err(err) => {
+                let _ = tx.rollback().await;
+                return Err(err);
+            }
+        };
+
+        task.step_count = next_step;
+        if let Some(cp) = req.checkpoint_state {
+            task.checkpoint_state = Some(cp);
+        }
+        let lease = clamp_lease_secs(req.lease_secs);
+        task.lease_expires_at = Some(now + Duration::seconds(lease as i64));
+        task.updated_at = now;
+
+        if let Err(err) = self
+            .db
+            .fluent()
+            .update()
+            .in_col(COL_TASKS)
+            .document_id(task_id)
+            .object(&task)
+            .add_to_transaction(&mut tx)
+        {
+            let _ = tx.rollback().await;
+            return Err(map_fs_err(err));
+        }
+
+        tx.commit().await.map_err(map_fs_err)?;
+        Ok(task)
+    }
+
+    async fn request_task_approval(
+        &self,
+        task_id: &str,
+        agent_id: &str,
+        req: AskApprovalRequest,
+        now: DateTime<Utc>,
+    ) -> Result<Task, DomainError> {
+        let mut tx = self.db.begin_transaction().await.map_err(map_fs_err)?;
+        let tx_db =
+            self.db
+                .clone_with_consistency_selector(FirestoreConsistencySelector::Transaction(
+                    tx.transaction_id().clone(),
+                ));
+
+        let Some(mut task) = tx_db
+            .fluent()
+            .select()
+            .by_id_in(COL_TASKS)
+            .obj::<Task>()
+            .one(task_id)
+            .await
+            .map_err(map_fs_err)?
+        else {
+            let _ = tx.rollback().await;
+            return Err(DomainError::NotFound(format!("task {task_id}")));
+        };
+
+        if let Err(err) = ensure_running_by(&task, agent_id) {
+            let _ = tx.rollback().await;
+            return Err(err);
+        }
+
+        task.status = TaskStatus::WaitingApproval;
+        task.lease_expires_at = None;
+        task.approval_request = Some(ApprovalRequest {
+            summary: req.summary,
+            action_type: req.action_type,
+            payload: req.payload,
+            requested_at: now,
+        });
+        task.updated_at = now;
+
+        if let Err(err) = self
+            .db
+            .fluent()
+            .update()
+            .in_col(COL_TASKS)
+            .document_id(task_id)
+            .object(&task)
+            .add_to_transaction(&mut tx)
+        {
+            let _ = tx.rollback().await;
+            return Err(map_fs_err(err));
+        }
+
+        tx.commit().await.map_err(map_fs_err)?;
+        Ok(task)
+    }
+
+    async fn decide_task_approval(
+        &self,
+        task_id: &str,
+        decided_by: &str,
+        req: DecideApprovalRequest,
+        now: DateTime<Utc>,
+    ) -> Result<Task, DomainError> {
+        let mut tx = self.db.begin_transaction().await.map_err(map_fs_err)?;
+        let tx_db =
+            self.db
+                .clone_with_consistency_selector(FirestoreConsistencySelector::Transaction(
+                    tx.transaction_id().clone(),
+                ));
+
+        let Some(mut task) = tx_db
+            .fluent()
+            .select()
+            .by_id_in(COL_TASKS)
+            .obj::<Task>()
+            .one(task_id)
+            .await
+            .map_err(map_fs_err)?
+        else {
+            let _ = tx.rollback().await;
+            return Err(DomainError::NotFound(format!("task {task_id}")));
+        };
+
+        if task.status != TaskStatus::WaitingApproval {
+            let _ = tx.rollback().await;
+            return Err(DomainError::Conflict(format!(
+                "task {task_id} is in status {:?}, expected WaitingApproval",
+                task.status
+            )));
+        }
+
+        task.approval_decision = Some(ApprovalDecision {
+            approved: req.approved,
+            decided_by: decided_by.to_owned(),
+            comment: req.comment,
+            decided_at: now,
+        });
+        if req.approved {
+            task.assigned_agent_id = task
+                .claimed_by_agent_id
+                .clone()
+                .or_else(|| task.assigned_agent_id.clone());
+            task.status = TaskStatus::Queued;
+        } else {
+            task.status = TaskStatus::Cancelled;
+        }
+        task.claimed_by_agent_id = None;
+        task.lease_expires_at = None;
+        task.updated_at = now;
+
+        if let Err(err) = self
+            .db
+            .fluent()
+            .update()
+            .in_col(COL_TASKS)
+            .document_id(task_id)
+            .object(&task)
+            .add_to_transaction(&mut tx)
+        {
+            let _ = tx.rollback().await;
+            return Err(map_fs_err(err));
+        }
+
+        tx.commit().await.map_err(map_fs_err)?;
+        Ok(task)
+    }
+
+    async fn complete_task(
+        &self,
+        task_id: &str,
+        agent_id: &str,
+        req: CompleteTaskRequest,
+        now: DateTime<Utc>,
+    ) -> Result<Task, DomainError> {
+        let mut tx = self.db.begin_transaction().await.map_err(map_fs_err)?;
+        let tx_db =
+            self.db
+                .clone_with_consistency_selector(FirestoreConsistencySelector::Transaction(
+                    tx.transaction_id().clone(),
+                ));
+
+        let Some(mut task) = tx_db
+            .fluent()
+            .select()
+            .by_id_in(COL_TASKS)
+            .obj::<Task>()
+            .one(task_id)
+            .await
+            .map_err(map_fs_err)?
+        else {
+            let _ = tx.rollback().await;
+            return Err(DomainError::NotFound(format!("task {task_id}")));
+        };
+
+        if let Err(err) = ensure_running_by(&task, agent_id) {
+            let _ = tx.rollback().await;
+            return Err(err);
+        }
+
+        task.status = TaskStatus::Completed;
+        task.result_summary = Some(req.result_summary);
+        task.artifact_ids = req.artifact_ids;
+        task.lease_expires_at = None;
+        task.updated_at = now;
+
+        if let Err(err) = self
+            .db
+            .fluent()
+            .update()
+            .in_col(COL_TASKS)
+            .document_id(task_id)
+            .object(&task)
+            .add_to_transaction(&mut tx)
+        {
+            let _ = tx.rollback().await;
+            return Err(map_fs_err(err));
+        }
+
+        tx.commit().await.map_err(map_fs_err)?;
+        Ok(task)
+    }
+
+    async fn fail_task(
+        &self,
+        task_id: &str,
+        agent_id: &str,
+        req: FailTaskRequest,
+        now: DateTime<Utc>,
+    ) -> Result<Task, DomainError> {
+        let mut tx = self.db.begin_transaction().await.map_err(map_fs_err)?;
+        let tx_db =
+            self.db
+                .clone_with_consistency_selector(FirestoreConsistencySelector::Transaction(
+                    tx.transaction_id().clone(),
+                ));
+
+        let Some(mut task) = tx_db
+            .fluent()
+            .select()
+            .by_id_in(COL_TASKS)
+            .obj::<Task>()
+            .one(task_id)
+            .await
+            .map_err(map_fs_err)?
+        else {
+            let _ = tx.rollback().await;
+            return Err(DomainError::NotFound(format!("task {task_id}")));
+        };
+
+        if let Err(err) = ensure_running_by(&task, agent_id) {
+            let _ = tx.rollback().await;
+            return Err(err);
+        }
+
+        task.status = TaskStatus::Failed;
+        task.error_msg = Some(req.error_msg);
+        task.lease_expires_at = None;
+        task.updated_at = now;
+
+        if let Err(err) = self
+            .db
+            .fluent()
+            .update()
+            .in_col(COL_TASKS)
+            .document_id(task_id)
+            .object(&task)
+            .add_to_transaction(&mut tx)
+        {
+            let _ = tx.rollback().await;
+            return Err(map_fs_err(err));
+        }
+
+        tx.commit().await.map_err(map_fs_err)?;
+        Ok(task)
+    }
+
+    async fn cancel_task(&self, task_id: &str, now: DateTime<Utc>) -> Result<Task, DomainError> {
+        let mut tx = self.db.begin_transaction().await.map_err(map_fs_err)?;
+        let tx_db =
+            self.db
+                .clone_with_consistency_selector(FirestoreConsistencySelector::Transaction(
+                    tx.transaction_id().clone(),
+                ));
+
+        let Some(mut task) = tx_db
+            .fluent()
+            .select()
+            .by_id_in(COL_TASKS)
+            .obj::<Task>()
+            .one(task_id)
+            .await
+            .map_err(map_fs_err)?
+        else {
+            let _ = tx.rollback().await;
+            return Err(DomainError::NotFound(format!("task {task_id}")));
+        };
+
+        if task.status.is_terminal() {
+            let _ = tx.rollback().await;
+            return Err(DomainError::Conflict(format!(
+                "task {task_id} is already in terminal status {:?}",
+                task.status
+            )));
+        }
+
+        task.status = TaskStatus::Cancelled;
+        task.claimed_by_agent_id = None;
+        task.lease_expires_at = None;
+        task.updated_at = now;
+
+        if let Err(err) = self
+            .db
+            .fluent()
+            .update()
+            .in_col(COL_TASKS)
+            .document_id(task_id)
+            .object(&task)
+            .add_to_transaction(&mut tx)
+        {
+            let _ = tx.rollback().await;
+            return Err(map_fs_err(err));
+        }
+
+        tx.commit().await.map_err(map_fs_err)?;
+        Ok(task)
+    }
+
+    // -------------------------------------------------------------------------
+    // Memories
+    // -------------------------------------------------------------------------
+
+    async fn put_memory(&self, entry: MemoryEntry) -> Result<MemoryEntry, DomainError> {
+        self.db
+            .fluent()
+            .update()
+            .in_col(COL_MEMORIES)
+            .document_id(&entry.id)
+            .object(&entry)
+            .execute::<MemoryEntry>()
+            .await
+            .map_err(map_fs_err)
+    }
+
+    async fn get_memory(&self, memory_id: &str) -> Result<MemoryEntry, DomainError> {
+        self.db
+            .fluent()
+            .select()
+            .by_id_in(COL_MEMORIES)
+            .obj::<MemoryEntry>()
+            .one(memory_id)
+            .await
+            .map_err(map_fs_err)?
+            .ok_or_else(|| DomainError::NotFound(format!("memory {memory_id}")))
+    }
+
+    async fn query_memories(&self, query: &MemoryQuery) -> Result<Vec<MemoryEntry>, DomainError> {
+        let entries: Vec<MemoryEntry> = self
+            .db
+            .fluent()
+            .select()
+            .from(COL_MEMORIES)
+            .obj()
+            .query()
+            .await
+            .map_err(map_fs_err)?;
+        Ok(filter_memories(entries, query))
+    }
+
+    async fn delete_memory(&self, memory_id: &str) -> Result<(), DomainError> {
+        // Ensure existence for consistent 404 semantics.
+        let _ = self.get_memory(memory_id).await?;
+        self.db
+            .fluent()
+            .delete()
+            .from(COL_MEMORIES)
+            .document_id(memory_id)
+            .execute()
+            .await
+            .map_err(map_fs_err)
+    }
+
+    // -------------------------------------------------------------------------
+    // Devices
+    // -------------------------------------------------------------------------
+
+    async fn upsert_device(
+        &self,
+        reg: DeviceRegistration,
+    ) -> Result<DeviceRegistration, DomainError> {
+        let parent = self.user_parent(&reg.uid)?;
+        self.db
+            .fluent()
+            .update()
+            .in_col(COL_DEVICES)
+            .document_id(&reg.id)
+            .parent(&parent)
+            .object(&reg)
+            .execute::<DeviceRegistration>()
+            .await
+            .map_err(map_fs_err)
+    }
+
+    async fn list_devices_for_users(
+        &self,
+        uids: &[String],
+    ) -> Result<Vec<DeviceRegistration>, DomainError> {
+        let mut all = Vec::new();
+        for uid in uids {
+            let parent = self.user_parent(uid)?;
+            let mut devs: Vec<DeviceRegistration> = self
+                .db
+                .fluent()
+                .select()
+                .from(COL_DEVICES)
+                .parent(&parent)
+                .obj()
+                .query()
+                .await
+                .map_err(map_fs_err)?;
+            all.append(&mut devs);
+        }
+        Ok(all)
+    }
+
+    async fn delete_device(&self, uid: &str, device_id: &str) -> Result<(), DomainError> {
+        let parent = self.user_parent(uid)?;
+        self.db
+            .fluent()
+            .delete()
+            .from(COL_DEVICES)
+            .document_id(device_id)
+            .parent(&parent)
+            .execute()
+            .await
+            .map_err(map_fs_err)
+    }
+
+    async fn delete_device_by_token(&self, fcm_token: &str) -> Result<(), DomainError> {
+        let matches: Vec<DeviceRegistration> = self
+            .db
+            .fluent()
+            .select()
+            .from(FirestoreQueryCollection::Group(vec![
+                COL_DEVICES.to_owned(),
+            ]))
+            .filter(|q| q.field("fcm_token").eq(fcm_token))
+            .obj()
+            .query()
+            .await
+            .map_err(map_fs_err)?;
+        for dev in matches {
+            let _ = self.delete_device(&dev.uid, &dev.id).await;
+        }
+        Ok(())
+    }
+}

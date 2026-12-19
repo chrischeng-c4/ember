@@ -1,0 +1,407 @@
+// Ember Hub — Browser Firebase Bridge (ES Module)
+// Exposes `window.__emberFirebase` for the Rust/WASM Weave workspace island.
+
+const FIREBASE_SDK_VERSION = "13.4.0";
+const FIREBASE_CDN = `https://www.gstatic.com/firebasejs/${FIREBASE_SDK_VERSION}`;
+const MANUAL_SESSION_KEY = "ember.manual_session.v1";
+
+const state = {
+  initialized: false,
+  initPromise: null,
+  config: null,
+  app: null,
+  auth: null,
+  authMod: null,
+  db: null,
+  firestoreMod: null,
+  messaging: null,
+  currentUser: null,
+  manualToken: null,
+  authListeners: new Set(),
+};
+
+function toAuthUser(fbUser, isDemo = false) {
+  if (!fbUser) return null;
+  return {
+    uid: fbUser.uid || "",
+    email: fbUser.email || "",
+    display_name: fbUser.displayName || fbUser.display_name || "",
+    is_demo: Boolean(isDemo),
+  };
+}
+
+function notifyAuthListeners(user) {
+  state.currentUser = user;
+  for (const listener of state.authListeners) {
+    try {
+      listener(user);
+    } catch (err) {
+      console.warn("[ember-bridge] auth listener error:", err);
+    }
+  }
+}
+
+function restoreManualSession() {
+  try {
+    const raw = window.sessionStorage?.getItem(MANUAL_SESSION_KEY);
+    if (!raw) return;
+    const parsed = JSON.parse(raw);
+    if (parsed && typeof parsed.token === "string" && parsed.token.length > 0) {
+      state.manualToken = parsed.token;
+      state.currentUser = {
+        uid: parsed.uid || "local-dev",
+        email: parsed.email || "local@ember.dev",
+        display_name: parsed.display_name || "Local Owner",
+        is_demo: true,
+      };
+    }
+  } catch {
+    // Ignore storage errors in private browsing modes.
+  }
+}
+
+function parseHostPort(hostPort) {
+  const cleaned = hostPort.replace(/^https?:\/\//, "").trim();
+  const lastColon = cleaned.lastIndexOf(":");
+  if (lastColon <= 0) {
+    return { host: cleaned || "127.0.0.1", port: 8080 };
+  }
+  const host = cleaned.slice(0, lastColon);
+  const port = Number.parseInt(cleaned.slice(lastColon + 1), 10) || 8080;
+  return { host, port };
+}
+
+async function fetchClientConfig() {
+  try {
+    const resp = await fetch("/api/v1/config", {
+      headers: { Accept: "application/json" },
+    });
+    if (!resp.ok) {
+      throw new Error(`HTTP ${resp.status}`);
+    }
+    return await resp.json();
+  } catch (err) {
+    console.warn("[ember-bridge] failed to fetch /api/v1/config, using offline defaults:", err);
+    return {
+      firebase_api_key: "",
+      firebase_auth_domain: "",
+      firebase_project_id: "",
+      firebase_storage_bucket: "",
+      firebase_messaging_sender_id: "",
+      firebase_app_id: "",
+      vapid_key: null,
+      app_check_site_key: null,
+      auth_emulator_url: null,
+      firestore_emulator_host: null,
+      allowed_uids: [],
+      demo_users: [],
+    };
+  }
+}
+
+async function init() {
+  if (state.initialized && state.config) {
+    return state.config;
+  }
+  if (state.initPromise) {
+    return state.initPromise;
+  }
+
+  state.initPromise = (async () => {
+    restoreManualSession();
+    const cfg = await fetchClientConfig();
+    state.config = cfg;
+
+    const hasFirebaseConfig = Boolean(
+      cfg.firebase_project_id || cfg.auth_emulator_url || cfg.firestore_emulator_host
+    );
+
+    if (hasFirebaseConfig) {
+      try {
+        const appMod = await import(`${FIREBASE_CDN}/firebase-app.js`);
+        const authMod = await import(`${FIREBASE_CDN}/firebase-auth.js`);
+        const firestoreMod = await import(`${FIREBASE_CDN}/firebase-firestore.js`);
+
+        state.authMod = authMod;
+        state.firestoreMod = firestoreMod;
+
+        if (window.__weaveFirebase?.app) {
+          state.app = window.__weaveFirebase.app;
+        } else if (appMod.getApps().length > 0) {
+          state.app = appMod.getApp();
+        } else {
+          state.app = appMod.initializeApp({
+            apiKey: cfg.firebase_api_key || "demo-ember-api-key",
+            authDomain: cfg.firebase_auth_domain || `${cfg.firebase_project_id || "demo-ember"}.firebaseapp.com`,
+            projectId: cfg.firebase_project_id || "demo-ember",
+            storageBucket: cfg.firebase_storage_bucket || "",
+            messagingSenderId: cfg.firebase_messaging_sender_id || "",
+            appId: cfg.firebase_app_id || "1:000000000000:web:ember",
+          });
+        }
+
+        state.auth = authMod.getAuth(state.app);
+        if (cfg.auth_emulator_url) {
+          try {
+            authMod.connectAuthEmulator(state.auth, cfg.auth_emulator_url, {
+              disableWarnings: true,
+            });
+          } catch {
+            // Already connected on HMR/re-init.
+          }
+        }
+
+        state.db = firestoreMod.getFirestore(state.app);
+        if (cfg.firestore_emulator_host) {
+          try {
+            const { host, port } = parseHostPort(cfg.firestore_emulator_host);
+            firestoreMod.connectFirestoreEmulator(state.db, host, port);
+          } catch {
+            // Already connected.
+          }
+        }
+
+        authMod.onAuthStateChanged(state.auth, (fbUser) => {
+          if (fbUser) {
+            state.manualToken = null;
+            const isDemo = Boolean(cfg.auth_emulator_url);
+            notifyAuthListeners(toAuthUser(fbUser, isDemo));
+          } else if (!state.manualToken) {
+            notifyAuthListeners(null);
+          }
+        });
+      } catch (err) {
+        console.warn("[ember-bridge] Firebase SDK unavailable (offline/in-memory mode):", err);
+      }
+    }
+
+    state.initialized = true;
+    if (state.currentUser) {
+      notifyAuthListeners(state.currentUser);
+    }
+    return cfg;
+  })();
+
+  return state.initPromise;
+}
+
+async function signInGoogle() {
+  await init();
+  if (!state.auth || !state.authMod) {
+    throw new Error("Firebase Auth is not configured or offline. Use the emulator or manual token fallback.");
+  }
+  const provider = new state.authMod.GoogleAuthProvider();
+  const cred = await state.authMod.signInWithPopup(state.auth, provider);
+  const user = toAuthUser(cred.user, false);
+  notifyAuthListeners(user);
+  return user;
+}
+
+async function signInEmulatorDemo(email, password, displayName) {
+  await init();
+  if (!state.auth || !state.authMod) {
+    throw new Error("Firebase Auth Emulator is not reachable. Try the manual token fallback.");
+  }
+
+  let cred;
+  try {
+    cred = await state.authMod.signInWithEmailAndPassword(state.auth, email, password);
+  } catch (err) {
+    const code = err?.code || "";
+    if (
+      code === "auth/user-not-found" ||
+      code === "auth/invalid-credential" ||
+      code === "auth/invalid-login-credentials"
+    ) {
+      cred = await state.authMod.createUserWithEmailAndPassword(state.auth, email, password);
+    } else {
+      throw err;
+    }
+  }
+
+  if (displayName && cred.user && cred.user.displayName !== displayName) {
+    try {
+      await state.authMod.updateProfile(cred.user, { displayName });
+    } catch {
+      // Non-fatal in emulator.
+    }
+  }
+
+  const user = toAuthUser(
+    {
+      uid: cred.user.uid,
+      email: cred.user.email || email,
+      displayName: displayName || cred.user.displayName || email,
+    },
+    true
+  );
+  notifyAuthListeners(user);
+  return user;
+}
+
+async function setManualToken(token, displayName) {
+  const trimmed = String(token || "").trim();
+  if (!trimmed) {
+    throw new Error("Token cannot be empty.");
+  }
+  state.manualToken = trimmed;
+  const user = {
+    uid: "manual-token-user",
+    email: "dev@ember.local",
+    display_name: String(displayName || "").trim() || "Local Owner",
+    is_demo: true,
+  };
+  try {
+    window.sessionStorage?.setItem(
+      MANUAL_SESSION_KEY,
+      JSON.stringify({ token: trimmed, ...user })
+    );
+  } catch {
+    // Ignore storage failures.
+  }
+  notifyAuthListeners(user);
+  return user;
+}
+
+async function signOut() {
+  state.manualToken = null;
+  try {
+    window.sessionStorage?.removeItem(MANUAL_SESSION_KEY);
+  } catch {
+    // Ignore.
+  }
+  if (state.auth && state.authMod) {
+    try {
+      await state.authMod.signOut(state.auth);
+    } catch (err) {
+      console.warn("[ember-bridge] Firebase signOut warning:", err);
+    }
+  }
+  notifyAuthListeners(null);
+}
+
+async function getIdToken() {
+  if (state.auth?.currentUser) {
+    try {
+      return await state.auth.currentUser.getIdToken();
+    } catch (err) {
+      console.warn("[ember-bridge] getIdToken failed:", err);
+    }
+  }
+  return state.manualToken || null;
+}
+
+async function getAppCheckToken() {
+  try {
+    if (typeof window.__weaveFirebase?.token === "function") {
+      const tok = await window.__weaveFirebase.token();
+      return tok || null;
+    }
+  } catch {
+    // App Check is optional.
+  }
+  return null;
+}
+
+function onAuthChange(callback) {
+  if (typeof callback !== "function") {
+    return () => {};
+  }
+  state.authListeners.add(callback);
+  if (state.initialized) {
+    try {
+      callback(state.currentUser);
+    } catch (err) {
+      console.warn("[ember-bridge] immediate auth callback error:", err);
+    }
+  }
+  return () => {
+    state.authListeners.delete(callback);
+  };
+}
+
+function subscribeCollection(path, callback) {
+  if (!state.db || !state.firestoreMod || typeof callback !== "function") {
+    return () => {};
+  }
+  try {
+    const segments = String(path)
+      .split("/")
+      .map((s) => s.trim())
+      .filter(Boolean);
+    if (segments.length === 0) {
+      return () => {};
+    }
+    const colRef = state.firestoreMod.collection(state.db, ...segments);
+    let initial = true;
+    const unsub = state.firestoreMod.onSnapshot(
+      colRef,
+      () => {
+        if (initial) {
+          initial = false;
+          return;
+        }
+        try {
+          callback();
+        } catch (err) {
+          console.warn("[ember-bridge] snapshot callback error:", err);
+        }
+      },
+      (err) => {
+        // Gracefully ignore permission/offline errors (e.g. local in-memory mode).
+        console.debug(`[ember-bridge] snapshot(${path}) inactive:`, err?.message || err);
+      }
+    );
+    return unsub;
+  } catch (err) {
+    console.debug(`[ember-bridge] subscribeCollection(${path}) skipped:`, err);
+    return () => {};
+  }
+}
+
+async function enablePush() {
+  await init();
+  if (typeof Notification === "undefined" || !("serviceWorker" in navigator)) {
+    throw new Error("This browser does not support Web Push notifications.");
+  }
+  const permission = await Notification.requestPermission();
+  if (permission !== "granted") {
+    throw new Error("Notification permission was not granted.");
+  }
+
+  const registration = await navigator.serviceWorker.register("/firebase-messaging-sw.js");
+  if (!state.app || !state.config?.vapid_key) {
+    throw new Error("FCM VAPID key or Firebase app is not configured on this server.");
+  }
+
+  const messagingMod = await import(`${FIREBASE_CDN}/firebase-messaging.js`);
+  const supported = await messagingMod.isSupported();
+  if (!supported) {
+    throw new Error("Firebase Cloud Messaging is not supported in this browser.");
+  }
+
+  if (!state.messaging) {
+    state.messaging = messagingMod.getMessaging(state.app);
+  }
+  const token = await messagingMod.getToken(state.messaging, {
+    vapidKey: state.config.vapid_key,
+    serviceWorkerRegistration: registration,
+  });
+  if (!token) {
+    throw new Error("Failed to obtain FCM registration token.");
+  }
+  return token;
+}
+
+window.__emberFirebase = {
+  init,
+  signInGoogle,
+  signInEmulatorDemo,
+  setManualToken,
+  signOut,
+  getIdToken,
+  getAppCheckToken,
+  onAuthChange,
+  subscribeCollection,
+  enablePush,
+};

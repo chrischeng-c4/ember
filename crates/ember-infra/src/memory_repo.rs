@@ -1,0 +1,909 @@
+use std::collections::HashMap;
+use std::sync::Arc;
+
+use async_trait::async_trait;
+use chrono::{DateTime, Duration, Utc};
+use ember_domain::{
+    AgentProfile, AgentSecret, AgentStatus, ApprovalDecision, ApprovalRequest, AskApprovalRequest,
+    CheckpointTaskRequest, CompleteTaskRequest, DecideApprovalRequest, DeviceRegistration,
+    DomainError, FailTaskRequest, MemoryEntry, MemoryQuery, Message, Task, TaskStatus, Thread,
+    UpdateThreadRequest, can_claim_task, clamp_lease_secs, ensure_running_by, truncate_fcm_text,
+    validate_next_step, verify_hash_ct,
+};
+use tokio::sync::RwLock;
+
+use crate::repo::{Repository, apply_thread_update, filter_memories, is_poll_claimable};
+
+const PREVIEW_MAX_BYTES: usize = 160;
+
+#[derive(Default)]
+struct StoreState {
+    agents: HashMap<String, AgentProfile>,
+    agent_secrets: HashMap<String, AgentSecret>,
+    threads: HashMap<String, Thread>,
+    messages: HashMap<String, Vec<Message>>,
+    tasks: HashMap<String, Task>,
+    memories: HashMap<String, MemoryEntry>,
+    /// Keyed by `(uid, device_id)`.
+    devices: HashMap<(String, String), DeviceRegistration>,
+}
+
+/// Thread-safe in-memory [`Repository`] for local development and unit tests.
+#[derive(Clone, Default)]
+pub struct InMemoryRepository {
+    state: Arc<RwLock<StoreState>>,
+}
+
+impl InMemoryRepository {
+    pub fn new() -> Self {
+        Self::default()
+    }
+}
+
+#[async_trait]
+impl Repository for InMemoryRepository {
+    async fn create_agent(
+        &self,
+        profile: AgentProfile,
+        secret: AgentSecret,
+    ) -> Result<AgentProfile, DomainError> {
+        let mut state = self.state.write().await;
+        if state.agents.contains_key(&profile.id) {
+            return Err(DomainError::Conflict(format!(
+                "agent {} already exists",
+                profile.id
+            )));
+        }
+        if state.agents.values().any(|a| a.slug == profile.slug) {
+            return Err(DomainError::Conflict(format!(
+                "agent slug {} already exists",
+                profile.slug
+            )));
+        }
+        state.agents.insert(profile.id.clone(), profile.clone());
+        state.agent_secrets.insert(profile.id.clone(), secret);
+        Ok(profile)
+    }
+
+    async fn get_agent(&self, agent_id: &str) -> Result<AgentProfile, DomainError> {
+        let state = self.state.read().await;
+        state
+            .agents
+            .get(agent_id)
+            .cloned()
+            .ok_or_else(|| DomainError::NotFound(format!("agent {agent_id}")))
+    }
+
+    async fn get_agent_by_slug(&self, slug: &str) -> Result<Option<AgentProfile>, DomainError> {
+        let state = self.state.read().await;
+        Ok(state.agents.values().find(|a| a.slug == slug).cloned())
+    }
+
+    async fn list_agents(&self) -> Result<Vec<AgentProfile>, DomainError> {
+        let state = self.state.read().await;
+        let mut agents: Vec<AgentProfile> = state.agents.values().cloned().collect();
+        agents.sort_by_key(|a| a.created_at);
+        Ok(agents)
+    }
+
+    async fn find_agent_by_key_hash(
+        &self,
+        key_hash: &str,
+    ) -> Result<Option<(AgentProfile, AgentSecret)>, DomainError> {
+        let state = self.state.read().await;
+        for secret in state.agent_secrets.values() {
+            if verify_hash_ct(&secret.key_hash, key_hash)
+                && let Some(profile) = state.agents.get(&secret.agent_id)
+            {
+                return Ok(Some((profile.clone(), secret.clone())));
+            }
+        }
+        Ok(None)
+    }
+
+    async fn rotate_agent_key(
+        &self,
+        agent_id: &str,
+        new_secret: AgentSecret,
+    ) -> Result<AgentProfile, DomainError> {
+        let mut state = self.state.write().await;
+        let profile = state
+            .agents
+            .get_mut(agent_id)
+            .ok_or_else(|| DomainError::NotFound(format!("agent {agent_id}")))?;
+        if profile.status == AgentStatus::Revoked {
+            return Err(DomainError::Conflict(format!(
+                "agent {agent_id} is revoked"
+            )));
+        }
+        profile.key_prefix = new_secret.key_prefix.clone();
+        profile.updated_at = new_secret.created_at;
+        let updated = profile.clone();
+        state.agent_secrets.insert(agent_id.to_owned(), new_secret);
+        Ok(updated)
+    }
+
+    async fn revoke_agent(
+        &self,
+        agent_id: &str,
+        now: DateTime<Utc>,
+    ) -> Result<AgentProfile, DomainError> {
+        let mut state = self.state.write().await;
+        let profile = state
+            .agents
+            .get_mut(agent_id)
+            .ok_or_else(|| DomainError::NotFound(format!("agent {agent_id}")))?;
+        profile.status = AgentStatus::Revoked;
+        profile.revoked_at = Some(now);
+        profile.updated_at = now;
+        let updated = profile.clone();
+        if let Some(secret) = state.agent_secrets.get_mut(agent_id) {
+            secret.revoked_at = Some(now);
+        }
+        Ok(updated)
+    }
+
+    async fn touch_agent_poll(
+        &self,
+        agent_id: &str,
+        now: DateTime<Utc>,
+    ) -> Result<AgentProfile, DomainError> {
+        let mut state = self.state.write().await;
+        let profile = state
+            .agents
+            .get_mut(agent_id)
+            .ok_or_else(|| DomainError::NotFound(format!("agent {agent_id}")))?;
+        profile.last_polled_at = Some(now);
+        profile.updated_at = now;
+        Ok(profile.clone())
+    }
+
+    async fn create_thread(&self, thread: Thread) -> Result<Thread, DomainError> {
+        let mut state = self.state.write().await;
+        if state.threads.contains_key(&thread.id) {
+            return Err(DomainError::Conflict(format!(
+                "thread {} already exists",
+                thread.id
+            )));
+        }
+        state.threads.insert(thread.id.clone(), thread.clone());
+        state.messages.entry(thread.id.clone()).or_default();
+        Ok(thread)
+    }
+
+    async fn get_thread(&self, thread_id: &str) -> Result<Thread, DomainError> {
+        let state = self.state.read().await;
+        state
+            .threads
+            .get(thread_id)
+            .cloned()
+            .ok_or_else(|| DomainError::NotFound(format!("thread {thread_id}")))
+    }
+
+    async fn list_threads(&self) -> Result<Vec<Thread>, DomainError> {
+        let state = self.state.read().await;
+        let mut threads: Vec<Thread> = state.threads.values().cloned().collect();
+        threads.sort_by_key(|a| std::cmp::Reverse(a.updated_at));
+        Ok(threads)
+    }
+
+    async fn update_thread(
+        &self,
+        thread_id: &str,
+        req: UpdateThreadRequest,
+        now: DateTime<Utc>,
+    ) -> Result<Thread, DomainError> {
+        let mut state = self.state.write().await;
+        let thread = state
+            .threads
+            .get_mut(thread_id)
+            .ok_or_else(|| DomainError::NotFound(format!("thread {thread_id}")))?;
+        apply_thread_update(thread, req, now);
+        Ok(thread.clone())
+    }
+
+    async fn mark_thread_read(&self, thread_id: &str, uid: &str) -> Result<Thread, DomainError> {
+        let mut state = self.state.write().await;
+        let thread = state
+            .threads
+            .get_mut(thread_id)
+            .ok_or_else(|| DomainError::NotFound(format!("thread {thread_id}")))?;
+        thread.unread_by.insert(uid.to_owned(), false);
+        Ok(thread.clone())
+    }
+
+    async fn append_message(
+        &self,
+        msg: Message,
+        unread_uids: &[String],
+    ) -> Result<Message, DomainError> {
+        let mut state = self.state.write().await;
+        let thread = state
+            .threads
+            .get_mut(&msg.thread_id)
+            .ok_or_else(|| DomainError::NotFound(format!("thread {}", msg.thread_id)))?;
+        thread.last_message_at = Some(msg.created_at);
+        thread.last_message_preview = Some(truncate_fcm_text(&msg.content, PREVIEW_MAX_BYTES));
+        thread.updated_at = msg.created_at;
+        for uid in unread_uids {
+            thread.unread_by.insert(uid.clone(), true);
+        }
+        state
+            .messages
+            .entry(msg.thread_id.clone())
+            .or_default()
+            .push(msg.clone());
+        Ok(msg)
+    }
+
+    async fn list_messages(
+        &self,
+        thread_id: &str,
+        limit: usize,
+    ) -> Result<Vec<Message>, DomainError> {
+        let state = self.state.read().await;
+        if !state.threads.contains_key(thread_id) {
+            return Err(DomainError::NotFound(format!("thread {thread_id}")));
+        }
+        let mut msgs = state.messages.get(thread_id).cloned().unwrap_or_default();
+        msgs.sort_by_key(|a| a.created_at);
+        if limit > 0 && msgs.len() > limit {
+            let start = msgs.len() - limit;
+            msgs = msgs.split_off(start);
+        }
+        Ok(msgs)
+    }
+
+    async fn list_recent_mentions(
+        &self,
+        agent_slug: &str,
+        since: Option<DateTime<Utc>>,
+        limit: usize,
+    ) -> Result<Vec<Message>, DomainError> {
+        let state = self.state.read().await;
+        let slug_lower = agent_slug.to_ascii_lowercase();
+        let mut matched: Vec<Message> = state
+            .messages
+            .values()
+            .flat_map(|list| list.iter())
+            .filter(|msg| {
+                msg.mentions
+                    .iter()
+                    .any(|m| m.to_ascii_lowercase() == slug_lower)
+                    && since.is_none_or(|cutoff| msg.created_at > cutoff)
+            })
+            .cloned()
+            .collect();
+        matched.sort_by_key(|a| std::cmp::Reverse(a.created_at));
+        if limit > 0 {
+            matched.truncate(limit);
+        }
+        Ok(matched)
+    }
+
+    async fn create_task(&self, task: Task) -> Result<Task, DomainError> {
+        let mut state = self.state.write().await;
+        if let Some(key) = task.idempotency_key.as_deref()
+            && let Some(existing) = state.tasks.values().find(|t| {
+                t.thread_id == task.thread_id && t.idempotency_key.as_deref() == Some(key)
+            })
+        {
+            return Ok(existing.clone());
+        }
+        if state.tasks.contains_key(&task.id) {
+            return Err(DomainError::Conflict(format!(
+                "task {} already exists",
+                task.id
+            )));
+        }
+        state.tasks.insert(task.id.clone(), task.clone());
+        Ok(task)
+    }
+
+    async fn get_task(&self, task_id: &str) -> Result<Task, DomainError> {
+        let state = self.state.read().await;
+        state
+            .tasks
+            .get(task_id)
+            .cloned()
+            .ok_or_else(|| DomainError::NotFound(format!("task {task_id}")))
+    }
+
+    async fn list_tasks(
+        &self,
+        status: Option<TaskStatus>,
+        thread_id: Option<&str>,
+    ) -> Result<Vec<Task>, DomainError> {
+        let state = self.state.read().await;
+        let mut tasks: Vec<Task> = state
+            .tasks
+            .values()
+            .filter(|t| {
+                status.is_none_or(|s| t.status == s)
+                    && thread_id.is_none_or(|tid| t.thread_id == tid)
+            })
+            .cloned()
+            .collect();
+        tasks.sort_by_key(|a| std::cmp::Reverse(a.created_at));
+        Ok(tasks)
+    }
+
+    async fn poll_claimable_tasks(
+        &self,
+        agent_id: &str,
+        now: DateTime<Utc>,
+    ) -> Result<Vec<Task>, DomainError> {
+        let state = self.state.read().await;
+        let mut tasks: Vec<Task> = state
+            .tasks
+            .values()
+            .filter(|t| is_poll_claimable(t, agent_id, now))
+            .cloned()
+            .collect();
+        tasks.sort_by_key(|a| a.created_at);
+        Ok(tasks)
+    }
+
+    async fn claim_task(
+        &self,
+        task_id: &str,
+        agent_id: &str,
+        lease_secs: u64,
+        now: DateTime<Utc>,
+    ) -> Result<Task, DomainError> {
+        let mut state = self.state.write().await;
+        let task = state
+            .tasks
+            .get_mut(task_id)
+            .ok_or_else(|| DomainError::NotFound(format!("task {task_id}")))?;
+        can_claim_task(task, agent_id, now)?;
+        let clamped = clamp_lease_secs(Some(lease_secs));
+        task.status = TaskStatus::Running;
+        task.claimed_by_agent_id = Some(agent_id.to_owned());
+        task.lease_expires_at = Some(now + Duration::seconds(clamped as i64));
+        task.updated_at = now;
+        Ok(task.clone())
+    }
+
+    async fn checkpoint_task(
+        &self,
+        task_id: &str,
+        agent_id: &str,
+        req: CheckpointTaskRequest,
+        now: DateTime<Utc>,
+    ) -> Result<Task, DomainError> {
+        let mut state = self.state.write().await;
+        let task = state
+            .tasks
+            .get_mut(task_id)
+            .ok_or_else(|| DomainError::NotFound(format!("task {task_id}")))?;
+        ensure_running_by(task, agent_id)?;
+        let next_step = validate_next_step(task)?;
+        task.step_count = next_step;
+        if let Some(cp) = req.checkpoint_state {
+            task.checkpoint_state = Some(cp);
+        }
+        let lease = clamp_lease_secs(req.lease_secs);
+        task.lease_expires_at = Some(now + Duration::seconds(lease as i64));
+        task.updated_at = now;
+        Ok(task.clone())
+    }
+
+    async fn request_task_approval(
+        &self,
+        task_id: &str,
+        agent_id: &str,
+        req: AskApprovalRequest,
+        now: DateTime<Utc>,
+    ) -> Result<Task, DomainError> {
+        let mut state = self.state.write().await;
+        let task = state
+            .tasks
+            .get_mut(task_id)
+            .ok_or_else(|| DomainError::NotFound(format!("task {task_id}")))?;
+        ensure_running_by(task, agent_id)?;
+        task.status = TaskStatus::WaitingApproval;
+        task.lease_expires_at = None;
+        task.approval_request = Some(ApprovalRequest {
+            summary: req.summary,
+            action_type: req.action_type,
+            payload: req.payload,
+            requested_at: now,
+        });
+        task.updated_at = now;
+        Ok(task.clone())
+    }
+
+    async fn decide_task_approval(
+        &self,
+        task_id: &str,
+        decided_by: &str,
+        req: DecideApprovalRequest,
+        now: DateTime<Utc>,
+    ) -> Result<Task, DomainError> {
+        let mut state = self.state.write().await;
+        let task = state
+            .tasks
+            .get_mut(task_id)
+            .ok_or_else(|| DomainError::NotFound(format!("task {task_id}")))?;
+        if task.status != TaskStatus::WaitingApproval {
+            return Err(DomainError::Conflict(format!(
+                "task {task_id} is in status {:?}, expected WaitingApproval",
+                task.status
+            )));
+        }
+        task.approval_decision = Some(ApprovalDecision {
+            approved: req.approved,
+            decided_by: decided_by.to_owned(),
+            comment: req.comment,
+            decided_at: now,
+        });
+        if req.approved {
+            task.assigned_agent_id = task
+                .claimed_by_agent_id
+                .clone()
+                .or_else(|| task.assigned_agent_id.clone());
+            task.status = TaskStatus::Queued;
+        } else {
+            task.status = TaskStatus::Cancelled;
+        }
+        task.claimed_by_agent_id = None;
+        task.lease_expires_at = None;
+        task.updated_at = now;
+        Ok(task.clone())
+    }
+
+    async fn complete_task(
+        &self,
+        task_id: &str,
+        agent_id: &str,
+        req: CompleteTaskRequest,
+        now: DateTime<Utc>,
+    ) -> Result<Task, DomainError> {
+        let mut state = self.state.write().await;
+        let task = state
+            .tasks
+            .get_mut(task_id)
+            .ok_or_else(|| DomainError::NotFound(format!("task {task_id}")))?;
+        ensure_running_by(task, agent_id)?;
+        task.status = TaskStatus::Completed;
+        task.result_summary = Some(req.result_summary);
+        task.artifact_ids = req.artifact_ids;
+        task.lease_expires_at = None;
+        task.updated_at = now;
+        Ok(task.clone())
+    }
+
+    async fn fail_task(
+        &self,
+        task_id: &str,
+        agent_id: &str,
+        req: FailTaskRequest,
+        now: DateTime<Utc>,
+    ) -> Result<Task, DomainError> {
+        let mut state = self.state.write().await;
+        let task = state
+            .tasks
+            .get_mut(task_id)
+            .ok_or_else(|| DomainError::NotFound(format!("task {task_id}")))?;
+        ensure_running_by(task, agent_id)?;
+        task.status = TaskStatus::Failed;
+        task.error_msg = Some(req.error_msg);
+        task.lease_expires_at = None;
+        task.updated_at = now;
+        Ok(task.clone())
+    }
+
+    async fn cancel_task(&self, task_id: &str, now: DateTime<Utc>) -> Result<Task, DomainError> {
+        let mut state = self.state.write().await;
+        let task = state
+            .tasks
+            .get_mut(task_id)
+            .ok_or_else(|| DomainError::NotFound(format!("task {task_id}")))?;
+        if task.status.is_terminal() {
+            return Err(DomainError::Conflict(format!(
+                "task {task_id} is already in terminal status {:?}",
+                task.status
+            )));
+        }
+        task.status = TaskStatus::Cancelled;
+        task.claimed_by_agent_id = None;
+        task.lease_expires_at = None;
+        task.updated_at = now;
+        Ok(task.clone())
+    }
+
+    async fn put_memory(&self, entry: MemoryEntry) -> Result<MemoryEntry, DomainError> {
+        let mut state = self.state.write().await;
+        state.memories.insert(entry.id.clone(), entry.clone());
+        Ok(entry)
+    }
+
+    async fn get_memory(&self, memory_id: &str) -> Result<MemoryEntry, DomainError> {
+        let state = self.state.read().await;
+        state
+            .memories
+            .get(memory_id)
+            .cloned()
+            .ok_or_else(|| DomainError::NotFound(format!("memory {memory_id}")))
+    }
+
+    async fn query_memories(&self, query: &MemoryQuery) -> Result<Vec<MemoryEntry>, DomainError> {
+        let state = self.state.read().await;
+        Ok(filter_memories(state.memories.values().cloned(), query))
+    }
+
+    async fn delete_memory(&self, memory_id: &str) -> Result<(), DomainError> {
+        let mut state = self.state.write().await;
+        state
+            .memories
+            .remove(memory_id)
+            .map(|_| ())
+            .ok_or_else(|| DomainError::NotFound(format!("memory {memory_id}")))
+    }
+
+    async fn upsert_device(
+        &self,
+        reg: DeviceRegistration,
+    ) -> Result<DeviceRegistration, DomainError> {
+        let mut state = self.state.write().await;
+        state
+            .devices
+            .insert((reg.uid.clone(), reg.id.clone()), reg.clone());
+        Ok(reg)
+    }
+
+    async fn list_devices_for_users(
+        &self,
+        uids: &[String],
+    ) -> Result<Vec<DeviceRegistration>, DomainError> {
+        let state = self.state.read().await;
+        let devices = state
+            .devices
+            .values()
+            .filter(|d| uids.iter().any(|u| u == &d.uid))
+            .cloned()
+            .collect();
+        Ok(devices)
+    }
+
+    async fn delete_device(&self, uid: &str, device_id: &str) -> Result<(), DomainError> {
+        let mut state = self.state.write().await;
+        state
+            .devices
+            .remove(&(uid.to_owned(), device_id.to_owned()));
+        Ok(())
+    }
+
+    async fn delete_device_by_token(&self, fcm_token: &str) -> Result<(), DomainError> {
+        let mut state = self.state.write().await;
+        state.devices.retain(|_, d| d.fcm_token != fcm_token);
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::collections::BTreeMap;
+
+    use ember_domain::{MemoryScope, MessageRole, ThreadStatus, generate_api_key};
+    use serde_json::json;
+
+    use super::*;
+
+    fn sample_task(id: &str, thread_id: &str, max_steps: u32, idem: Option<&str>) -> Task {
+        let now = Utc::now();
+        Task {
+            id: id.into(),
+            thread_id: thread_id.into(),
+            title: "Build report".into(),
+            description: "Generate weekly summary".into(),
+            assigned_agent_id: None,
+            idempotency_key: idem.map(str::to_owned),
+            status: TaskStatus::Queued,
+            step_count: 0,
+            max_steps,
+            checkpoint_state: None,
+            approval_request: None,
+            approval_decision: None,
+            claimed_by_agent_id: None,
+            lease_expires_at: None,
+            result_summary: None,
+            artifact_ids: Vec::new(),
+            error_msg: None,
+            created_by: "uid-1".into(),
+            created_at: now,
+            updated_at: now,
+        }
+    }
+
+    #[tokio::test]
+    async fn concurrent_double_claim_allows_only_one_winner() {
+        let repo = InMemoryRepository::new();
+        let now = Utc::now();
+        repo.create_task(sample_task("task-race", "thread-1", 5, None))
+            .await
+            .unwrap();
+
+        let (res_a, res_b) = tokio::join!(
+            repo.claim_task("task-race", "agent-a", 300, now),
+            repo.claim_task("task-race", "agent-b", 300, now),
+        );
+
+        let outcomes = [res_a, res_b];
+        let successes = outcomes.iter().filter(|r| r.is_ok()).count();
+        let conflicts = outcomes
+            .iter()
+            .filter(|r| matches!(r, Err(DomainError::Conflict(_))))
+            .count();
+
+        assert_eq!(successes, 1, "exactly one agent must win the claim");
+        assert_eq!(conflicts, 1, "the losing agent must receive Conflict");
+    }
+
+    #[tokio::test]
+    async fn max_steps_circuit_breaker_stops_runaway_checkpoints() {
+        let repo = InMemoryRepository::new();
+        let now = Utc::now();
+        repo.create_task(sample_task("task-steps", "thread-1", 2, None))
+            .await
+            .unwrap();
+        repo.claim_task("task-steps", "agent-a", 60, now)
+            .await
+            .unwrap();
+
+        let t1 = repo
+            .checkpoint_task(
+                "task-steps",
+                "agent-a",
+                CheckpointTaskRequest {
+                    checkpoint_state: Some(json!({"step": 1})),
+                    progress_message: None,
+                    lease_secs: Some(60),
+                },
+                now + Duration::seconds(5),
+            )
+            .await
+            .unwrap();
+        assert_eq!(t1.step_count, 1);
+
+        let t2 = repo
+            .checkpoint_task(
+                "task-steps",
+                "agent-a",
+                CheckpointTaskRequest {
+                    checkpoint_state: Some(json!({"step": 2})),
+                    progress_message: None,
+                    lease_secs: Some(60),
+                },
+                now + Duration::seconds(10),
+            )
+            .await
+            .unwrap();
+        assert_eq!(t2.step_count, 2);
+
+        let err = repo
+            .checkpoint_task(
+                "task-steps",
+                "agent-a",
+                CheckpointTaskRequest::default(),
+                now + Duration::seconds(15),
+            )
+            .await
+            .unwrap_err();
+        assert_eq!(err, DomainError::MaxStepsExceeded { current: 2, max: 2 });
+    }
+
+    #[tokio::test]
+    async fn approval_resume_and_rejection_flows() {
+        let repo = InMemoryRepository::new();
+        let now = Utc::now();
+        repo.create_task(sample_task("task-approve", "thread-1", 5, None))
+            .await
+            .unwrap();
+        repo.claim_task("task-approve", "agent-a", 60, now)
+            .await
+            .unwrap();
+
+        let waiting = repo
+            .request_task_approval(
+                "task-approve",
+                "agent-a",
+                AskApprovalRequest {
+                    summary: "Deploy to staging".into(),
+                    action_type: "deploy".into(),
+                    payload: Some(json!({"env": "staging"})),
+                },
+                now + Duration::seconds(1),
+            )
+            .await
+            .unwrap();
+        assert_eq!(waiting.status, TaskStatus::WaitingApproval);
+        assert!(waiting.lease_expires_at.is_none());
+
+        // Approved -> returns to Queued assigned to agent-a so it resumes on next poll.
+        let resumed = repo
+            .decide_task_approval(
+                "task-approve",
+                "uid-human",
+                DecideApprovalRequest {
+                    approved: true,
+                    comment: Some("Looks good".into()),
+                },
+                now + Duration::seconds(2),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resumed.status, TaskStatus::Queued);
+        assert_eq!(resumed.assigned_agent_id.as_deref(), Some("agent-a"));
+        assert!(resumed.claimed_by_agent_id.is_none());
+
+        // agent-a sees it in poll_claimable_tasks; agent-b does not.
+        let for_a = repo
+            .poll_claimable_tasks("agent-a", now + Duration::seconds(3))
+            .await
+            .unwrap();
+        assert_eq!(for_a.len(), 1);
+        let for_b = repo
+            .poll_claimable_tasks("agent-b", now + Duration::seconds(3))
+            .await
+            .unwrap();
+        assert!(for_b.is_empty());
+
+        // Rejection path transitions to Cancelled.
+        repo.create_task(sample_task("task-reject", "thread-1", 5, None))
+            .await
+            .unwrap();
+        repo.claim_task("task-reject", "agent-a", 60, now)
+            .await
+            .unwrap();
+        repo.request_task_approval(
+            "task-reject",
+            "agent-a",
+            AskApprovalRequest {
+                summary: "Delete DB".into(),
+                action_type: "delete".into(),
+                payload: None,
+            },
+            now + Duration::seconds(1),
+        )
+        .await
+        .unwrap();
+        let rejected = repo
+            .decide_task_approval(
+                "task-reject",
+                "uid-human",
+                DecideApprovalRequest {
+                    approved: false,
+                    comment: Some("No".into()),
+                },
+                now + Duration::seconds(2),
+            )
+            .await
+            .unwrap();
+        assert_eq!(rejected.status, TaskStatus::Cancelled);
+    }
+
+    #[tokio::test]
+    async fn create_task_deduplicates_by_idempotency_key_within_thread() {
+        let repo = InMemoryRepository::new();
+        let first = repo
+            .create_task(sample_task("task-1", "thread-1", 5, Some("req-abc")))
+            .await
+            .unwrap();
+        let second = repo
+            .create_task(sample_task("task-2", "thread-1", 5, Some("req-abc")))
+            .await
+            .unwrap();
+        assert_eq!(first.id, second.id);
+
+        // Same key in a different thread creates a new task.
+        let other_thread = repo
+            .create_task(sample_task("task-3", "thread-2", 5, Some("req-abc")))
+            .await
+            .unwrap();
+        assert_eq!(other_thread.id, "task-3");
+    }
+
+    #[tokio::test]
+    async fn agents_threads_messages_memories_and_devices_crud() {
+        let repo = InMemoryRepository::new();
+        let now = Utc::now();
+        let (_raw, prefix, hash) = generate_api_key();
+
+        let profile = AgentProfile {
+            id: "agent-1".into(),
+            name: "Research Bot".into(),
+            slug: "research-bot".into(),
+            description: "Helps with research".into(),
+            capabilities: vec!["web".into()],
+            status: AgentStatus::Active,
+            key_prefix: prefix.clone(),
+            last_polled_at: None,
+            created_at: now,
+            updated_at: now,
+            revoked_at: None,
+        };
+        let secret = AgentSecret {
+            agent_id: "agent-1".into(),
+            key_hash: hash.clone(),
+            key_prefix: prefix,
+            created_at: now,
+            revoked_at: None,
+        };
+
+        repo.create_agent(profile, secret).await.unwrap();
+        let (found_profile, found_secret) = repo
+            .find_agent_by_key_hash(&hash)
+            .await
+            .unwrap()
+            .expect("agent found");
+        assert_eq!(found_profile.id, "agent-1");
+        assert_eq!(found_secret.key_hash, hash);
+
+        let thread = Thread {
+            id: "thread-1".into(),
+            title: "Ops".into(),
+            participants: vec!["uid-1".into()],
+            active_agent_id: Some("agent-1".into()),
+            status: ThreadStatus::Open,
+            last_message_at: None,
+            last_message_preview: None,
+            unread_by: BTreeMap::new(),
+            created_by: "uid-1".into(),
+            created_at: now,
+            updated_at: now,
+        };
+        repo.create_thread(thread).await.unwrap();
+
+        let msg = Message {
+            id: "msg-1".into(),
+            thread_id: "thread-1".into(),
+            role: MessageRole::Human,
+            author_id: "uid-1".into(),
+            author_name: "Alice".into(),
+            mentions: vec!["research-bot".into()],
+            content: "Hey @research-bot check this".into(),
+            content_offloaded: false,
+            attachments: Vec::new(),
+            task_id: None,
+            created_at: now + Duration::seconds(1),
+        };
+        repo.append_message(msg, &["uid-2".into()]).await.unwrap();
+
+        let updated_thread = repo.get_thread("thread-1").await.unwrap();
+        assert_eq!(updated_thread.unread_by.get("uid-2"), Some(&true));
+        let read_thread = repo.mark_thread_read("thread-1", "uid-2").await.unwrap();
+        assert_eq!(read_thread.unread_by.get("uid-2"), Some(&false));
+
+        let mentions = repo
+            .list_recent_mentions("research-bot", None, 10)
+            .await
+            .unwrap();
+        assert_eq!(mentions.len(), 1);
+
+        let mem = MemoryEntry {
+            id: "mem-1".into(),
+            scope: MemoryScope::Shared,
+            title: "Rust tips".into(),
+            summary: "Always run clippy".into(),
+            tags: vec!["rust".into(), "ci".into()],
+            source_thread_id: Some("thread-1".into()),
+            embedding: None,
+            created_by: "uid-1".into(),
+            created_at: now,
+            updated_at: now,
+        };
+        repo.put_memory(mem).await.unwrap();
+        let hits = repo
+            .query_memories(&MemoryQuery {
+                scope: Some(MemoryScope::Shared),
+                q: Some("CLIPPY".into()),
+                tag: Some("RUST".into()),
+                limit: Some(5),
+            })
+            .await
+            .unwrap();
+        assert_eq!(hits.len(), 1);
+    }
+}

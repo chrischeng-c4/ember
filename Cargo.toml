@@ -1,0 +1,58 @@
+[workspace]
+resolver = "2"
+members = [
+    "crates/ember-domain",
+    "crates/ember-infra",
+    "crates/ember-api",
+    "crates/ember-ui",
+    "crates/ember-cli",
+    "examples/hub",
+]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2024"
+license = "MIT"
+
+[workspace.lints.clippy]
+mod_module_files = "deny"
+
+[workspace.dependencies]
+# Internal crates.
+ember-domain = { path = "crates/ember-domain" }
+ember-infra = { path = "crates/ember-infra" }
+ember-api = { path = "crates/ember-api" }
+ember-ui = { path = "crates/ember-ui", default-features = false }
+
+# Weave crates.
+weave = { git = "https://github.com/faberline/weave.git", rev = "76cebfb3ce54c37362dda5feb79614dcbdfe97e0", default-features = false }
+weave-build = { git = "https://github.com/faberline/weave.git", rev = "76cebfb3ce54c37362dda5feb79614dcbdfe97e0" }
+weave-firebase = { git = "https://github.com/faberline/weave.git", rev = "76cebfb3ce54c37362dda5feb79614dcbdfe97e0" }
+
+# Server & HTTP.
+axum = "0.8"
+tokio = { version = "1", features = ["full"] }
+reqwest = { version = "0.13", default-features = false, features = ["json", "rustls"] }
+tower = "0.5"
+tower-http = { version = "0.7", features = ["cors", "limit", "trace"] }
+sha2 = "0.11"
+async-trait = "0.1"
+
+# Browser / WASM.
+wasm-bindgen = "=0.2.130"
+wasm-bindgen-futures = "0.4"
+js-sys = "0.3"
+web-sys = "0.3"
+
+# Data & utilities.
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+chrono = { version = "0.4", features = ["serde"] }
+uuid = { version = "1", features = ["v4", "serde"] }
+thiserror = "2"
+tracing = "0.1"
+tracing-subscriber = { version = "0.3", features = ["env-filter"] }
+
+# CLI.
+clap = { version = "4", features = ["derive", "env"] }
+anyhow = "1"
