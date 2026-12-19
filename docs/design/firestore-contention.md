@@ -19,6 +19,11 @@
 交易因為鎖競爭而被關閉後，下一個請求可能回 `INVALID_ARGUMENT`
 （`Transaction is invalid or closed`）。這也是衝突，什麼都沒寫入。
 
+查詢缺少索引時 Firestore 也回 `FAILED_PRECONDITION`。那是部署問題，不是衝突，回 500。
+
+伺服器存取 Firestore 被拒（`PERMISSION_DENIED`、`UNAUTHENTICATED`）也是部署問題：
+回 500 `internal error` 並記 log，不回 403 或 401。
+
 權限規則的拒絕（例如 id 已被別人使用）不是衝突，不重試。
 其他錯誤也不重試。
 

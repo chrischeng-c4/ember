@@ -369,24 +369,26 @@ where
 fn map_fs_err(err: FirestoreError) -> DomainError {
     let kind: fn(String) -> DomainError = match &err {
         FirestoreError::DatabaseError(db_err) => {
-            let code = db_err.public.code.to_ascii_uppercase();
-            if code.contains("NOT_FOUND") {
+            // The crate writes `FailedPrecondition`, gRPC `FAILED_PRECONDITION`.
+            let code = db_err.public.code.to_ascii_uppercase().replace('_', "");
+            if code.contains("NOTFOUND") {
                 DomainError::NotFound
-            } else if code.contains("ALREADY_EXISTS")
+            } else if code.contains("FAILEDPRECONDITION") && db_err.details.contains("index") {
+                // A query without its index: a fault of the deployment.
+                DomainError::Internal
+            } else if code.contains("ALREADYEXISTS")
                 || code.contains("ABORTED")
-                || code.contains("FAILED_PRECONDITION")
+                || code.contains("FAILEDPRECONDITION")
                 // A transaction that lost a lock may only be reported as
                 // closed by its next request, as an invalid argument.
                 || db_err.details.contains("Transaction is invalid or closed")
             {
                 DomainError::Conflict
-            } else if code.contains("PERMISSION_DENIED") {
-                DomainError::Forbidden
-            } else if code.contains("UNAUTHENTICATED") {
-                DomainError::Unauthorized
-            } else if code.contains("INVALID_ARGUMENT") {
+            } else if code.contains("INVALIDARGUMENT") {
                 DomainError::InvalidInput
             } else {
+                // Includes `PermissionDenied` and `Unauthenticated`: they are
+                // about the server's access to the store, not the caller's.
                 DomainError::Internal
             }
         }
