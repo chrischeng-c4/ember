@@ -143,7 +143,7 @@ The decision is a transaction on the request document. A second decision gets `4
 |---|---|
 | Valid, or expired for at most 30 days | Renewal of the same machine |
 | Expired for more than 30 days | `409 RENEWAL_TOO_LATE`. The CLI connects as a new machine. Registered agents keep working. |
-| Revoked | `409 MACHINE_REVOKED`. It must connect as a new machine. |
+| Revoked | `401 MACHINE_REVOKED`. It must connect as a new machine. |
 | Another user wants to approve | `403 NOT_MACHINE_OWNER` |
 | Lower limit than agents in use | Allowed. It stops no agent. New agents wait. |
 
@@ -825,7 +825,7 @@ Each PR writes its tests first, works alone and can be deployed with the flag of
 | E9 | Mentions and daily limit. Trigger list in place of the owner checks. | E5, connector 5 | `not_accepting`, `dormant` and `owner_daily_limit` |
 | E10 | End-to-end scenario in the emulator, operations notes | E1–E8 | login → approve → register → assigned task → restart → revoke |
 
-**The CLI does not have to wait for connector PR 6a.** Login and registration use none of the task endpoints. So E6a creates the `ember-client` crate, and connector PR 6a later adds poll and claim to it. E6a can start when the endpoints of E2 and E3 are merged, at the same time as connector PR 2. E6a and 6a change the same crate, so they run one after the other.
+**The CLI does not have to wait for connector PR 6a.** Login and registration use none of the task endpoints. So E6a creates the `ember-client` crate, and connector PR 6a later adds poll and claim to it. E6a can start after E4, at the same time as connector PR 2. E6a and 6a change the same crate, so they run one after the other.
 
 **Order of Plan A:** connector 1, E1, E2, E3, E4, E5, then E6a and connector 2 at the same time, connector 6a, E6b, E7, E8, E10, **flag**, then connector 3, 4, 5 and E9.
 
