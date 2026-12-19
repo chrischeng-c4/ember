@@ -5,6 +5,7 @@ Issue: [#43](https://github.com/chrischeng-c4/ember/issues/43), epic [#42](https
 
 In this document, **Current** means what the code does today. Everything else is a proposal.
 *Connector protocol* means the draft in PR [#24](https://github.com/chrischeng-c4/ember/pull/24) (epic [#23](https://github.com/chrischeng-c4/ember/issues/23)). Both designs use the same agents and the same agent keys. Section 16 lists what that draft must change.
+*Projects* means `docs/design/projects.md` (epic [#48](https://github.com/chrischeng-c4/ember/issues/48), issue [#49](https://github.com/chrischeng-c4/ember/issues/49)), which is being written. It defines what a project is. This document only says how registration uses it, in section 5.4.
 
 ## 1. Goals and non-goals
 
@@ -23,6 +24,8 @@ Non-goals for version 1:
 - Moving an agent or its key to another machine.
 
 Decided by the repository owner (2026-12-20): one approval per machine with a short code. The default approval lasts 30 days and allows 50 usable agents at the same time. The owner can change both when approving. Expiry stops new registrations and does not affect registered agents.
+
+Also decided (2026-12-20, epic #48): an agent can only access the content of its own project, and a Hangar workspace belongs to one project by default.
 
 ## 2. Terms and overview
 
@@ -80,7 +83,7 @@ The owner opens `/connect` (also reachable from the Agents screen), signs in and
 - The name that the machine sent, in quotation marks, with the label "Name sent by the machine. Not verified."
 - When the request was made.
 - What the machine can do, and what it cannot do.
-- Days and number of agents. The owner sets them. The machine cannot ask for values.
+- Days, number of agents and the projects in which it may register agents (section 5.4). The owner sets them. The machine cannot ask for values.
 - How many agents and machines this owner already has.
 - For a renewal (3.5): which machine is renewed.
 
@@ -200,7 +203,8 @@ In emulator mode with an empty allowlist, every user is allowed, as for sign-in.
 ```json
 {"installation_id": "uuid", "name": "Coder", "description": "", "capabilities": [],
  "key_prefix": "emb_1a2b3c4d", "key_hash": "<64 hex>",
- "accepts_tasks": false, "replace_key_version": null}
+ "accepts_tasks": false, "replace_key_version": null,
+ "project_id": null}
 ```
 
 Response `201` (new) or `200` (exists): `{"agent": {…}, "key_version": 1, "places": {"used": 12, "max": 50}}`. No key is in the response.
@@ -219,6 +223,8 @@ The agent id is computed from the machine id and the installation id. So the ser
 | Same id, agent is dormant (section 6) | As above, and it takes a place again, or `409 AGENT_LIMIT` | yes |
 | Same id, agent is revoked | `409 AGENT_REVOKED`, always | — |
 | The key hash belongs to another agent | `409 KEY_IN_USE` (section 5.2) | — |
+| The project is missing, unknown or not allowed for this machine | Section 5.4 | — |
+| Same id, another project | `409 PROJECT_MISMATCH` with the current project id, nothing changes | — |
 | New installation id, a limit of section 5.1 is reached | `429 REGISTRATION_LIMIT` or `409 AGENT_TOTAL_LIMIT` | — |
 
 - **Restart.** The agent uses its stored key. It does not need to register again and does not need the credential.
@@ -287,6 +293,43 @@ The slug of a registered agent always ends with a part of its agent id:
 
 The price is a longer name, `@coder-7b21` in place of `@coder`. Most of them would need a suffix anyway, because sessions often have the same name.
 
+### 5.4 Project
+
+Each registered agent belongs to exactly one project. What a project is, its id, its states and its own error codes are defined in projects.md.
+
+**At registration.** The client sends `project_id`, the id of an existing project.
+
+| Client | Where the project comes from |
+|---|---|
+| Connector, for example Hangar | The project that belongs to the workspace of the tab. The connector stores the id, not the name, so a renamed project stays the same. |
+| CLI | `ember register --project <project>`. It can be left out when the machine may use only one project. |
+
+- **The server never guesses.** Without a project it answers `400 PROJECT_REQUIRED`. An agent in the wrong project would see the wrong content.
+- The server checks in the registration transaction that the project exists and takes new agents, and that this machine may use it. If it may not, the answer is `403 PROJECT_NOT_ALLOWED`.
+- **The project does not change** when an agent registers again, and no machine or agent can change it. A tab that moves to a workspace with another project gets a new installation id, and so a new agent. Whether a person can move an agent is for projects.md.
+- The machine credential cannot create, rename or read projects. `GET /machine` returns the id and name of the projects that this machine may use, so that a client can offer a choice.
+
+**At approval** (proposal, not yet decided by the repository owner). The owner selects the projects in which this machine may register agents.
+
+- At least one project. None is selected at first, except when there is only one. The machine can neither ask for a project nor suggest one, because the owner should decide without its influence.
+- A registration must name one of them. The server checks this in the registration transaction, so a client cannot go around it.
+- **A project that is created later is not included.** The owner adds it with a renewal. Until then, a workspace of this project gets `403 PROJECT_NOT_ALLOWED`, and the client says: "Build Mini may not register agents in Research. Renew the machine and select this project."
+- The selection limits **where agents can be registered**. What an agent can access comes only from its own project.
+
+**At renewal.** The screen shows the current selection, and the owner can change it. The new one replaces the old one. Removing a project stops no agent, like a lower number of agents. To stop its agents, revoke them. When the owner opens the screen only to change the projects, the hint "It does not need a renewal yet" does not stop them.
+
+Places and the limits of 5.1 stay per machine, not per project. A slug is unique in the whole hub, so `@coder-7b21` means one agent in every project.
+
+**Until projects exist,** the field is reserved. The server accepts only `null` and answers `400 INVALID_INPUT` to anything else, so that no client believes in a separation that is not there. PR E11 turns it on (section 17).
+
+**What this design needs from projects.md:**
+
+1. The type of the project id, and whether it can ever be used again.
+2. How a connector finds or creates the project of a workspace for the first time. The machine credential cannot create one, so a person has to take part once for each new project, unless projects.md decides otherwise.
+3. Which states of a project refuse new agents, and what happens to the agents of an archived or deleted project.
+4. The project of agents that were registered before projects exist.
+5. The field and the error code for access to another project.
+
 ## 6. Places and idle agents
 
 An agent uses a place when it was registered by this machine, is not revoked and is not dormant. Agents that a human created in the web UI use none. Sessions, tasks and "accepts tasks" do not matter.
@@ -330,7 +373,7 @@ There is no timer job. Nothing happens while places are free.
 | A human assigns a task to the candidate | The assignment reads the agent in **its** transaction and writes the task. Either the release sees the task, or the assignment sees "dormant". |
 | Two new agents need a place | Both use the machine record, so they run one after the other |
 
-**Every way to give work to an agent checks the agent in the transaction that writes the task**: assignment, dispatch from a message, mention, retry and reassign. It must be active, not dormant, accept tasks, its machine must not be revoked with its agents, and its owner must be on the allowlist. A check before the transaction is not enough.
+**Every way to give work to an agent checks the agent in the transaction that writes the task**: assignment, dispatch from a message, mention, retry and reassign. It must be active, not dormant, accept tasks, **belong to the project of the task**, its machine must not be revoked with its agents, and its owner must be on the allowlist. A check before the transaction is not enough.
 
 **Size and locks.** The largest transaction reads about 15 documents and writes about 9. The busy document is the machine record. Only registration, resume, release, revoke and renewal write it. Polls and other agent requests read it outside a transaction and do not wait for it. 50 registrations at once need some seconds in total, and some of them may get `503 BUSY` and repeat.
 
@@ -416,22 +459,24 @@ Today's agent permissions are made for a few agents that a person created one by
 
 ### 8.2 Permissions of a registered agent
 
-| Area | Rule for an agent that registered itself | From |
-|---|---|---|
-| Direct assignment | Only by its owner. Other users get `403 TRIGGER_NOT_ALLOWED`. | E5 |
-| Approve and retry its tasks | Only its owner. Every user can cancel and reject. | E5 |
-| Unassigned tasks | Not offered, and a claim is refused | E3 |
-| Mentions | It gets none. A mention in a message that it writes reaches nobody. | E3. Connector PR 5 replaces this with its trigger list. |
-| Post a message | Only in threads with a task assigned to it | E3 |
-| Read a thread | Not possible | Connector PR 4: threads with a task assigned to it |
-| Own memories | Read and write | E3 |
-| Shared memories | No access | E3 |
-| Upload artifacts | Yes | E3 |
-| Download artifacts | Its own, and those that belong to its tasks | E3 and E5 |
+**The same project comes first.** Every row needs that the agent and the content belong to the same project. The other rule of the row applies in addition. Neither an assignment by the owner nor a wider rule later can cross a project. The answer for content of another project is defined in projects.md.
+
+| Area | Same project | Rule in addition | From |
+|---|---|---|---|
+| Direct assignment | Agent and task | Only by its owner. Other users get `403 TRIGGER_NOT_ALLOWED`. | E5 |
+| Approve and retry its tasks | Agent and task. A reassigned task stays in its project. | Only its owner. Every user can cancel and reject. | E5 |
+| Unassigned tasks | Agent and task | Not offered, and a claim is refused | E3 |
+| Mentions | Agent and thread, for both sides | It gets none. A mention in a message that it writes reaches nobody. | E3. Connector PR 5 replaces this with its trigger list. |
+| Post a message | Agent and thread | Only in threads with a task assigned to it | E3 |
+| Read a thread | Agent and thread | Not possible | Connector PR 4: threads with a task assigned to it |
+| Own memories | Always: they belong to the agent | Read and write | E3 |
+| Shared memories | Agent and memory | No access. If a later setting allows it, only those of its project. | E3 |
+| Upload artifacts | The file belongs to the agent's project | Yes | E3 |
+| Download artifacts | Agent and file | Its own, and those that belong to its tasks | E3 and E5 |
 
 "Those that belong to its tasks" needs a new field, because an artifact has no thread. A task gets `input_artifact_ids`: the files of the message that started it, and the full text if a long message was stored as an artifact. The server checks that one task has both this agent and this artifact.
 
-The server applies these rules to agents that have a `machine_id`. Every agent endpoint has a test for them. Other agents keep today's rules until the connector protocol changes them.
+The column "Same project" is checked from PR E11 on. The server takes the project from the agent record, never from the request. The server applies the rules of this table to agents that have a `machine_id`. Every agent endpoint has a test for them. Other agents keep today's rules until the connector protocol changes them.
 
 ### 8.3 When production can use it
 
@@ -444,12 +489,14 @@ Enrollment is behind a flag that is **off** by default. The rules of 8.2 are in 
 | | Plan A | Plan B |
 |---|---|---|
 | Connector PRs needed | 1, 2, 6a | 1, 2, 6a, 3, 4, 5 |
-| PRs of this design (E6 is two PRs) | E1–E8, E10 | E1–E10 |
-| PRs before the flag | 13 | 17 |
+| PRs of this design (E6 is two PRs) | E1–E8, E10, E11 | E1–E11 |
+| PRs before the flag, without those of projects.md | 14 | 18 |
 | Extra work | Small: the owner checks of E5. PR 5 later replaces them with the trigger list. | None |
 | Mentions and handoff | Later, when PR 5 is done | From the start |
 
 **Why Plan A is safe enough.** PR 5 protects against work that starts without the right person: through a mention, or through a chain of agents. In Plan A there is no such path. Each task starts with a click of the owner, and the check "assigned by the owner" replaces the trigger list. No task is automatic, so the daily limit for automatic tasks is not needed either.
+
+**Projects come before the flag in both plans (proposed).** Otherwise agents without a project would exist in production, and the rule "only its own project" would not hold for them. PR E11 therefore waits for the first PRs of projects.md. How many these are is decided there.
 
 **Why connector PRs 1, 2 and 6a cannot be left out:**
 
@@ -527,7 +574,7 @@ The first transaction revokes the agent and gives back its place. From then on i
 | Command | What it does |
 |---|---|
 | `ember login --url <hub> [--machine-name <name>] [--new-machine]` | Connects or renews this machine. Shows the code and the address `<hub>/connect`, then waits. |
-| `ember register --name <name> [--profile <profile>] [--accept-tasks]` | Registers an agent, or finds the existing one. Prints slug and profile. |
+| `ember register --name <name> [--project <project>] [--profile <profile>] [--accept-tasks]` | Registers an agent, or finds the existing one. Prints slug and profile. |
 | `ember unregister [--profile <profile>]` | Revokes the agent and deletes its file. Asks first. |
 | `ember machine` | Shows name, expiry and places in use |
 | `ember agents` | Lists the profiles on this machine. Local only. |
@@ -642,11 +689,11 @@ All paths start with `/api/v1`. Errors have the current body, `{"code": "…", "
 | `POST /machine-requests` | none, or the old credential | `{machine_name, machine_id, credential_hash}` → `201 {user_code, expires_at, interval_secs}`, or `200` with the same code for a repeat |
 | `POST /machine-requests/status` | new credential | No body → `200 {state, machine?, approved_by_name?}`. `state`: `pending`, `approved`, `denied`, `expired` |
 | `POST /machine-requests/lookup` | human | `{user_code}` → the data of 3.2 |
-| `POST /machine-requests/decide` | human | `{user_code, approve, days, max_agents}` |
+| `POST /machine-requests/decide` | human | `{user_code, approve, days, max_agents, project_ids}`. An approval needs at least one project, else `400 PROJECT_REQUIRED`. |
 | `GET /machines` | human | Every machine, without hashes |
 | `POST /machines/{id}/revoke` | human | `{disable_agents}` |
 | `GET /machines/{id}/events` | human | The last 50 events |
-| `GET /machine` | machine | Own state |
+| `GET /machine` | machine | Own state, and the projects it may use |
 | `POST /machine/agents` | machine | Section 5 |
 | `POST /machine/agents/{installation_id}/revoke` | machine | Own agents only, else `404` |
 | `POST /machine/revoke` | machine | `{disable_agents}` |
@@ -668,6 +715,9 @@ A new request with a `machine_id` that exists needs the credential of that machi
 | 403 | `TRIGGER_NOT_ALLOWED` | Another user assigns, approves or retries | Do not retry |
 | 403 | `AGENT_DORMANT` | The place was released | `POST /agent/resume` |
 | 403 | `ENROLLMENT_DISABLED` | The flag is off | Do not retry |
+| 400 | `PROJECT_REQUIRED` | No project in a registration or an approval | Ask the user |
+| 403 | `PROJECT_NOT_ALLOWED` | The owner did not select this project for the machine | Renew and select it, or use another project |
+| 409 | `PROJECT_MISMATCH` | Section 5 | Do not retry. Use a new installation id for another project. |
 | 404 | `CODE_NOT_FOUND` | No such code (for a signed-in user) | Check the code |
 | 404 | `REQUEST_NOT_FOUND` | Unknown credential in a status request | Section 3.4 |
 | 409 | `CODE_USED` | Already decided | New `ember login` |
@@ -693,13 +743,13 @@ The machine endpoints are not behind App Check, because a CLI has no App Check t
 |---|---|---|
 | `machine_requests/{credential hash}` (new) | Name, machine id, short code, state, times. Deleted by TTL one day after it ends. | No |
 | `machine_codes/{code}` (new) | The request that has this short code. Created with it. TTL. | No |
-| `machines/{id}` (new) | Name, owner, credential hash, previous hash and time of the renewal, approved, expiry, limit, places in use, counts of 5.1, `idle_search_at`, revoked, `agents_disabled`, `cleanup_pending` | No |
+| `machines/{id}` (new) | Name, owner, credential hash, previous hash and time of the renewal, approved, expiry, limit, places in use, counts of 5.1, `project_ids` (missing: none), `idle_search_at`, revoked, `agents_disabled`, `cleanup_pending` | No |
 | `enrollment_limits/{key}` (new) | Counters for 3.1. TTL. | No |
 | `agent_slugs/{slug}` (new) | The agent id that has the slug. Both ways to create an agent use it, so two creations at the same time cannot get the same slug. | No |
 | `agent_keys/{key hash}` (new) | Agent id and machine id. Makes a key unique and finds the agent (section 5.2). | No |
 | `agent_presence/{id}` | From connector PR 1. Gets `last_active_at`. | As that PR says |
 | `audit_events/{id}` (new) | Section 14.5. TTL. | No |
-| `agents/{id}` | New optional fields: `created_by`, `machine_id`, `accepts_tasks`, `holds_place`, `dormant_at`, `key_version`, `key_set_by`, `cleanup_pending`, `revoked_by`. Later `trigger_uids`. | Yes, as today |
+| `agents/{id}` | New optional fields: `created_by`, `machine_id`, `project_id` (reserved, owned by projects.md), `accepts_tasks`, `holds_place`, `dormant_at`, `key_version`, `key_set_by`, `cleanup_pending`, `revoked_by`. Later `trigger_uids`. | Yes, as today |
 | `tasks/{id}` | New optional field `input_artifact_ids` (section 8.2) | Yes, as today |
 | `agent_secrets/{id}` | No change. Not written for registered agents (section 14.6). | No |
 
@@ -763,6 +813,7 @@ Deployment: first rules, indexes and TTL. Then the server with the flag off. The
 | Flooding the public endpoints | 3.3 | Nobody can connect a new machine for some time. Renewals still work. Some cost. |
 | A stolen credential asks for a renewal | 3.5: own screen with last registration and agents, push, warning on the replaced machine | An owner who approves it anyway |
 | A stolen credential registers and revokes again and again | 5.1 | At most 100 agents a day and 3,000 in total |
+| A machine puts agents into a project where they do not belong | The owner selects the projects at approval, and the server checks each registration. An agent gets only tasks of its owner. | A stolen credential can register agents in the selected projects. They see no content until the owner gives them a task. |
 | Taking good names | 5.3 | None: short names need a human |
 | **The config directory was copied** to another computer | The first renewal shuts out the other copy, and it sees `CREDENTIAL_REPLACED`. One claim and one slot for each agent in the connector protocol. | Until then, Ember sees one machine and cannot tell the copies apart. Both act as the same agents. Use `ember login --new-machine` on the copy. |
 | Leaked machine credential | Register only, expiry, revoke, hash in the database | Agents up to the limit, with minimal permission |
@@ -786,6 +837,7 @@ These are for PR #24. This document does not change it.
 | 4 Identity and keys | An agent can also be created by registration with a machine credential. `created_by` is then the owner. |
 | 4 | The machine that registered an agent can also replace its key, until the owner sets one, and revoke it. The agent can revoke itself. |
 | 4, 10 | If `created_by` is not on the allowlist, the agent is refused (`403 OWNER_NOT_ALLOWED`). This applies to every agent with a `created_by`. |
+| 4, 7, 10 | Every row of section 8.2 here needs the same project: poll, assignment, mention, handoff, retry, reading threads and files. An agent cannot wake an agent of another project. projects.md defines the details. |
 | 4, 13 | Authentication finds the key in `agent_keys` and also reads the machine record of a registered agent. |
 | 5 | Reason `agent_gone` for `needs_human`, from `queued`, `running` and `waiting_approval` (new transition). The slot is released. |
 | 6.1 | The intervals of section 12.3. `403 AGENT_DORMANT` → resume. `403 OWNER_NOT_ALLOWED` → wait 5 minutes. An agent that does not accept tasks: poll at start and once every 24 h. |
@@ -813,7 +865,7 @@ Each PR writes its tests first, works alone and can be deployed with the flag of
 
 | # | Scope | Depends on | Acceptance |
 |---|---|---|---|
-| E1 | `created_by`, `agent_keys` with the fallback for existing agents, slug reservation and fallback slug, credential and code format, name cleaning, flag | — | Two creations with the same slug or the same key hash at the same time: one wins. An existing agent still works, and its first request adds its `agent_keys` document. 小幫手 gets `agent-` and 8 characters. Every `emm_` credential is refused by every existing endpoint. |
+| E1 | `created_by`, `agent_keys` with the fallback for existing agents, slug reservation and fallback slug, credential and code format, name cleaning, flag, reserved `project_id` | — | Two creations with the same slug or the same key hash at the same time: one wins. An existing agent still works, and its first request adds its `agent_keys` document. 小幫手 gets `agent-` and 8 characters. Every `emm_` credential is refused by every existing endpoint. |
 | E2 | Requests, lookup, decision, status, renewal, `GET /machines`, `GET /machine`, limits, events | E1 | Each state and each code error. Each limit, also with two server instances. A false `X-Forwarded-For` changes nothing. A repeated request gives the same code. Two decisions at once: one wins. Each row of 3.5. The replaced credential gets `CREDENTIAL_REPLACED`. |
 | E3 | Registration, key replacement, places, limits of 5.1, machine and allowlist check in agent authentication, **permissions of 8.2** | E2 | Every row of the table in section 5. 60 registrations at once with limit 50 give exactly 50. The 101st new agent of a day and the 3,001st in total are refused. After the owner replaced a key, the machine cannot. An owner outside the allowlist stops credential and agents. Each rule of 8.2 has a test that is refused. |
 | E4 | Revoke machine, retire, activity, dormant and resume, repair of the count, shorter agent list | E3, connector 1 | With 60 agents and a cleanup that fails after 10, all 60 keys are refused at once, and a second call completes. A place is given back only once. Each race of 6.3 in both orders. A count that is too high and one that is too low are both corrected. An expired credential can revoke. |
@@ -823,11 +875,12 @@ Each PR writes its tests first, works alone and can be deployed with the flag of
 | E7 | Web UI | E4, E5, design | Each artboard state, 390 and 1440 wide, keyboard and screen reader labels |
 | E8 | Tasks of a revoked agent (section 10), reassign | E5, connector 2 | Each row of the table, the notification, and a repeat after a failure |
 | E9 | Mentions and daily limit. Trigger list in place of the owner checks. | E5, connector 5 | `not_accepting`, `dormant` and `owner_daily_limit` |
-| E10 | End-to-end scenario in the emulator, operations notes | E1–E8 | login → approve → register → assigned task → restart → revoke |
+| E11 | Projects: `project_id` at registration, selection at approval and renewal, `--project`, the column "Same project" of 8.2, the screens | E5, E6a, E7, the PRs of projects.md that add projects to agents, threads and tasks | Each row of 5.4. Each row of 8.2 with content of another project is refused, also at the same moment as an assignment. A selected project works, another one and a project created later get `403`. A renewal adds and removes a project, and the agents of a removed one continue. |
+| E10 | End-to-end scenario in the emulator, operations notes | E1–E8, E11 | login → approve → register → assigned task → restart → revoke |
 
 **The CLI does not have to wait for connector PR 6a.** Login and registration use none of the task endpoints. So E6a creates the `ember-client` crate, and connector PR 6a later adds poll and claim to it. E6a can start after E4, at the same time as connector PR 2. E6a and 6a change the same crate, so they run one after the other.
 
-**Order of Plan A:** connector 1, E1, E2, E3, E4, E5, then E6a and connector 2 at the same time, connector 6a, E6b, E7, E8, E10, **flag**, then connector 3, 4, 5 and E9.
+**Order of Plan A:** connector 1, E1, E2, E3, E4, E5, then E6a and connector 2 at the same time, connector 6a, E6b, E7, E8, projects, E11, E10, **flag**, then connector 3, 4, 5 and E9.
 
 **Order of Plan B:** the same, but connector 3, 4, 5 and E9 come before E10 and the flag.
 
@@ -842,6 +895,8 @@ The design is on the project's design canvas. The repository owner confirms it b
 | Agent card: machine, owner, "Accepts tasks" or "Not accepting tasks", dormant, closed. Rotate Key only for the person who may use it. | Agent list |
 | Revoke a machine, with or without its agents. Replace the key of a registered agent. | Dialog |
 | Task of a closed agent, and agents that cannot be chosen | Threads and Tasks |
+
+The approval and renewal screens have the project selection. **Not on the canvas yet:** the project on the agent card and the project filter. They belong to the project screens of #49.
 
 Times are shown as in issue [#44](https://github.com/chrischeng-c4/ember/issues/44): in the time zone of the browser, `17:58` today, `Dec 16 22:30` in the same year, with the year otherwise. The full time is in the title and for assistive technology.
 
@@ -861,7 +916,7 @@ Each error code that a person can meet has a state: wrong, expired or used code,
 
 ### 18.1 For the repository owner
 
-1. **When can production use it?** Plan A (limited version: only tasks that the owner assigns directly) or Plan B (wait for connector PR 5). Proposed: **Plan A**. It needs 13 PRs in place of 17 before the flag. See section 8.3.
+1. **When can production use it?** Plan A (limited version: only tasks that the owner assigns directly) or Plan B (wait for connector PR 5). Proposed: **Plan A**. It needs 14 PRs in place of 18 before the flag, plus those of projects.md in both plans. See section 8.3.
 2. **Registered agents always have a name like `@coder-7b21`.** Proposed: yes. Short names such as `@coder` stay free for agents that a person creates. See section 5.3.
 
 ### 18.2 Defaults of this design
@@ -873,6 +928,7 @@ These need no answer. The owner can change each of them.
 | Idle time before a place can be released | 7 days | Only when a place is needed. The agent keeps its identity. |
 | Owner comes back to the allowlist | Machine and agents work again, if not revoked or expired | A configuration mistake destroys nothing |
 | Shared memories | No access for registered agents | An agent could write text that influences the others. A setting for each agent can come later. |
+| Projects of a machine | Only those that the owner selects when approving or renewing | Section 5.4. A proposal. The price: each new project needs a renewal of the machine. |
 | Unassigned tasks | Not offered | One task would wake up to 50 agents |
 | Limits | 90 days and 100 agents per approval. 100 new agents a day and 3,000 in total per machine. With Plan B, 500 automatic tasks per owner and day. | Sections 5.1 and 12.3 |
 | Polling with more than 10 agents on a machine | Slower, 15 s and 45–75 s | About $17 in place of $50 a month in the 8-hour case. A cancel takes up to 15 s. |
