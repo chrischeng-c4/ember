@@ -446,7 +446,7 @@ Rules for this:
 | Agent `GET /agent/me`, own and shared memories, files | Yes |
 | Agent poll | Empty, with `project.status: "archived"`. The client asks once every 15 minutes, so that an unarchive reaches it soon. A client that polls less often for another reason keeps that. |
 | Any other agent write, also on a running or cancelled task | `409 PROJECT_ARCHIVED`. The client stops the work. |
-| A new agent, or a resume from dormant | `409 PROJECT_ARCHIVED` |
+| A new agent, a resume from dormant, or a repeated registration of a dormant agent | `409 PROJECT_ARCHIVED` |
 | Agent keys | Stay valid. They work again after unarchive. |
 | Notifications | None |
 
@@ -567,6 +567,7 @@ Changes in existing endpoints:
 | 409 | `PROJECT_IS_DEFAULT` | General cannot be archived | P4 |
 | 409 | `PROJECT_LIMIT` | Section 2 | P4 |
 | 409 | `AGENT_NOT_IN_PROJECT` | For people only | P3 |
+| 409 | `PROJECTS_CHANGED` | The projects of a machine were changed in the meantime (section 12.2, defined in agent enrollment) | E2 |
 | 409 | `PROJECT_MISMATCH` | A registered installation asks for another project (section 12.2) | E3 |
 | 409 | `BACKFILL_REQUIRED` | Section 8.3 | P4 |
 
@@ -597,12 +598,12 @@ The related work in Hangar is `chrischeng-c4/hangar#88`. These rules hold for ev
 **The owner chooses, when approving a machine, in which projects it can register agents.** At least one, at most 50. Nothing is selected at first, except when there is only one project. There is no choice "all projects", because that would also include projects that are created later.
 
 - The list `project_ids` is on the machine record. `GET /machine` returns id, name, slug and status of exactly these projects. Apart from its own state, a machine credential can read nothing else.
-- `POST /machine/agents` must have `project_id`, else `400 PROJECT_REQUIRED`. For a new installation id, the server checks in the registration transaction that the project is in the list (`403 PROJECT_NOT_ALLOWED`, the same when there is no such project) and is active (`409 PROJECT_ARCHIVED`). An agent that is already registered can repeat its registration without this check.
+- `POST /machine/agents` must have `project_id`, else `400 PROJECT_REQUIRED`. For a new installation id, the server checks in the registration transaction that the project is in the list (`403 PROJECT_NOT_ALLOWED`, the same when there is no such project) and is active (`409 PROJECT_ARCHIVED`). An agent that is already registered can repeat its registration without this check. One exception: a dormant agent in an archived project gets `409 PROJECT_ARCHIVED`, as for a resume.
 - **The registration is sent by the connector or the CLI with the machine credential.** The agent itself has only its key and cannot choose or change the project.
 - The same installation id with another project: `409 PROJECT_MISMATCH`, with the id of the present project.
-- **Only the owner of the machine can change the list, also to remove a project.** `PATCH /machines/{id}` sends the whole list. It needs no renewal and no new code. Agent enrollment section 5.4 has the details. Somebody else who must stop a machine at once revokes it, which every allowlisted user can do.
+- **Only the owner of the machine can change the list, also to remove a project.** `PATCH /machines/{id}` sends the whole list and the `projects_version` that the screen was loaded with. If the list was changed in the meantime, nothing is written, and the answer is `409 PROJECTS_CHANGED` with the present list and version. It needs no renewal and no new code. Agent enrollment section 5.4 has the details. Somebody else who must stop a machine at once revokes it, which every allowlisted user can do.
 - Removing a project stops only new registrations there. Agents that are already registered continue.
-- `machine_ids` in `POST /projects` adds the new project to the lists in the same transaction. Every machine must belong to the caller (`403 NOT_MACHINE_OWNER`) and must not be revoked (`409 MACHINE_REVOKED`), and no list may get longer than 50 (`400 INVALID_INPUT`). Otherwise nothing is written, also no project. Each change writes the event "machine projects changed".
+- `machine_ids` in `POST /projects` adds the new project to the lists in the same transaction. Every machine must belong to the caller (`403 NOT_MACHINE_OWNER`) and must not be revoked (`409 MACHINE_REVOKED`), and no list may get longer than 50 (`400 INVALID_INPUT`). Otherwise nothing is written, also no project. Each change raises `projects_version` of the machine and writes the event "machine projects changed". So a "Change projects" dialog that was open before cannot remove the new project by accident. The request itself sends no version, because it only adds. A repeat that finds the project already created changes no machine again.
 - A renewal shows the list and keeps it, unless the owner changes it.
 
 ### 12.3 Who can create projects
@@ -631,7 +632,7 @@ Each PR writes its tests first, works alone and can be deployed.
 | P5b | UI: create, rename, archive, manage | P5a | Each dialog state, keyboard and focus. The UI repeats the archive request until it is complete, and stops when there is no progress. |
 | P6 | A missing field belongs to no project | Backfill run again in production and complete (done by the operator), P5b | A thread, task, memory and file without the field: `404` for every agent, visible for people with "No project". An agent without the field: `403 PROJECT_NOT_ALLOWED` for every endpoint of 4.2 except `/agent/me`. Two missing values are not equal. An old file works for an existing agent after the backfill. Without `backfilled_at`, the server does not start. |
 
-There is no separate PR for machines: `project_ids` is part of E2, and the check is part of E3. The number of PRs is 7. Running the backfill, the rules and the flag in production is the operator's part (section 8.6).
+There is no separate PR for machines: `project_ids`, `projects_version` and `machine_ids` are part of E2, and the check is part of E3. The number of PRs is 7. Running the backfill, the rules and the flag in production is the operator's part (section 8.6).
 
 ### 13.1 Common order with the other two drafts
 
@@ -694,12 +695,10 @@ For PR #24. This document does not change it. That draft does not mention projec
 
 For PR #45. This document does not change it. The two drafts agree on everything in section 12, on the permissions inside a project, on the refusal of an agent without a project, and on the common order with P6 before the enrollment flag.
 
-**What is left.** The first two rows are only text there that describes an earlier version of this document:
+**What is left:**
 
 | Section there | Change |
 |---|---|
-| 5.4 | The list "Where projects.md still says something else" can go. All four points are done here: the order (13.1), old files (8.2 and 8.3), only the owner changes the projects of a machine (12.2), and an agent without a project is refused as a whole (4.1). |
-| 17, "Order" | "With one difference" can go. P6 comes before the enrollment flag here too. |
 | 14.6, "Rollback" | Add the oldest version: E2 when a machine has a list of projects, E3 when an agent has registered (section 8.3 here). The table there then describes what happens if somebody goes below it. |
 | 5.4, "The server never guesses" | "As it does for people" is true only with one active project (section 8.4 here) |
 | 6.2 | An agent that polls once every 24 hours keeps that in an archived project. All others poll every 15 minutes there. |
@@ -719,7 +718,7 @@ The numbers that both documents quote do not change: 7 PRs here, 20 before the e
 | Leaked agent key | One project | That project's content that the other rules allow, until the revoke |
 | Leaked machine credential | Only the chosen projects. It cannot create projects. | New agents there, with the small permissions of agent enrollment 8.2 |
 | An older server removes or ignores the field | Flag, the oldest version allowed, a new scan before P6, and after P6 a missing field closes access, for files too. An agent without a project can do nothing. Enrollment is turned on only after P6. | An operator who goes below the floor |
-| Another person widens the projects of a machine | Only its owner can change the list | Every allowlisted user can revoke the machine |
+| Another person widens the projects of a machine, or an old screen overwrites them | Only its owner can change the list, and only from its present version | Every allowlisted user can revoke the machine |
 | Misleading project names | Cleaned, shown as text. Slug for equal names. Only people create projects. | Names that look alike |
 | Work goes on in an archived project | Every transaction that leaves a task open reads the project. No unarchive before the cleanup is complete. | Messages and memories for at most 60 seconds |
 | A person's old page puts content into the wrong project | The server refuses to guess with two or more projects | |
