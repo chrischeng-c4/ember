@@ -128,11 +128,12 @@ fn selected_untracked(state: WorkspaceState) -> String {
         .unwrap_or_default()
 }
 
+/// Reads without subscribing: the composer must not be drawn again for each key.
 fn draft_text(state: WorkspaceState, thread_id: &str) -> String {
     state
         .composer_texts
         .0
-        .with(|texts| texts.get(thread_id).cloned())
+        .with_untracked(|texts| texts.get(thread_id).cloned())
         .unwrap_or_default()
 }
 
