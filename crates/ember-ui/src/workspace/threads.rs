@@ -1518,4 +1518,20 @@ mod tests {
         assert!(out.contains("kept text"), "{out}");
         assert!(out.contains("Could not load messages."), "{out}");
     }
+
+    #[test]
+    fn reading_the_draft_does_not_subscribe_to_typing() {
+        // `render_composer` reads the draft: a subscription there would draw
+        // the whole conversation again for each key and drop the focus.
+        let state = signed_in();
+        let runs = std::rc::Rc::new(std::cell::Cell::new(0));
+        let count = runs.clone();
+        weave::effect(move || {
+            let _ = draft_text(state, "t1");
+            count.set(count.get() + 1);
+        });
+        set_draft_text(state, "t1", "a".into());
+        set_draft_text(state, "t1", "ab".into());
+        assert_eq!(runs.get(), 1);
+    }
 }
