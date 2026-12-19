@@ -335,6 +335,15 @@ for signal in INT TERM; do
   assert_nothing_left
 done
 
+# No emulator port is set: the repo's own firebase.json is in use. This starts
+# nothing, so it does not need the default ports to be free.
+new_case "default ports use the repo's firebase.json"
+used="$(env -i PATH=/usr/bin:/bin bash -c 'source "$1/scripts/emulator-lib.sh" &&
+  setup_ports 3000 && write_firebase_config "$1/examples/hub" "$2" &&
+  echo "${FIREBASE_CONFIG_FILE}"' _ "${ROOT_DIR}" "${CASE_DIR}/tmp" 2>"${CASE_DIR}/output")"
+[[ "${used}" == "${ROOT_DIR}/examples/hub/firebase.json" ]] || fail "it used '${used}'"
+[[ -z "$(ls "${CASE_DIR}/tmp")" ]] || fail "it wrote a config file"
+
 if [[ "${FAILURES}" -ne 0 ]]; then
   echo "${FAILURES} failures"
   exit 1
