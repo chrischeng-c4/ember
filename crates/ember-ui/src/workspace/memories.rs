@@ -417,6 +417,36 @@ fn render_memory_cards(state: WorkspaceState) -> View {
     )
 }
 
+/// Who wrote a shared memory, without showing any id.
+///
+/// `created_by` is a bare user or agent id with no mark of which it is, so only
+/// the signed-in user and the listed agents can be told apart.
+fn author_tag(state: WorkspaceState, created_by: String) -> View {
+    // The user and the agents may arrive after the memories.
+    let label = move || {
+        let own = state
+            .auth_user
+            .0
+            .with(|u| u.as_ref().is_some_and(|u| u.uid == created_by));
+        if own {
+            return "By You".to_owned();
+        }
+        let name = state.agents.0.with(|agents| {
+            let agent = agents.iter().find(|a| a.id == created_by);
+            agent.map(|a| format!("By {}", a.name))
+        });
+        name.unwrap_or_else(|| {
+            // A whole list has every agent, revoked ones too.
+            if state.agents_loaded.0.get() && !state.agents_failed.0.get() {
+                "By another user".to_owned()
+            } else {
+                "By another user or agent".to_owned()
+            }
+        })
+    };
+    view! { <span class="ember-tag">{label}</span> }
+}
+
 fn render_memory_card(state: WorkspaceState, memory: MemoryEntry) -> View {
     let id = memory.id.clone();
     let title = memory.title.clone();
@@ -430,6 +460,12 @@ fn render_memory_card(state: WorkspaceState, memory: MemoryEntry) -> View {
         })
         .child(outline(icons::TRASH))
         .child("Delete");
+    // An agent's own memory already names it.
+    let author = if memory.scope == MemoryScope::Shared {
+        author_tag(state, memory.created_by.clone())
+    } else {
+        View::Empty
+    };
     let scope = match memory.scope {
         MemoryScope::Shared => view! {
             <span class="ember-tag ember-tag-scope">"Shared"</span>
@@ -458,7 +494,7 @@ fn render_memory_card(state: WorkspaceState, memory: MemoryEntry) -> View {
                 {scope}
             </div>
             <p class="ember-item-text">{memory.summary}</p>
-            <div class="ember-tags">{tags}</div>
+            <div class="ember-tags">{author}{tags}</div>
             <div class="ember-item-foot">
                 <span class="ember-timestamp">{format_timestamp(memory.updated_at)}</span>
                 {View::from(delete)}
@@ -726,5 +762,24 @@ mod tests {
 
         state.agents_failed.1.set(true);
         assert_eq!(labels(&draw())[2], "another user or agent");
+    }
+
+    #[test]
+    fn a_shared_memory_by_an_unlisted_author_reloads_the_agents() {
+        let state = WorkspaceState::new();
+        let asked = || state.agents_requested.0.get_untracked();
+        let mut mine = memory("m1", "t");
+        mine.created_by = "user-a".into();
+        state.account.1.set(Some("user-a".into()));
+        let seq = begin_memories_load(state);
+        apply_memories(state, seq, Ok(vec![mine.clone()]));
+        assert_eq!(asked(), 0, "own memories need no agent list");
+
+        // It may be an agent that registered after the list was loaded.
+        let mut other = memory("m2", "t");
+        other.created_by = "agent-new".into();
+        let seq = begin_memories_load(state);
+        apply_memories(state, seq, Ok(vec![mine, other]));
+        assert_eq!(asked(), 1);
     }
 }
