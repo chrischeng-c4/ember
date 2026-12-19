@@ -29,7 +29,7 @@ use auth::render_auth_gate;
 use memories::load_memories;
 use shell::{render_authenticated_layout, render_banners, render_header, render_loading};
 use state::WorkspaceState;
-use tasks::load_tasks;
+use tasks::{load_tasks, reset_tasks};
 use threads::{load_messages, load_threads};
 
 /// Renders the root Ember Hub PWA workspace view.
@@ -132,6 +132,7 @@ fn apply_auth_user(state: WorkspaceState, user: Option<bridge::AuthUser>) {
             threads::reset_composer(state);
         }
         state.tasks.1.set(Vec::new());
+        reset_tasks(state);
         state.agents.1.set(Vec::new());
         state.memories.1.set(Vec::new());
     }

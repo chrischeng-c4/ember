@@ -433,6 +433,20 @@ pub fn click(id: &str) {
     let _ = id;
 }
 
+/// The id of the element that has the focus, if it has one.
+pub fn focused_id() -> Option<String> {
+    #[cfg(target_arch = "wasm32")]
+    {
+        web_sys::window()
+            .and_then(|w| w.document())
+            .and_then(|d| d.active_element())
+            .map(|el| el.id())
+            .filter(|id| !id.is_empty())
+    }
+    #[cfg(not(target_arch = "wasm32"))]
+    None
+}
+
 /// Puts the focus back after the list that holds it is drawn again.
 pub fn keep_focus() {
     #[cfg(target_arch = "wasm32")]

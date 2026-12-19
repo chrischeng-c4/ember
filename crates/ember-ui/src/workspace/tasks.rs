@@ -1,351 +1,546 @@
 //! Tasks and approvals screen.
 
-use ember_domain::{DecideApprovalRequest, Task, TaskStatus};
 #[cfg(test)]
 use ember_domain::ApprovalRequest;
-use weave::{View, view};
+use ember_domain::{DecideApprovalRequest, Task, TaskStatus};
+use weave::{View, el, memo, view};
+use weave_surface::{TextFieldOptions, WeaveHandler, text_field};
 
+use super::icons::{self, outline};
 use super::shared::{format_timestamp, render_attachment_button};
 use super::state::{TaskAction, TaskFilter, WorkspaceState};
+use super::threads::{empty_state, load_failure, skeleton};
 use crate::bridge;
 use crate::reactive::reactive_slot;
 
 pub(super) fn load_tasks(state: WorkspaceState) {
+    let seq = begin_load(state);
     bridge::spawn_local(async move {
-        match bridge::api_get::<Vec<Task>>("/api/v1/tasks").await {
-            Ok(list) => state.tasks.1.set(list),
-            Err(err) => state.set_error(format!("Failed to load tasks: {err}")),
-        }
+        let reply = bridge::api_get::<Vec<Task>>("/api/v1/tasks").await;
+        apply_tasks(state, seq, reply);
     });
 }
 
-// Stubs for the tests: the behaviour is not written yet.
-fn begin_load(_state: WorkspaceState) -> u64 {
-    0
+fn begin_load(state: WorkspaceState) -> u64 {
+    let seq = state.tasks_requested.0.get_untracked() + 1;
+    state.tasks_requested.1.set(seq);
+    seq
 }
 
-fn apply_tasks(state: WorkspaceState, _seq: u64, reply: Result<Vec<Task>, bridge::ApiError>) {
+fn apply_tasks(state: WorkspaceState, seq: u64, reply: Result<Vec<Task>, bridge::ApiError>) {
+    // A slow reply must not undo a newer one.
+    if seq <= state.tasks_applied.0.get_untracked() {
+        return;
+    }
+    state.tasks_applied.1.set(seq);
+    let failed = reply.is_err();
     match reply {
-        Ok(list) => state.tasks.1.set(list),
+        Ok(list) => {
+            if state.tasks.0.with_untracked(|old| *old != list) {
+                state.tasks.1.set(list);
+            }
+        }
         Err(err) => state.set_error(format!("Failed to load tasks: {err}")),
+    }
+    if state.tasks_failed.0.get_untracked() != failed {
+        state.tasks_failed.1.set(failed);
+    }
+    if !state.tasks_loaded.0.get_untracked() {
+        state.tasks_loaded.1.set(true);
     }
 }
 
-fn begin_action(_state: WorkspaceState, _task_id: &str, _action: TaskAction) -> bool {
-    true
+/// Forgets what belongs to the user who signs out.
+pub(super) fn reset_tasks(state: WorkspaceState) {
+    state
+        .tasks_applied
+        .1
+        .set(state.tasks_requested.0.get_untracked());
+    state.tasks_loaded.1.set(false);
+    state.tasks_failed.1.set(false);
+    state.task_pending.1.update(|pending| pending.clear());
+    state
+        .approval_comments
+        .1
+        .update(|comments| comments.clear());
 }
 
-fn apply_action(
-    _state: WorkspaceState,
-    _task_id: &str,
-    _action: TaskAction,
-    _reply: Result<Task, bridge::ApiError>,
-) {
+fn refresh_tasks(state: WorkspaceState) {
+    state.clear_error();
+    state.tasks_failed.1.set(false);
+    state.tasks_loaded.1.set(false);
+    load_tasks(state);
 }
 
-pub(super) fn reset_tasks(_state: WorkspaceState) {}
-
-fn render_task_status(_state: WorkspaceState) -> View {
-    View::Empty
-}
-
-fn render_approvals(state: WorkspaceState, waiting: Vec<Task>) -> View {
-    View::Fragment(
-        waiting
-            .into_iter()
-            .map(|t| render_single_task_card(state, t))
-            .collect(),
-    )
-}
-
-fn render_others(state: WorkspaceState) -> View {
-    render_task_cards(state)
-}
-
-fn render_task_filters(_state: WorkspaceState) -> View {
-    View::Empty
+fn retry_tasks(state: WorkspaceState) {
+    state.clear_error();
+    state.tasks_failed.1.set(false);
+    if state.tasks.0.with_untracked(Vec::is_empty) {
+        state.tasks_loaded.1.set(false);
+    }
+    load_tasks(state);
 }
 
 pub(super) fn render_tasks_tab(state: WorkspaceState) -> View {
-    let filter_pill = move |filter: TaskFilter, label: &'static str| {
-        let cls = move || {
+    // Only a change to the waiting tasks draws their cards again, so progress
+    // elsewhere does not disturb a comment that is being typed.
+    let waiting = memo(move || visible(state, true));
+
+    view! {
+        <section class="ember-tasks">
+            <div class="ember-tasks-header">
+                <div>
+                    <h2>"Tasks & Approvals"</h2>
+                    <p>"Track durable agent tasks, leases, step budgets, and approval gates."</p>
+                </div>
+                <button
+                    type="button"
+                    id="ember-tasks-refresh"
+                    class="ember-task-refresh"
+                    aria-label="Refresh tasks"
+                    title="Refresh tasks"
+                    on:click=move |_| refresh_tasks(state)
+                >
+                    {outline(icons::REFRESH)}
+                </button>
+            </div>
+
+            {render_task_filters(state)}
+            {reactive_slot("div", "ember-task-status", move || render_task_status(state))}
+            {reactive_slot("div", "ember-task-approvals", move || {
+                render_approvals(state, waiting.get())
+            })}
+            {reactive_slot("div", "ember-task-grid", move || render_others(state))}
+        </section>
+    }
+}
+
+fn render_task_filters(state: WorkspaceState) -> View {
+    let chip = move |filter: TaskFilter, label: &'static str, count: View| {
+        let pressed = move || {
             if state.task_filter.0.get() == filter {
-                "ember-filter-pill ember-filter-active"
+                "true"
             } else {
-                "ember-filter-pill"
+                "false"
             }
         };
         view! {
             <button
                 type="button"
-                class=cls
+                class="ember-chip"
+                aria-pressed=pressed
                 on:click=move |_| state.task_filter.1.set(filter)
             >
-                {label}
+                <span>{label}</span>
+                {count}
             </button>
         }
     };
+    let waiting = move || {
+        state.tasks.0.with(|list| {
+            list.iter()
+                .filter(|t| t.status == TaskStatus::WaitingApproval)
+                .count()
+        })
+    };
+    let count = view! {
+        <span class="ember-chip-count" hidden=move || waiting() == 0>
+            {move || waiting().to_string()}
+        </span>
+    };
 
     view! {
-        <section class="ember-section">
-            <div class="ember-section-header">
-                <div>
-                    <h2>"Tasks & Approvals"</h2>
-                    <p class="ember-muted">"Track durable agent tasks, leases, step budgets, and approval gates."</p>
-                </div>
-                <button
-                    type="button"
-                    class="ember-btn ember-btn-ghost ember-btn-sm"
-                    on:click=move |_| load_tasks(state)
-                >
-                    "Refresh"
-                </button>
-            </div>
-
-            <div class="ember-filter-bar">
-                {filter_pill(TaskFilter::All, "All")}
-                {filter_pill(TaskFilter::NeedsApproval, "Needs Approval")}
-                {filter_pill(TaskFilter::Queued, "Queued")}
-                {filter_pill(TaskFilter::Running, "Running")}
-                {filter_pill(TaskFilter::Done, "Done")}
-            </div>
-
-            {reactive_slot("div", "ember-card-grid", move || {
-                render_task_cards(state)
-            })}
-        </section>
+        <div class="ember-chips" role="group" aria-label="Task filters">
+            {chip(TaskFilter::All, "All", View::Empty)}
+            {chip(TaskFilter::NeedsApproval, "Needs Approval", count)}
+            {chip(TaskFilter::Queued, "Queued", View::Empty)}
+            {chip(TaskFilter::Running, "Running", View::Empty)}
+            {chip(TaskFilter::Done, "Done", View::Empty)}
+        </div>
     }
 }
 
-fn render_task_cards(state: WorkspaceState) -> View {
+/// The tasks to draw: those waiting for a person, or all the others.
+fn visible(state: WorkspaceState, waiting: bool) -> Vec<Task> {
+    if !state.tasks_loaded.0.get() {
+        return Vec::new();
+    }
     let filter = state.task_filter.0.get();
-    let tasks: Vec<Task> = state
+    state.tasks.0.with(|list| {
+        list.iter()
+            .filter(|t| filter.matches(t))
+            .filter(|t| (t.status == TaskStatus::WaitingApproval) == waiting)
+            .cloned()
+            .collect()
+    })
+}
+
+/// Loading, failure or nothing to show.
+fn render_task_status(state: WorkspaceState) -> View {
+    bridge::keep_focus();
+    if !state.tasks_loaded.0.get() {
+        return skeleton("Loading tasks");
+    }
+    if state.tasks_failed.0.get() {
+        return load_failure("ember-tasks-retry", "Could not load tasks.", move || {
+            retry_tasks(state);
+        });
+    }
+    let filter = state.task_filter.0.get();
+    if state
         .tasks
         .0
-        .get()
-        .into_iter()
-        .filter(|t| filter.matches(t))
-        .collect();
-
-    if tasks.is_empty() {
-        return view! {
-            <div class="ember-empty-state">
-                <p>"No tasks match the selected filter."</p>
-            </div>
-        };
+        .with(|list| list.iter().any(|t| filter.matches(t)))
+    {
+        View::Empty
+    } else {
+        empty_state(icons::TASKS, None, "No tasks match the selected filter.")
     }
-
-    let cards: Vec<View> = tasks
-        .into_iter()
-        .map(|task| render_single_task_card(state, task))
-        .collect();
-
-    View::Fragment(cards)
 }
 
-fn render_single_task_card(state: WorkspaceState, task: Task) -> View {
-    let is_waiting = task.status == TaskStatus::WaitingApproval;
-    let card_cls = if is_waiting {
-        "ember-card ember-card-approval"
-    } else {
-        "ember-card"
+fn render_approvals(state: WorkspaceState, waiting: Vec<Task>) -> View {
+    bridge::keep_focus();
+    render_cards(state, waiting)
+}
+
+fn render_others(state: WorkspaceState) -> View {
+    bridge::keep_focus();
+    render_cards(state, visible(state, false))
+}
+
+fn render_cards(state: WorkspaceState, tasks: Vec<Task>) -> View {
+    View::Fragment(
+        tasks
+            .into_iter()
+            .map(|task| render_task_card(state, task))
+            .collect(),
+    )
+}
+
+/// The task's title with its id, for names that must tell tasks apart.
+fn task_name(task: &Task) -> String {
+    format!("{} ({})", task.title, task.id)
+}
+
+/// A button for a task action. It stays focusable while the action is on its
+/// way, and `aria-disabled` says it does nothing until then.
+fn action_button(
+    state: WorkspaceState,
+    task: &Task,
+    action: TaskAction,
+    class: &'static str,
+) -> View {
+    let (kind, label, icon) = match action {
+        TaskAction::Approve => ("approve", "Approve", Some(icons::CHECK)),
+        TaskAction::Reject => ("reject", "Reject", Some(icons::CLOSE)),
+        TaskAction::Cancel => ("cancel", "Cancel Task", None),
     };
-    let (status_label, status_cls) = task_status_badge(task.status);
+    let spoken = match action {
+        TaskAction::Cancel => "Cancel task",
+        _ => label,
+    };
+    let task_id = task.id.clone();
+    let pending_id = task.id.clone();
+    let disabled = move || {
+        if state
+            .task_pending
+            .0
+            .with(|pending| pending.contains_key(&pending_id))
+        {
+            "true"
+        } else {
+            "false"
+        }
+    };
+    el("button")
+        .attr("type", "button")
+        .attr("id", format!("task-{kind}-{}", task.id))
+        .attr("class", class)
+        .attr("aria-label", format!("{spoken}: {}", task_name(task)))
+        .attr("aria-disabled", disabled)
+        .on("click", move |_| match action {
+            TaskAction::Approve => decide_approval(state, task_id.clone(), true),
+            TaskAction::Reject => decide_approval(state, task_id.clone(), false),
+            TaskAction::Cancel => cancel_task(state, task_id.clone()),
+        })
+        .child(icon.map_or(View::Empty, outline))
+        .child(label)
+        .into()
+}
+
+fn render_approval_box(state: WorkspaceState, task: &Task) -> View {
+    if task.status != TaskStatus::WaitingApproval {
+        return View::Empty;
+    }
+    let Some(request) = task.approval_request.as_ref() else {
+        return View::Empty;
+    };
+    let payload = request.payload.as_ref().map(|p| {
+        let pretty = serde_json::to_string_pretty(p).unwrap_or_else(|_| p.to_string());
+        view! { <pre class="ember-task-payload" tabindex="0">{pretty}</pre> }
+    });
+    let field_id = format!("ember-task-comment-{}", task.id);
+    let value = state
+        .approval_comments
+        .0
+        .with_untracked(|map| map.get(&task.id).cloned().unwrap_or_default());
+    let task_id = task.id.clone();
+    let field = text_field(
+        TextFieldOptions::new(&field_id, "comment", "Decision comment")
+            .value(&value)
+            .placeholder("Optional decision comment...")
+            .on_input(WeaveHandler::new(move |ev: weave::Event| {
+                if let Some(text) = ev.target_value() {
+                    let id = task_id.clone();
+                    state.approval_comments.1.update(|map| {
+                        map.insert(id, text);
+                    });
+                }
+            })),
+    );
+    let field_name = format!("Decision comment for {}", task_name(task));
+    let box_name = format!("Approval for {}", task_name(task));
+
+    view! {
+        <div class="ember-approval" role="group" aria-label=box_name>
+            <div class="ember-approval-detail">
+                <div class="ember-approval-tags">
+                    <span class="ember-status ember-status-waiting">
+                        {outline(icons::WARNING)}
+                        "Approval Required"
+                    </span>
+                    <span class="ember-approval-action">{request.action_type.clone()}</span>
+                </div>
+                <p>{request.summary.clone()}</p>
+                {payload}
+            </div>
+            <div class="ember-approval-decision">
+                <div role="group" aria-label=field_name>{field}</div>
+                <div class="ember-approval-buttons">
+                    {action_button(state, task, TaskAction::Approve, "ember-task-btn ember-task-approve")}
+                    {action_button(state, task, TaskAction::Reject, "ember-task-btn ember-task-reject")}
+                </div>
+            </div>
+        </div>
+    }
+}
+
+fn render_task_card(state: WorkspaceState, task: Task) -> View {
+    let waiting = task.status == TaskStatus::WaitingApproval;
+    let card_class = if waiting {
+        "ember-task ember-task-waiting"
+    } else {
+        "ember-task"
+    };
+    let (status_label, status_class) = task_status_badge(task.status);
     let step_text = format!("Steps: {} / {}", task.step_count, task.max_steps);
     let lease_text = format_lease_status(&task);
-    let task_id_cancel = task.id.clone();
-    let can_cancel = !task.status.is_terminal();
-
-    let approval_box = if is_waiting && let Some(req) = task.approval_request.as_ref() {
-        let payload_view = req.payload.as_ref().map(|p| {
-            let pretty = serde_json::to_string_pretty(p).unwrap_or_else(|_| p.to_string());
-            view! {
-                <pre class="ember-code-block">{pretty}</pre>
-            }
-        });
-        let tid_input = task.id.clone();
-        let tid_approve = task.id.clone();
-        let tid_reject = task.id.clone();
-        let existing_comment = state
-            .approval_comments
-            .0
-            .with_untracked(|map| map.get(&task.id).cloned().unwrap_or_default());
-
-        view! {
-            <div class="ember-approval-box">
-                <div class="ember-approval-header">
-                    <span class="ember-pill ember-pill-warn">"Approval Required"</span>
-                    <span class="ember-mono ember-pill">{req.action_type.clone()}</span>
-                </div>
-                <p class="ember-approval-summary">{req.summary.clone()}</p>
-                {payload_view}
-                <div class="ember-approval-actions">
-                    <input
-                        type="text"
-                        class="ember-input"
-                        placeholder="Optional decision comment..."
-                        value=existing_comment
-                        on:input=move |ev| {
-                            if let Some(val) = ev.target_value() {
-                                let id = tid_input.clone();
-                                state.approval_comments.1.update(|map| {
-                                    map.insert(id, val);
-                                });
-                            }
-                        }
-                    />
-                    <div class="ember-btn-row">
-                        <button
-                            type="button"
-                            class="ember-btn ember-btn-approve"
-                            on:click=move |_| decide_approval(state, tid_approve.clone(), true)
-                        >
-                            "Approve"
-                        </button>
-                        <button
-                            type="button"
-                            class="ember-btn ember-btn-danger"
-                            on:click=move |_| decide_approval(state, tid_reject.clone(), false)
-                        >
-                            "Reject"
-                        </button>
-                    </div>
-                </div>
-            </div>
-        }
-    } else {
+    let title_id = format!("task-title-{}", task.id);
+    let approval = render_approval_box(state, &task);
+    let cancel = if task.status.is_terminal() {
         View::Empty
+    } else {
+        action_button(
+            state,
+            &task,
+            TaskAction::Cancel,
+            "ember-task-btn ember-task-cancel",
+        )
     };
-
-    let result_view = task.result_summary.as_ref().map(|summary| {
-        view! {
-            <div class="ember-task-result">
-                <strong>"Result: "</strong>
-                <span>{summary.clone()}</span>
-            </div>
-        }
-    });
-
-    let error_view = task.error_msg.as_ref().map(|err| {
-        view! {
-            <div class="ember-task-error">
-                <strong>"Error: "</strong>
-                <span>{err.clone()}</span>
-            </div>
-        }
-    });
-
-    let artifacts_view = if task.artifact_ids.is_empty() {
+    let attachments = if task.artifact_ids.is_empty() {
         View::Empty
     } else {
         let links: Vec<View> = task
             .artifact_ids
             .iter()
-            .map(|aid| {
-                let label = format!("Artifact {aid}");
-                render_attachment_button(state, aid.clone(), label.clone(), label)
+            .map(|id| {
+                let label = format!("Artifact {id}");
+                render_attachment_button(state, id.clone(), label.clone(), label)
             })
             .collect();
         view! { <div class="ember-attachments">{links}</div> }
     };
-
-    let cancel_btn = if can_cancel {
+    let result = task.result_summary.map(|summary| {
         view! {
-            <button
-                type="button"
-                class="ember-btn ember-btn-ghost ember-btn-sm"
-                on:click=move |_| cancel_task(state, task_id_cancel.clone())
-            >
-                "Cancel Task"
-            </button>
+            <p class="ember-task-result">
+                <strong>"Result: "</strong>
+                <span>{summary}</span>
+            </p>
         }
-    } else {
+    });
+    let error = task.error_msg.map(|message| {
+        view! {
+            <p class="ember-task-error">
+                <strong>"Error: "</strong>
+                <span>{message}</span>
+            </p>
+        }
+    });
+    let description = if task.description.is_empty() {
         View::Empty
+    } else {
+        view! { <p class="ember-task-desc">{task.description}</p> }
     };
 
     view! {
-        <article class=card_cls>
-            <div class="ember-card-top">
-                <div>
-                    <h3 class="ember-card-title">{task.title}</h3>
-                    <span class="ember-mono ember-muted">{task.id}</span>
+        <article class=card_class>
+            <div class="ember-task-head">
+                <div class="ember-task-top">
+                    <div>
+                        <h3 id=title_id tabindex="-1">{task.title}</h3>
+                        <span class="ember-task-id">{task.id}</span>
+                    </div>
+                    <span class=status_class>{status_label}</span>
                 </div>
-                <span class=status_cls>{status_label}</span>
+                {description}
             </div>
-
-            {if task.description.is_empty() {
-                View::Empty
-            } else {
-                view! { <p class="ember-card-desc">{task.description}</p> }
-            }}
-
-            <div class="ember-meta-row">
-                <span class="ember-pill">{step_text}</span>
-                <span class="ember-pill">{lease_text}</span>
-            </div>
-
-            {approval_box}
-            {result_view}
-            {error_view}
-            {artifacts_view}
-
-            <div class="ember-card-footer">
-                <span class="ember-timestamp">{format_timestamp(task.updated_at)}</span>
-                {cancel_btn}
+            {approval}
+            <div class="ember-task-rest">
+                {result}
+                {error}
+                {attachments}
+                <div class="ember-task-meta">
+                    <span>{step_text}</span>
+                    <span>{lease_text}</span>
+                </div>
+                <div class="ember-task-foot">
+                    <span class="ember-timestamp">{format_timestamp(task.updated_at)}</span>
+                    {cancel}
+                </div>
             </div>
         </article>
     }
 }
 
+/// Marks the task as busy. `false` if something is already on its way.
+fn begin_action(state: WorkspaceState, task_id: &str, action: TaskAction) -> bool {
+    if state
+        .task_pending
+        .0
+        .with_untracked(|pending| pending.contains_key(task_id))
+    {
+        return false;
+    }
+    state.clear_error();
+    state.task_pending.1.update(|pending| {
+        pending.insert(task_id.to_owned(), action);
+    });
+    true
+}
+
+fn apply_action(
+    state: WorkspaceState,
+    task_id: &str,
+    action: TaskAction,
+    reply: Result<Task, bridge::ApiError>,
+) {
+    // Signing out clears the pending actions, and their replies with them.
+    let expected = state
+        .task_pending
+        .0
+        .with_untracked(|pending| pending.get(task_id) == Some(&action));
+    if !expected {
+        return;
+    }
+    let name = state.tasks.0.with_untracked(|list| {
+        list.iter()
+            .find(|t| t.id == task_id)
+            .map_or_else(|| task_id.to_owned(), task_name)
+    });
+    // The button that was pressed may be gone when the card is drawn again.
+    let had_focus = bridge::focused_id().is_some_and(|id| {
+        ["approve", "reject", "cancel"]
+            .iter()
+            .any(|kind| id == format!("task-{kind}-{task_id}"))
+    });
+    state.task_pending.1.update(|pending| {
+        pending.remove(task_id);
+    });
+
+    match reply {
+        Ok(task) => {
+            // Lists asked for before this reply do not know about it.
+            state
+                .tasks_applied
+                .1
+                .set(state.tasks_requested.0.get_untracked());
+            state.tasks.1.update(|list| {
+                if let Some(old) = list.iter_mut().find(|t| t.id == task.id) {
+                    *old = task;
+                }
+            });
+            if action != TaskAction::Cancel {
+                state.approval_comments.1.update(|map| {
+                    map.remove(task_id);
+                });
+            }
+            let done = match action {
+                TaskAction::Approve => "Approval granted. Task resumed.",
+                TaskAction::Reject => "Approval rejected.",
+                TaskAction::Cancel => "Task cancelled.",
+            };
+            state.set_notice(format!("{done} {name}"));
+            load_tasks(state);
+            if had_focus {
+                bridge::focus(&format!("task-title-{task_id}"));
+            }
+        }
+        Err(err) => {
+            let what = match action {
+                TaskAction::Approve => "Approval",
+                TaskAction::Reject => "Rejection",
+                TaskAction::Cancel => "Cancellation",
+            };
+            // Someone else changed the task first: show where it stands.
+            if matches!(err.status, 404 | 409) {
+                load_tasks(state);
+            }
+            state.set_error(format!("{what} failed for {name}: {err}"));
+        }
+    }
+}
+
 fn decide_approval(state: WorkspaceState, task_id: String, approved: bool) {
+    let action = if approved {
+        TaskAction::Approve
+    } else {
+        TaskAction::Reject
+    };
+    if !begin_action(state, &task_id, action) {
+        return;
+    }
     let comment = state.approval_comments.0.with_untracked(|map| {
         map.get(&task_id)
             .map(|s| s.trim().to_owned())
             .filter(|s| !s.is_empty())
     });
-    state.clear_error();
-    let req = DecideApprovalRequest { approved, comment };
+    let request = DecideApprovalRequest { approved, comment };
     bridge::spawn_local(async move {
         let path = format!("/api/v1/tasks/{task_id}/decide");
-        match bridge::api_post::<_, Task>(&path, &req).await {
-            Ok(_) => {
-                state.approval_comments.1.update(|map| {
-                    map.remove(&task_id);
-                });
-                load_tasks(state);
-                state.set_notice(if approved {
-                    "Approval granted. Task resumed."
-                } else {
-                    "Approval rejected."
-                });
-            }
-            Err(err) => state.set_error(format!("Approval decision failed: {err}")),
-        }
+        let reply = bridge::api_post::<_, Task>(&path, &request).await;
+        apply_action(state, &task_id, action, reply);
     });
 }
 
 fn cancel_task(state: WorkspaceState, task_id: String) {
-    state.clear_error();
+    if !begin_action(state, &task_id, TaskAction::Cancel) {
+        return;
+    }
     bridge::spawn_local(async move {
         let path = format!("/api/v1/tasks/{task_id}/cancel");
-        match bridge::api_post_no_body::<Task>(&path).await {
-            Ok(_) => {
-                load_tasks(state);
-                state.set_notice("Task cancelled.");
-            }
-            Err(err) => state.set_error(format!("Failed to cancel task: {err}")),
-        }
+        let reply = bridge::api_post_no_body::<Task>(&path).await;
+        apply_action(state, &task_id, TaskAction::Cancel, reply);
     });
 }
 
 fn task_status_badge(status: TaskStatus) -> (&'static str, &'static str) {
     match status {
-        TaskStatus::Queued => ("Queued", "ember-pill ember-pill-neutral"),
-        TaskStatus::Running => ("Running", "ember-pill ember-pill-accent"),
-        TaskStatus::WaitingApproval => ("Needs Approval", "ember-pill ember-pill-warn"),
-        TaskStatus::Completed => ("Completed", "ember-pill ember-pill-ok"),
-        TaskStatus::Failed => ("Failed", "ember-pill ember-pill-danger"),
-        TaskStatus::Cancelled => ("Cancelled", "ember-pill ember-pill-neutral"),
+        TaskStatus::Queued => ("Queued", "ember-status ember-status-queued"),
+        TaskStatus::Running => ("Running", "ember-status ember-status-running"),
+        TaskStatus::WaitingApproval => ("Needs Approval", "ember-status ember-status-waiting"),
+        TaskStatus::Completed => ("Completed", "ember-status ember-status-completed"),
+        TaskStatus::Failed => ("Failed", "ember-status ember-status-failed"),
+        TaskStatus::Cancelled => ("Cancelled", "ember-status ember-status-cancelled"),
     }
 }
 
