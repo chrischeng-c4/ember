@@ -91,6 +91,7 @@ fn build_harness_with(project_id: &str, repo: Arc<dyn Repository>) -> TestHarnes
         app_check_project_number: None,
         app_check_site_key: None,
         firestore_emulator_host: None,
+        firestore_database: "(default)".to_owned(),
         firebase_auth_emulator_host: Some("127.0.0.1:9099".to_owned()),
         port: 8080,
         firebase_api_key: "demo-api-key".to_owned(),
@@ -177,6 +178,7 @@ async fn healthz_and_config_endpoints_work_under_v1_and_api_aliases() {
         assert_eq!(status, StatusCode::OK);
         let cfg: ClientConfig = parse_json(&body);
         assert_eq!(cfg.firebase_project_id, "demo-ember");
+        assert_eq!(cfg.firestore_database, "(default)");
         assert_eq!(
             cfg.auth_emulator_url.as_deref(),
             Some("http://127.0.0.1:9099")
@@ -838,11 +840,16 @@ async fn artifact_download_ignores_query_string_credentials() {
 // `FIRESTORE_EMULATOR_HOST=127.0.0.1:8080 cargo test -p ember-api -- --ignored`
 // -----------------------------------------------------------------------------
 
+/// The database the Firestore tests run against.
+fn test_database() -> String {
+    std::env::var("EMBER_FIRESTORE_DATABASE").unwrap_or_else(|_| "(default)".to_owned())
+}
+
 /// A Firestore-backed harness in its own emulator project, so tests do not share data.
 async fn firestore_harness() -> (TestHarness, FirestoreRepository) {
     let host = std::env::var("FIRESTORE_EMULATOR_HOST").expect("FIRESTORE_EMULATOR_HOST");
     let project_id = format!("demo-mem-{}", &Uuid::new_v4().simple().to_string()[..12]);
-    let repo = FirestoreRepository::connect(project_id.clone(), Some(&host))
+    let repo = FirestoreRepository::connect(project_id.clone(), &test_database(), Some(&host))
         .await
         .expect("connect to the Firestore emulator");
     (

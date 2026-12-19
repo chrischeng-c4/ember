@@ -38,17 +38,19 @@ pub struct FirestoreRepository {
 }
 
 impl FirestoreRepository {
-    /// Connects to Firestore for `project_id`.
+    /// Connects to the database `database_id` of `project_id`.
     ///
     /// When `emulator_host` is `Some`, routes gRPC traffic to that emulator host
     /// (adding an `http://` scheme if omitted). Otherwise `firestore-rs` checks
     /// `FIRESTORE_EMULATOR_HOST` and falls back to production Firestore with ADC.
     pub async fn connect(
         project_id: impl Into<String>,
+        database_id: &str,
         emulator_host: Option<&str>,
     ) -> Result<Self, DomainError> {
         crate::install_crypto_provider();
-        let mut options = FirestoreDbOptions::new(project_id.into());
+        let mut options =
+            FirestoreDbOptions::new(project_id.into()).with_database_id(database_id.to_owned());
         let resolved_emulator = emulator_host
             .map(str::trim)
             .filter(|s| !s.is_empty())
