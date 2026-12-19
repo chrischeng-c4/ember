@@ -319,6 +319,32 @@ mod tests {
     }
 
     #[test]
+    fn a_timer_of_the_last_account_does_not_close_the_new_ones_message() {
+        use crate::bridge::test_clock::advance;
+        let user = |uid: &str| bridge::AuthUser {
+            uid: uid.into(),
+            email: String::new(),
+            display_name: String::new(),
+            is_demo: false,
+            token_sign_in: None,
+        };
+        let state = WorkspaceState::new();
+        apply_auth_user(state, Some(user("a")));
+        state.set_notice("about a");
+        advance(5_000);
+        apply_auth_user(state, None);
+        apply_auth_user(state, Some(user("b")));
+        state.set_notice("about b");
+        advance(5_999);
+        assert_eq!(
+            state.notice_banner.0.get_untracked().as_deref(),
+            Some("about b")
+        );
+        advance(1);
+        assert!(state.notice_banner.0.get_untracked().is_none());
+    }
+
+    #[test]
     fn the_same_account_reported_again_keeps_its_drafts() {
         let user = || bridge::AuthUser {
             uid: "a".into(),

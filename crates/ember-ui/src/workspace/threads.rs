@@ -1247,9 +1247,10 @@ mod tests {
     use ember_domain::{AttachmentRef, ThreadStatus};
 
     use super::super::composer::{Staged, UploadStatus};
-    use super::super::test_support::assert_download_button;
+    use super::super::test_support::{assert_download_button, sample_task};
     use super::*;
     use crate::bridge::AuthUser;
+    use ember_domain::TaskStatus;
 
     fn html(view: View) -> String {
         weave::render(view).html
@@ -1363,6 +1364,53 @@ mod tests {
         assert!(!out.contains("<img"), "{out}");
         assert_eq!(out.matches("ember-msg-mine").count(), 1, "{out}");
         assert!(out.contains("ember-msg-system"), "{out}");
+    }
+
+    fn task_message() -> Message {
+        let mut msg = message("m1", MessageRole::Agent, "bot", "done");
+        msg.task_id = Some("9f3c2a7e-5b41-4d8e".into());
+        msg
+    }
+
+    #[test]
+    fn a_task_chip_names_the_task_and_keeps_the_full_id_at_hand() {
+        let state = signed_in();
+        let mut task = sample_task(TaskStatus::Running);
+        task.id = "9f3c2a7e-5b41-4d8e".into();
+        state.tasks.1.set(vec![task]);
+        show_messages(state, vec![task_message()]);
+        let out = html(render_message_stream(state));
+        assert!(out.contains(">Deploy release</span>"), "{out}");
+        assert!(
+            out.contains("title=\"Deploy release (9f3c2a7e-5b41-4d8e)\""),
+            "{out}"
+        );
+        assert!(out.contains("aria-label=\"Task: Deploy release\""), "{out}");
+        assert!(!out.contains("ember-task-chip-unknown"), "{out}");
+    }
+
+    #[test]
+    fn a_task_chip_without_its_task_shows_the_short_id() {
+        let state = signed_in();
+        show_messages(state, vec![task_message()]);
+        let out = html(render_message_stream(state));
+        assert!(out.contains(">Task 9f3c2a7e</span>"), "{out}");
+        assert!(out.contains("title=\"Task 9f3c2a7e-5b41-4d8e\""), "{out}");
+        assert!(out.contains("aria-label=\"Task: 9f3c2a7e\""), "{out}");
+        assert!(out.contains("ember-task-chip-unknown"), "{out}");
+    }
+
+    #[test]
+    fn the_conversation_has_a_place_for_messages_above_the_composer() {
+        let state = signed_in();
+        state.selected_thread_id.1.set(Some("thread-1".into()));
+        let out = html(render_active_thread(state));
+        let slot = out.find("ember-banners-inline").expect(&out);
+        assert!(
+            slot > out.find("ember-message-stream").expect(&out),
+            "{out}"
+        );
+        assert!(slot < out.find("ember-composer-box").expect(&out), "{out}");
     }
 
     #[test]

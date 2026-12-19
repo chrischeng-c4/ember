@@ -694,6 +694,8 @@ mod tests {
         let notice = state.notice_banner.0.get_untracked().unwrap_or_default();
         assert!(notice.contains("Rotate"), "{notice}");
         assert!(!notice.contains("emb_secret_value"), "{notice}");
+        crate::bridge::test_clock::advance(60_000);
+        assert!(state.notice_banner.0.get_untracked().is_some());
     }
 
     #[test]

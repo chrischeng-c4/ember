@@ -360,11 +360,32 @@ impl WorkspaceState {
     pub(super) fn set_notice(self, message: impl Into<String>) {
         self.notice_banner.1.set(Some(message.into()));
     }
+
+    /// A success message that asks the user to do something: only Dismiss closes it.
+    pub(super) fn set_lasting_notice(self, message: impl Into<String>) {
+        self.set_notice(message);
+    }
+
+    pub(super) fn clear_notice(self) {
+        self.notice_banner.1.set(None);
+    }
+
+    /// Says that something keeps the success message open, or no longer does.
+    pub(super) fn hold_notice(self, _hold: Hold, _on: bool) {}
+}
+
+/// What keeps a success message from closing by itself.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum Hold {
+    Pointer,
+    Focus,
+    PageHidden,
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::bridge::test_clock::advance;
     use crate::workspace::test_support::sample_task;
 
     #[test]
@@ -383,5 +404,119 @@ mod tests {
         assert!(TaskFilter::Done.matches(&done));
         assert!(TaskFilter::Done.matches(&failed));
         assert!(!TaskFilter::Done.matches(&waiting));
+    }
+
+    fn notice(state: WorkspaceState) -> Option<String> {
+        state.notice_banner.0.get_untracked()
+    }
+
+    #[test]
+    fn a_success_message_closes_after_six_seconds() {
+        let state = WorkspaceState::new();
+        state.set_notice("Memory saved.");
+        advance(5_999);
+        assert!(notice(state).is_some());
+        advance(1);
+        assert_eq!(notice(state), None);
+    }
+
+    #[test]
+    fn an_error_stays() {
+        let state = WorkspaceState::new();
+        state.set_error("Failed to load tasks.");
+        advance(60_000);
+        assert!(state.error_banner.0.get_untracked().is_some());
+    }
+
+    #[test]
+    fn a_held_message_stays_and_gets_six_seconds_again_when_released() {
+        for hold in [Hold::Pointer, Hold::Focus, Hold::PageHidden] {
+            let state = WorkspaceState::new();
+            state.set_notice("Memory saved.");
+            advance(5_000);
+            state.hold_notice(hold, true);
+            advance(60_000);
+            assert!(notice(state).is_some(), "{hold:?}");
+            state.hold_notice(hold, false);
+            advance(5_999);
+            assert!(notice(state).is_some(), "{hold:?}");
+            advance(1);
+            assert_eq!(notice(state), None, "{hold:?}");
+        }
+    }
+
+    #[test]
+    fn every_hold_must_be_released() {
+        let state = WorkspaceState::new();
+        state.set_notice("Memory saved.");
+        state.hold_notice(Hold::Pointer, true);
+        state.hold_notice(Hold::Focus, true);
+        state.hold_notice(Hold::Pointer, false);
+        advance(60_000);
+        assert!(notice(state).is_some());
+        state.hold_notice(Hold::Focus, false);
+        advance(6_000);
+        assert_eq!(notice(state), None);
+    }
+
+    #[test]
+    fn a_new_message_gets_its_own_six_seconds() {
+        let state = WorkspaceState::new();
+        state.set_notice("first");
+        advance(5_000);
+        state.set_notice("second");
+        advance(5_999);
+        assert_eq!(notice(state).as_deref(), Some("second"));
+        advance(1);
+        assert_eq!(notice(state), None);
+    }
+
+    #[test]
+    fn a_message_shown_while_the_page_is_hidden_waits_for_it() {
+        let state = WorkspaceState::new();
+        state.hold_notice(Hold::PageHidden, true);
+        state.set_notice("Memory saved.");
+        advance(60_000);
+        assert!(notice(state).is_some());
+        state.hold_notice(Hold::PageHidden, false);
+        advance(6_000);
+        assert_eq!(notice(state), None);
+    }
+
+    // The banner goes away without telling that the pointer or focus left.
+    #[test]
+    fn a_hold_does_not_outlive_the_banner_it_was_on() {
+        let changes: [fn(WorkspaceState); 3] = [
+            |state| state.set_notice("next"),
+            |state| state.set_error("Failed."),
+            |state| state.show_tab(Tab::Tasks),
+        ];
+        for change in changes {
+            let state = WorkspaceState::new();
+            state.set_notice("first");
+            state.hold_notice(Hold::Pointer, true);
+            state.hold_notice(Hold::Focus, true);
+            change(state);
+            advance(6_000);
+            assert_eq!(notice(state), None);
+        }
+        let state = WorkspaceState::new();
+        state.set_notice("first");
+        state.hold_notice(Hold::Focus, true);
+        state.clear_notice();
+        state.set_notice("second");
+        advance(6_000);
+        assert_eq!(notice(state), None);
+    }
+
+    #[test]
+    fn an_old_timer_does_not_close_a_later_message() {
+        let state = WorkspaceState::new();
+        state.set_notice("first");
+        advance(3_000);
+        state.clear_notice();
+        state.set_lasting_notice("second");
+        advance(60_000);
+        assert_eq!(notice(state).as_deref(), Some("second"));
     }
 }

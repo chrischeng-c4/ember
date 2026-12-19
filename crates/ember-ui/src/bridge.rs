@@ -628,6 +628,55 @@ pub fn rewrite_times(text: impl Fn(&str) -> Option<String>) {
     let _ = text;
 }
 
+/// Runs `task` once, `ms` milliseconds from now.
+pub fn after(ms: u32, task: impl FnOnce() + 'static) {
+    #[cfg(target_arch = "wasm32")]
+    if let Some(window) = web_sys::window() {
+        use wasm_bindgen::JsCast;
+        let run = wasm_bindgen::closure::Closure::once_into_js(task);
+        let _ = window.set_timeout_with_callback_and_timeout_and_arguments_0(
+            run.unchecked_ref(),
+            i32::try_from(ms).unwrap_or(i32::MAX),
+        );
+    }
+    #[cfg(test)]
+    test_clock::add(ms, Box::new(task));
+    #[cfg(all(not(target_arch = "wasm32"), not(test)))]
+    let _ = (ms, task);
+}
+
+/// The timers of native tests, which move only when a test says so.
+#[cfg(test)]
+pub mod test_clock {
+    use std::cell::{Cell, RefCell};
+
+    type Timer = (u64, Box<dyn FnOnce()>);
+
+    thread_local! {
+        static NOW: Cell<u64> = const { Cell::new(0) };
+        static TIMERS: RefCell<Vec<Timer>> = const { RefCell::new(Vec::new()) };
+    }
+
+    pub(super) fn add(ms: u32, task: Box<dyn FnOnce()>) {
+        let due = NOW.get() + u64::from(ms);
+        TIMERS.with_borrow_mut(|timers| timers.push((due, task)));
+    }
+
+    /// Lets `ms` milliseconds pass and runs what comes due.
+    pub fn advance(ms: u64) {
+        let now = NOW.get() + ms;
+        NOW.set(now);
+        loop {
+            let due = TIMERS.with_borrow_mut(|timers| {
+                let at = timers.iter().position(|(due, _)| *due <= now)?;
+                Some(timers.remove(at).1)
+            });
+            let Some(task) = due else { break };
+            task();
+        }
+    }
+}
+
 /// Runs `task` once a minute for as long as the page is open.
 pub fn every_minute(task: fn()) {
     #[cfg(target_arch = "wasm32")]
