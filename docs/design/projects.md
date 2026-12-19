@@ -211,6 +211,24 @@ With more than one active project, the title starts with the project name: `Atla
 
 `?project=<id>` opens a project. If it does not fit the thread, the thread wins. An unknown id opens All projects.
 
+### 5.6 Screens
+
+The design is on the project's design canvas. The repository owner confirms it before P5a starts. It shows each state at 1440 and at 390.
+
+| Screen | States |
+|---|---|
+| Switcher in the header. On a phone it takes the place of the app name and opens a sheet. | Closed, open, another project needs attention, long and Chinese names, equal names, many projects, loading, failed |
+| All projects | Project tag on threads, agents, tasks and memories. On a phone the tag is above the approval. |
+| New project, rename | Empty, name missing, name exists already, sending, limit reached |
+| Archive | Confirmation with the number of open tasks, failed, not finished, done, unarchive |
+| Manage projects | Active, archived, only General ("No projects yet"), could not load |
+| Project without content | One text for each of the four screens |
+| Links | Switched to another project, archived, no such thread |
+| Assign to | Only agents of the thread's project, no agents, an agent of another project typed by hand |
+| Machine card | Projects of the machine, and the dialog that changes them |
+
+The choice of projects when approving and renewing a machine is on the screens of agent enrollment.
+
 ## 6. Mentions and assignment
 
 **Only agents of the thread's project can be mentioned or assigned.** The server checks it. The pickers only show them.
@@ -428,6 +446,7 @@ Changes in existing endpoints:
 |---|---|---|
 | 400 | `INVALID_INPUT` | Bad name, or a reference that does not fit (section 3.2) |
 | 400 | `PROJECT_FIXED` | An attempt to change the project |
+| 400 | `PROJECT_REQUIRED` | A registration without a project, or a machine approved without one |
 | 403 | `PROJECTS_DISABLED` | The flag is off |
 | 403 | `PROJECT_NOT_ALLOWED` | A machine may not register agents there, or there is no such project |
 | 404 | `NOT_FOUND` | No such object. For agents also: in another project. |
@@ -435,7 +454,7 @@ Changes in existing endpoints:
 | 409 | `PROJECT_IS_DEFAULT` | General cannot be archived |
 | 409 | `PROJECT_LIMIT` | Section 2 |
 | 409 | `AGENT_NOT_IN_PROJECT` | For people only |
-| 409 | `AGENT_PROJECT_MISMATCH` | A registered installation asks for another project (section 12.2) |
+| 409 | `PROJECT_MISMATCH` | A registered installation asks for another project (section 12.2) |
 | 409 | `BACKFILL_REQUIRED` | Section 8.3 |
 
 ## 12. Machines, connectors and workspaces
@@ -462,20 +481,20 @@ The related work in Hangar is `chrischeng-c4/hangar#88`. These rules hold for ev
 
 ### 12.2 Registration
 
-**The owner chooses, when approving a machine, in which projects it can register agents.** At least one, at most 50. Nothing is selected at first, and there is no choice "all projects", because that would also include projects that are created later.
+**The owner chooses, when approving a machine, in which projects it can register agents.** At least one, at most 50. Nothing is selected at first, except when there is only one project. There is no choice "all projects", because that would also include projects that are created later.
 
-- The list `project_ids` is on the machine record. `GET /machine` returns id, name, slug and status of exactly these projects. This is the only workspace data that a machine credential can read.
-- `POST /machine/agents` must have `project_id`. The server checks in the registration transaction that it is in the list and active. Not in the list and no such project are the same: `403 PROJECT_NOT_ALLOWED`.
+- The list `project_ids` is on the machine record. `GET /machine` returns id, name, slug and status of exactly these projects. Apart from its own state, a machine credential can read nothing else.
+- `POST /machine/agents` must have `project_id`, else `400 PROJECT_REQUIRED`. The server checks in the registration transaction that it is in the list and active. Not in the list and no such project are the same: `403 PROJECT_NOT_ALLOWED`.
 - **The registration is sent by the connector or the CLI with the machine credential.** The agent itself has only its key and cannot choose or change the project.
-- The same installation id with another project: `409 AGENT_PROJECT_MISMATCH`.
-- `PATCH /machines/{id}` with `{project_ids}` changes the list. Only the owner can add. Every allowlisted user can remove. Removing a project stops new registrations there. Agents that are already registered continue, as for an expired machine. Adding needs no new approval code, because the owner is signed in.
+- The same installation id with another project: `409 PROJECT_MISMATCH`, with the id of the present project.
+- `PATCH /machines/{id}` with `{project_ids}` changes the list. Only the owner can add. Every allowlisted user can remove. Removing a project stops new registrations there. Agents that are already registered continue, as for an expired machine. Adding needs no renewal and no new approval code, because the owner is signed in and the machine asks for nothing.
 - A renewal shows the list and keeps it, unless the owner changes it.
 
 ### 12.3 Who can create projects
 
 **Recommendation: in version 1, only people, in the web UI.** The dialog "New project" has the list of the owner's own machines: "These machines can register agents here". So a new workspace needs one dialog, and then the connector finds the project in `GET /machine`.
 
-The alternative is a permission for each machine, "can create up to 10 projects", set on the approval screen and off at first. It saves this dialog. A stolen credential could then fill the list with projects that have misleading names. It can be added later without changing data (`POST /machine/projects` and a counter on the machine record). Section 17 asks the owner.
+The alternative is a permission for each machine, "can create up to 10 projects", set on the approval screen and off at first. It saves this dialog. A stolen credential could then fill the list with projects that have misleading names. It can be added later without changing data (`POST /machine/projects` and a counter on the machine record). Section 17.1 asks the owner.
 
 ### 12.4 CLI
 
@@ -497,7 +516,7 @@ Each PR writes its tests first, works alone and can be deployed.
 | P5b | UI: create, rename, archive, manage | P5a | Each dialog state, keyboard and focus |
 | P6 | A missing field belongs to no project | Backfill done in production, P5b | A document without the field: `404` for every agent, visible for people |
 
-There is no separate PR for machines. `project_ids` is part of E2, and the check is part of E3 (section 15).
+There is no separate PR for machines: `project_ids` is part of E2, and the check is part of E3.
 
 ### 13.1 Common order with the other two drafts
 
@@ -515,7 +534,8 @@ C is a PR of the connector protocol, E one of agent enrollment.
 | 8 | **Enrollment flag on** | Agents register themselves in their project |
 | 9 | **C3**, **C4**, **C5**, **E9**, **C6b**, **C7**, **C8** | Mentions and handoff, inside a project |
 
-- Before the enrollment flag there are 13 PRs of the other plan and 7 of this one. P5b and P6 do not block it, so the longest chain gets **P1, P2, P3 and P4** longer. P5a must be done before real use, because without it people cannot tell the projects apart.
+- Agent enrollment has a separate PR E11 for projects, after E8. With this order, E11 is not needed: its parts go into E1 to E3, E6a and E7. No agent is ever registered without a project, and the permissions of section 8.2 there are tested once and not twice.
+- Before the enrollment flag there are then 13 PRs of the other two drafts (Plan A). From this plan, P1 to P4 must come first. P5a, P5b and P6 do not block E1 to E8 technically, but P5a must be done before the flag, because without it people cannot tell the projects apart.
 - The result of steps 1 to 3 is useful alone. Changes that are in production now or on their way do not wait for this plan.
 - If the owner chooses Plan B of agent enrollment, C3, C4, C5 and E9 move before step 8. The rest stays.
 
@@ -555,30 +575,39 @@ For PR #24. This document does not change it.
 
 ## 15. Changes that agent enrollment needs
 
-For PR #45. This document does not change it.
+For PR #45. This document does not change it. That draft already has the project at registration and at approval (its section 5.4), and the same project in every row of its permissions (8.2). The two drafts agree on this.
+
+**Answers to the open points of section 5.4 there:**
+
+| Point | Answer |
+|---|---|
+| 1. Type of the id | UUID, or `default`. Never used again: projects are not deleted. |
+| 2. Project of a new workspace | A person creates it in the web UI and selects the machine in the same dialog (12.3). The connector then finds it in `GET /machine`. |
+| 3. States that refuse new agents | `archived`: `409 PROJECT_ARCHIVED`. Existing agents keep their keys and get no work (section 9). |
+| 4. Agents from before | `default` (section 8.1) |
+| 5. Field and code | `project_id`. For agents, `404 NOT_FOUND`, the same as for an object that does not exist (section 4). |
+
+**What is still different and must change there:**
 
 | Section there | Change |
 |---|---|
-| 1, 4 | The machine credential can register agents only in the projects that the owner chose. It can read the names of these projects, so "cannot read" gets this exception. |
-| 2 | New term: allowed projects of a machine |
-| 3.2 | The approval screen has the choice of projects. Required. The machine can send no proposal for it. |
-| 3.5 | A renewal shows the projects and keeps them |
-| 5 | `POST /machine/agents` gets `project_id`. New rows: not allowed → `403 PROJECT_NOT_ALLOWED`; archived → `409 PROJECT_ARCHIVED`; same installation, other project → `409 AGENT_PROJECT_MISMATCH`. |
-| 5.3 | No change. Slugs stay unique in the hub. |
-| 6 | Places are for each machine, not for each project. No change. |
+| 1 | The projects of a machine can be read with its credential: id, name, slug and status. Section 4 says that it can read nothing else. |
+| 5 | New row: the project is archived → `409 PROJECT_ARCHIVED`. "Unknown" and "not allowed" are the same: `403 PROJECT_NOT_ALLOWED`. |
+| 5.4 | The list of projects can be changed without a renewal, with `PATCH /machines/{id}` (12.2) or when creating a project. A renewal still shows it. At most 50 projects. |
+| 5.4 | "Until projects exist, the field is reserved" is not needed with the order of section 13.1 here. |
+| 5.4, error text | "Renew the machine and select this project" becomes "Add this project to the machine in Ember." |
 | 6.1 | The registration transaction also reads the project |
 | 6.4 | A resume in an archived project gets `409 PROJECT_ARCHIVED` |
-| 7.1 | No change. Revoking a machine covers all its projects. |
-| 8.2 | Every row applies inside the project. Download: the file must also be in the project. "No access to shared memories" stays. |
-| 9.2 | The connector stores workspace id → project id. A workspace without a project does not register. Step 3 sends the project id. |
-| 10 | Closing a workspace retires its agents and does not archive the project. Reassign only to an agent of the same project. |
-| 11.1, 11.3 | `ember register --project`. The agent file gets the project id, and the default profile is slug of the name plus project when the same name is used in two projects. |
-| 13 | `decide` gets `project_ids`. New `PATCH /machines/{id}`. The new codes. |
-| 14.1 | `machines` gets `project_ids`. `agents` gets `project_id` (from P1). `audit_events` gets `project_id` and the event "machine projects changed". |
+| 8.2 | Files uploaded by a person have the project of the header `x-ember-project`. `input_artifact_ids` must be in the project of the task. |
+| 8.3, 17 | The order of section 13.1 here replaces "Order of Plan A" and "Order of Plan B". E11 goes into E1, E2, E3, E6a and E7. E2 depends on P4, and E3 on P3. |
+| 9.2 | The connector stores workspace id → project id. A workspace without a project does not register. |
+| 10 | Closing a workspace does not archive the project. Reassign only to an agent of the same project. |
+| 11.1, 11.3 | `--project` takes the id or the slug. The agent file gets the project id. The default profile gets the project slug too when the same name is used in two projects. |
+| 13 | New `PATCH /machines/{id}`, and the code `PROJECT_ARCHIVED` |
+| 14.1 | `project_id` of `agents` comes from P1 and is not reserved. `audit_events` gets `project_id` and the event "machine projects changed". |
 | 14.6 | Rollback also has the floor of section 8.3 here |
-| 15 | "Leaked machine credential": only in its projects |
-| 17 | E1 uses the name cleaning together with P1. E2 gets the choice of projects, E3 the check, E6a `--project`. E2 depends on P4, E3 on P3. The machine card and the approval screen show the projects (E7). |
-| 8.3, 17 | The order of section 13.1 here replaces "Order of Plan A" and "Order of Plan B" |
+| 17.1 | The card of a machine shows its projects and "Change projects" |
+| 18.1, question 3 | The price named there, a renewal for each new project, goes away |
 
 ## 16. Security model
 
@@ -612,7 +641,7 @@ These need no answer. The owner can change each of them.
 | Topic | Default | Reason |
 |---|---|---|
 | Projects for one agent | Exactly one. No exception in version 1. | Follows from the decision in section 1. Section 4.4 keeps the way open. |
-| Projects of a machine | Chosen by the owner when approving | An agent must not choose |
+| Projects of a machine | Chosen by the owner when approving, and changed later without a renewal | An agent must not choose. Agent enrollment asks the owner about this (18.1, question 3). |
 | Slugs of agents | Unique in the hub | Section 6 |
 | Memories for the whole hub | None | Section 7 |
 | Open tasks when archiving | Cancelled, with the number in the confirmation | Section 9 |
