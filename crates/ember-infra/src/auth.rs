@@ -233,7 +233,7 @@ mod tests {
         let bob_tok = unsigned_emulator_jwt("demo-ember", "uid-bob");
         assert!(matches!(
             auth.verify_bearer(Some(&format!("Bearer {bob_tok}"))).await,
-            Err(DomainError::Forbidden(_))
+            Err(DomainError::NotAllowlisted(_))
         ));
     }
 
@@ -286,7 +286,7 @@ mod tests {
 
         let result = auth.verify_bearer(Some(&sign("uid-alice"))).await;
         assert!(
-            matches!(result, Err(DomainError::Forbidden(_))),
+            matches!(result, Err(DomainError::NotAllowlisted(_))),
             "expected 403, got {result:?}"
         );
     }
@@ -303,7 +303,7 @@ mod tests {
         assert_eq!(claims.uid, "uid-alice");
         assert!(matches!(
             auth.verify_bearer(Some(&sign("uid-bob"))).await,
-            Err(DomainError::Forbidden(_))
+            Err(DomainError::NotAllowlisted(_))
         ));
     }
 

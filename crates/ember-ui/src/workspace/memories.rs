@@ -739,6 +739,7 @@ mod tests {
             email: "a@example.test".into(),
             display_name: String::new(),
             is_demo: false,
+            token_sign_in: None,
         }));
         let labels = |out: &str| -> Vec<String> {
             out.split("<span class=\"ember-tag\">By ")

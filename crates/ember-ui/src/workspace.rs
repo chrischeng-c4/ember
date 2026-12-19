@@ -2,6 +2,7 @@
 //!
 //! One module per screen; `state` and `shared` hold what the screens have in common.
 
+mod access;
 mod agents;
 mod auth;
 mod composer;
@@ -221,6 +222,7 @@ mod tests {
                 email: String::new(),
                 display_name: String::new(),
                 is_demo: false,
+                token_sign_in: None,
             }),
         );
         state
@@ -239,6 +241,7 @@ mod tests {
             email: String::new(),
             display_name: String::new(),
             is_demo: false,
+            token_sign_in: None,
         };
         for direct in [false, true] {
             let state = WorkspaceState::new();
@@ -291,6 +294,7 @@ mod tests {
             email: String::new(),
             display_name: String::new(),
             is_demo: false,
+            token_sign_in: None,
         };
         let state = WorkspaceState::new();
         apply_auth_user(state, Some(user()));

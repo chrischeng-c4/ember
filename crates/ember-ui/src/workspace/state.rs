@@ -8,6 +8,25 @@ use weave::{ReadSignal, WriteSignal, signal};
 use super::composer::Staged;
 use crate::bridge::AuthUser;
 
+/// What the access check said about the signed-in account.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum Access {
+    Checking,
+    Allowed,
+    Denied,
+    /// The server could not say; `rejected` when it refused the sign-in itself.
+    Failed {
+        rejected: bool,
+    },
+}
+
+/// What came of "Check again".
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum AccessNote {
+    StillDenied,
+    Failed,
+}
+
 /// Primary navigation tabs in the Ember workspace.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Tab {
@@ -116,6 +135,14 @@ pub(super) struct WorkspaceState {
     pub(super) notice_banner: SignalPair<Option<String>>,
     pub(super) push_enabled: SignalPair<bool>,
 
+    // Whether the signed-in account may use the workspace.
+    pub(super) access: SignalPair<Access>,
+    /// An access check is on its way.
+    pub(super) access_checking: SignalPair<bool>,
+    pub(super) access_note: SignalPair<Option<AccessNote>>,
+    /// Whether the last copy of the UID worked.
+    pub(super) uid_copied: SignalPair<Option<bool>>,
+
     // Auth gate manual/dev fallback inputs.
     pub(super) manual_token: SignalPair<String>,
     pub(super) manual_name: SignalPair<String>,
@@ -223,6 +250,11 @@ impl WorkspaceState {
             error_banner: signal(None),
             notice_banner: signal(None),
             push_enabled: signal(false),
+
+            access: signal(Access::Checking),
+            access_checking: signal(false),
+            access_note: signal(None),
+            uid_copied: signal(None),
 
             manual_token: signal(String::new()),
             manual_name: signal("Local Owner".to_owned()),
