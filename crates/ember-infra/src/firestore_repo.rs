@@ -1367,6 +1367,25 @@ mod tests {
         }
     }
 
+    #[test]
+    fn a_closed_transaction_is_a_lost_one() {
+        let error = |details: &str| {
+            map_fs_err(FirestoreError::DatabaseError(
+                firestore::errors::FirestoreDatabaseError::new(
+                    firestore::errors::FirestoreErrorPublicGenericDetails::new(
+                        "InvalidArgument".to_owned(),
+                    ),
+                    details.to_owned(),
+                    false,
+                ),
+            ))
+        };
+        let closed = error("message: \"Transaction is invalid or closed.\"");
+        assert!(matches!(closed, DomainError::Conflict(_)), "{closed:?}");
+        let other = error("message: \"bad value\"");
+        assert!(!matches!(other, DomainError::Conflict(_)), "{other:?}");
+    }
+
     fn lost() -> DomainError {
         DomainError::Conflict("Aborted: Transaction lock timeout.".into())
     }
