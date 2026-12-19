@@ -21,6 +21,9 @@ pub struct AuthUser {
     pub display_name: String,
     #[serde(default)]
     pub is_demo: bool,
+    /// Set for a pasted token: the token's `sub`, empty when it has none.
+    #[serde(default)]
+    pub token_sign_in: Option<String>,
 }
 
 impl AuthUser {
@@ -75,6 +78,14 @@ pub fn parse_error_reply(status: u16, body: &str) -> ApiError {
             trimmed.to_owned()
         },
     }
+}
+
+/// Sets what to do when the server says the account is not on the allowlist.
+pub fn on_not_allowlisted(_hook: impl Fn() + 'static) {}
+
+/// [`parse_error_reply`] for a reply the server has just sent.
+pub fn reply_error(status: u16, body: &str) -> ApiError {
+    parse_error_reply(status, body)
 }
 
 /// Percent-encodes a query parameter value for use in REST URLs.
@@ -1311,6 +1322,7 @@ mod tests {
             email: "a@example.com".into(),
             display_name: "Alice".into(),
             is_demo: false,
+            token_sign_in: None,
         };
         assert_eq!(u1.label(), "Alice");
 
@@ -1319,6 +1331,7 @@ mod tests {
             email: "b@example.com".into(),
             display_name: String::new(),
             is_demo: true,
+            token_sign_in: None,
         };
         assert_eq!(u2.label(), "b@example.com");
 
@@ -1327,7 +1340,27 @@ mod tests {
             email: String::new(),
             display_name: String::new(),
             is_demo: true,
+            token_sign_in: None,
         };
         assert_eq!(u3.label(), "u3");
+    }
+}
+
+#[cfg(test)]
+mod access_tests {
+    use super::*;
+
+    #[test]
+    fn only_an_allowlist_refusal_calls_the_hook() {
+        let calls = std::rc::Rc::new(std::cell::Cell::new(0));
+        let seen = calls.clone();
+        on_not_allowlisted(move || seen.set(seen.get() + 1));
+        for (status, code) in [(403, "FORBIDDEN"), (500, "INTERNAL_ERROR")] {
+            let body = format!(r#"{{"code":"{code}","message":"m"}}"#);
+            assert_eq!(reply_error(status, &body).code, code);
+        }
+        assert_eq!(calls.get(), 0);
+        reply_error(403, r#"{"code":"NOT_ALLOWLISTED","message":"m"}"#);
+        assert_eq!(calls.get(), 1);
     }
 }

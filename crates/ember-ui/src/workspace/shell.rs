@@ -331,6 +331,20 @@ pub(super) fn render_loading() -> View {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn header_offers_nothing_until_access_is_allowed() {
+        use super::super::state::Access;
+        for access in [
+            Access::Checking,
+            Access::Denied,
+            Access::Failed { rejected: false },
+        ] {
+            let state = signed_in();
+            state.access.1.set(access);
+            assert_eq!(html(render_header_actions(state)), "", "{access:?}");
+        }
+    }
+
     use super::*;
     use crate::bridge::AuthUser;
     use chrono::Utc;
@@ -368,11 +382,13 @@ mod tests {
 
     fn signed_in() -> WorkspaceState {
         let state = WorkspaceState::new();
+        state.access.1.set(super::super::state::Access::Allowed);
         state.auth_user.1.set(Some(AuthUser {
             uid: "uid-a".into(),
             email: "owner@example.test".into(),
             display_name: "Sample Owner".into(),
             is_demo: false,
+            token_sign_in: None,
         }));
         state
     }

@@ -1223,6 +1223,7 @@ mod tests {
             email: "a@example.test".into(),
             display_name: "Alice".into(),
             is_demo: false,
+            token_sign_in: None,
         }));
         state
     }
