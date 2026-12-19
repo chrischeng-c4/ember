@@ -224,6 +224,18 @@
   cursor: pointer;
 }
 
+.ember-access-button--tonal {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 8px;
+}
+
+.ember-access-button .ember-icon {
+  width: 20px;
+  height: 20px;
+}
+
 .ember-access-button--filled {
   background: var(--md-sys-color-primary);
   color: var(--md-sys-color-on-primary);

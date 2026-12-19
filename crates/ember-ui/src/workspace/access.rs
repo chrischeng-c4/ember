@@ -4,7 +4,7 @@ use ember_domain::MeResponse;
 use weave::{View, view};
 use weave_surface::{ProgressIndicatorOptions, circular_progress};
 
-use super::icons::logo;
+use super::icons::{self, logo, outline};
 use super::shell::sign_out;
 use super::state::{Access, AccessNote, WorkspaceState};
 use super::{forget_user, refresh_all, start_live, stop_live};
@@ -89,6 +89,11 @@ fn remove_access(state: WorkspaceState) {
 /// Changes to a card and moves the focus to its title.
 fn show(state: WorkspaceState, access: Access) {
     state.access.1.set(access);
+    focus_title();
+}
+
+/// Puts the focus on the title of the card, once it is drawn.
+pub(super) fn focus_title() {
     bridge::focus_or(TITLE_ID, TITLE_ID);
 }
 
@@ -218,6 +223,7 @@ fn uid_parts(state: WorkspaceState, uid: String) -> (View, View) {
                 class="ember-access-button ember-access-button--tonal"
                 on:click=move |_| copy_uid(state, uid.clone())
             >
+                {outline(icons::COPY)}
                 "Copy UID"
             </button>
             <p
