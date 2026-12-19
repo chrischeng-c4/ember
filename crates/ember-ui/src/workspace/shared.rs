@@ -28,9 +28,12 @@ pub(super) fn render_attachment_button(
 
 fn download_artifact(state: WorkspaceState, artifact_id: String, fallback_name: String) {
     state.clear_error();
+    let session = state.session.0.get_untracked();
     bridge::spawn_local(async move {
         let path = format!("/api/v1/artifacts/{}", encode_uri_component(&artifact_id));
-        if let Err(err) = bridge::api_download(&path, &fallback_name).await {
+        if let Err(err) = bridge::api_download(&path, &fallback_name).await
+            && session == state.session.0.get_untracked()
+        {
             state.set_error(format!("Download failed: {err}"));
         }
     });
@@ -122,7 +125,12 @@ pub(super) fn form_dialog(
         .attr("id", id)
         .attr("class", "ember-form-dialog")
         .attr("aria-label", title)
-        .on("close", move |_| bridge::focus(opener_id))
+        .on("close", move |_| {
+            // The event comes late: a new key may already have the focus.
+            if bridge::focused_id().as_deref() != Some("ember-key-copy") {
+                bridge::focus(opener_id);
+            }
+        })
         .child(view! {
             <div class="ember-form-bar">
                 {close}

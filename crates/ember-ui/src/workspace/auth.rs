@@ -108,7 +108,7 @@ fn sign_in_google(state: WorkspaceState) {
     bridge::spawn_local(async move {
         match bridge::sign_in_google().await {
             Ok(user) => {
-                state.auth_user.1.set(Some(user));
+                super::adopt_user(state, user);
                 refresh_all(state);
             }
             Err(err) => state.set_error(format!("Google sign-in failed: {err}")),
@@ -121,7 +121,7 @@ fn sign_in_demo(state: WorkspaceState, email: String, display_name: String) {
     bridge::spawn_local(async move {
         match bridge::sign_in_emulator_demo(&email, "ember-demo-pass", &display_name).await {
             Ok(user) => {
-                state.auth_user.1.set(Some(user));
+                super::adopt_user(state, user);
                 refresh_all(state);
             }
             Err(err) => state.set_error(format!("Emulator sign-in failed: {err}")),
@@ -187,7 +187,7 @@ fn submit_manual_token(state: WorkspaceState) {
     bridge::spawn_local(async move {
         match bridge::set_manual_token(token.trim(), name.trim()).await {
             Ok(user) => {
-                state.auth_user.1.set(Some(user));
+                super::adopt_user(state, user);
                 refresh_all(state);
             }
             Err(err) => state.set_error(format!("Manual sign-in failed: {err}")),

@@ -1,10 +1,10 @@
 //! The confirmation before an agent or a memory is changed for good.
 
 use ember_domain::{AgentProfile, RotateKeyResponse};
-use weave::{View, el};
+use weave::{View, el, view};
 use weave_surface::{DialogOptions, MaterialSymbol, WeaveHandler, dialog};
 
-use super::agents::{load_agents, show_key, store_agent};
+use super::agents::{forget_agent, load_agents, show_key, store_agent};
 use super::memories::{forget_memory, load_memories};
 use super::shared::{failure_message, form_alert};
 use super::state::{Confirm, ConfirmKind, Ticket, WorkspaceState};
@@ -48,9 +48,14 @@ fn cancel_confirm(state: WorkspaceState) {
 
 /// The element was closed. `true` if it has to be opened again.
 fn dialog_closed(state: WorkspaceState, shown: &Confirm) -> bool {
-    if state.confirm.0.get_untracked().as_ref() == Some(shown) {
-        cancel_confirm(state);
+    if state.confirm.0.get_untracked().as_ref() != Some(shown) {
+        return false;
     }
+    // Closing does not stop the request, so it must not look cancelled.
+    if is_pending(state, shown) {
+        return true;
+    }
+    cancel_confirm(state);
     false
 }
 
@@ -125,11 +130,22 @@ pub(super) fn render_confirm(state: WorkspaceState) -> View {
         form_alert(state.confirm_error.0.get())
     });
 
+    let sending = confirm.clone();
+    let status = move || {
+        if is_pending(state, &sending) {
+            "Sending\u{2026}"
+        } else {
+            ""
+        }
+    };
+    let body =
+        view! { <div><p class="ember-confirm-status" role="status">{status}</p>{error}</div> };
+
     let shown = confirm.clone();
     let mut options = DialogOptions::new(DIALOG_ID, &headline)
         .icon(MaterialSymbol::Warning)
         .supporting_text(&text)
-        .body(error)
+        .body(body)
         .action(cancel)
         .action(accept);
     // Escape and a click outside close the element by themselves.
@@ -247,12 +263,22 @@ fn apply_confirmed(
             };
             let message = failure_message(what, &err);
             if err.status == 404 {
-                match confirm.kind {
-                    ConfirmKind::Delete => load_memories(state),
-                    ConfirmKind::Revoke | ConfirmKind::Rotate => load_agents(state),
+                // Nothing is left to confirm: close, and say it once.
+                if current {
+                    cancel_confirm(state);
                 }
-            }
-            if current {
+                match confirm.kind {
+                    ConfirmKind::Delete => {
+                        forget_memory(state, &confirm.id);
+                        load_memories(state);
+                    }
+                    ConfirmKind::Revoke | ConfirmKind::Rotate => {
+                        forget_agent(state, &confirm.id);
+                        load_agents(state);
+                    }
+                }
+                state.set_error(message);
+            } else if current {
                 state.confirm_error.1.set(Some(message));
             } else {
                 state.set_error(message);

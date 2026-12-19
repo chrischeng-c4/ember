@@ -109,6 +109,8 @@ pub(super) struct WorkspaceState {
     pub(super) config: SignalPair<Option<ClientConfig>>,
     pub(super) auth_user: SignalPair<Option<AuthUser>>,
     pub(super) auth_ready: SignalPair<bool>,
+    /// Whose data is on screen; `auth_user` may change before it is checked.
+    pub(super) account: SignalPair<Option<String>>,
     pub(super) active_tab: SignalPair<Tab>,
     pub(super) error_banner: SignalPair<Option<String>>,
     pub(super) notice_banner: SignalPair<Option<String>>,
@@ -216,6 +218,7 @@ impl WorkspaceState {
             config: signal(None),
             auth_user: signal(None),
             auth_ready: signal(false),
+            account: signal(None),
             active_tab: signal(Tab::Threads),
             error_banner: signal(None),
             notice_banner: signal(None),

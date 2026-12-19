@@ -37,9 +37,12 @@ pub(super) fn load_threads(state: WorkspaceState) {
 
 fn apply_threads(
     state: WorkspaceState,
-    _session: u64,
+    session: u64,
     reply: Result<Vec<Thread>, bridge::ApiError>,
 ) {
+    if session != state.session.0.get_untracked() {
+        return;
+    }
     match reply {
         Ok(list) => {
             let current_sel = state.selected_thread_id.0.get_untracked();
@@ -76,10 +79,13 @@ pub(super) fn load_messages(state: WorkspaceState, thread_id: String) {
 
 fn apply_messages(
     state: WorkspaceState,
-    _session: u64,
+    session: u64,
     thread_id: String,
     reply: Result<Vec<Message>, bridge::ApiError>,
 ) {
+    if session != state.session.0.get_untracked() {
+        return;
+    }
     // A slow reply must not replace the thread the user has moved to.
     if state.selected_thread_id.0.get_untracked().as_ref() != Some(&thread_id) {
         return;
@@ -308,7 +314,10 @@ fn create_thread(state: WorkspaceState) {
     });
 }
 
-fn apply_new_thread(state: WorkspaceState, _session: u64, reply: Result<Thread, bridge::ApiError>) {
+fn apply_new_thread(state: WorkspaceState, session: u64, reply: Result<Thread, bridge::ApiError>) {
+    if session != state.session.0.get_untracked() {
+        return;
+    }
     match reply {
         Ok(thread) => {
             state.new_thread_title.1.set(String::new());
@@ -1171,10 +1180,13 @@ struct Sent {
 
 fn apply_send_reply(
     state: WorkspaceState,
-    _session: u64,
+    session: u64,
     sent: Sent,
     reply: Result<(), bridge::ApiError>,
 ) {
+    if session != state.session.0.get_untracked() {
+        return;
+    }
     set_sending(state, &sent.thread_id, false);
     match reply {
         Ok(()) => {

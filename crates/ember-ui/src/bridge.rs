@@ -465,14 +465,20 @@ pub fn close_modal(id: &str) {
 pub fn focus_or(id: &str, fallback: &'static str) {
     #[cfg(target_arch = "wasm32")]
     {
+        use wasm_bindgen::JsCast;
         let id = id.to_owned();
-        spawn_local(async move {
+        // A timer runs after the lists are drawn again; a task may run before.
+        let choose = wasm_bindgen::closure::Closure::once_into_js(move || {
             if element(&id).is_some() {
                 focus(&id);
             } else {
                 focus(fallback);
             }
         });
+        if let Some(window) = web_sys::window() {
+            let _ = window
+                .set_timeout_with_callback_and_timeout_and_arguments_0(choose.unchecked_ref(), 0);
+        }
     }
     #[cfg(not(target_arch = "wasm32"))]
     let _ = (id, fallback);

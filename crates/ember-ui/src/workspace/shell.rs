@@ -138,15 +138,18 @@ fn sign_out(state: WorkspaceState) {
 
 fn trigger_enable_push(state: WorkspaceState) {
     state.clear_error();
+    let session = state.session.0.get_untracked();
     bridge::spawn_local(async move {
+        let same = move || session == state.session.0.get_untracked();
         match bridge::enable_push().await {
-            Ok(fcm_token) => {
+            Ok(fcm_token) if same() => {
                 let req = RegisterDeviceRequest {
                     fcm_token,
                     platform: DevicePlatform::WebPwa,
                     user_agent: bridge::user_agent(),
                 };
                 match bridge::api_post::<_, serde_json::Value>("/api/v1/devices", &req).await {
+                    _ if !same() => {}
                     Ok(_) => {
                         state.push_enabled.1.set(true);
                         state.set_notice("Push notifications enabled for this device.");
@@ -156,9 +159,10 @@ fn trigger_enable_push(state: WorkspaceState) {
                     }
                 }
             }
-            Err(err) => {
+            Err(err) if same() => {
                 state.set_error(format!("Push notifications unavailable: {err}"));
             }
+            _ => {}
         }
     });
 }

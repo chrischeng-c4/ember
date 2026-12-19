@@ -115,6 +115,22 @@ pub(super) fn store_agent(state: WorkspaceState, agent: AgentProfile) {
         });
 }
 
+/// Takes an agent that is gone off the list, ahead of the next load.
+pub(super) fn forget_agent(state: WorkspaceState, id: &str) {
+    state
+        .agents_applied
+        .1
+        .set(state.agents_requested.0.get_untracked());
+    state.agents.1.update(|list| list.retain(|a| a.id != id));
+    let shown = state
+        .issued_key
+        .0
+        .with_untracked(|b| b.as_ref().is_some_and(|b| b.agent_id == id));
+    if shown {
+        dismiss_key(state);
+    }
+}
+
 /// Shows a new key, unless the screen it was asked from has been left.
 pub(super) fn show_key(state: WorkspaceState, ticket: Ticket, agent: &AgentProfile, key: String) {
     if ticket.visit != state.agent_visit.0.get_untracked()
@@ -196,7 +212,10 @@ fn render_issued_key(state: WorkspaceState) -> View {
         ButtonOptions::new(
             "ember-key-dismiss",
             "I Saved It (Dismiss)",
-            ButtonAction::Command(WeaveHandler::new(move |_| dismiss_key(state))),
+            ButtonAction::Command(WeaveHandler::new(move |_| {
+                dismiss_key(state);
+                bridge::focus_or("ember-screen-title", "ember-screen-title");
+            })),
         )
         .appearance(ButtonAppearance::Outlined),
     );
@@ -353,6 +372,10 @@ fn apply_created(
             show_key(state, ticket, &response.agent, response.api_key);
             store_agent(state, response.agent);
             load_agents(state);
+            // The next thing to do with a new key is to copy it.
+            if state.issued_key.0.with_untracked(Option::is_some) {
+                bridge::focus_or("ember-key-copy", "ember-screen-title");
+            }
         }
         Err(err) => {
             if ticket.visit != state.agent_visit.0.get_untracked() {

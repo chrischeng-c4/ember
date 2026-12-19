@@ -119,33 +119,54 @@ fn bootstrap_workspace(state: WorkspaceState) {
 }
 
 fn apply_auth_user(state: WorkspaceState, user: Option<bridge::AuthUser>) {
-    let signed_in = user.is_some();
-    let was_signed_in = state.auth_user.0.get_untracked().is_some();
-    state.auth_user.1.set(user);
-    if signed_in {
-        state.clear_error();
-        refresh_all(state);
-        setup_collection_subscriptions(state);
-    } else {
-        state.threads.1.set(Vec::new());
-        state.messages.1.set(Vec::new());
-        // Not on the report that comes before a session is restored.
-        if was_signed_in {
-            threads::reset_composer(state);
-        }
-        state.tasks.1.set(Vec::new());
-        reset_tasks(state);
-        state.agents.1.set(Vec::new());
-        reset_agents(state);
-        state.memories.1.set(Vec::new());
-        reset_memories(state);
-        reset_confirm(state);
-    }
+    let Some(user) = user else {
+        state.auth_user.1.set(None);
+        forget_user(state);
+        return;
+    };
+    adopt_user(state, user);
+    state.clear_error();
+    refresh_all(state);
+    setup_collection_subscriptions(state);
 }
 
-/// Makes `user` the signed-in user.
+/// Makes `user` the signed-in user, keeping nothing of another account.
 fn adopt_user(state: WorkspaceState, user: bridge::AuthUser) {
+    let other = state
+        .account
+        .0
+        .with_untracked(|uid| uid.as_ref().is_some_and(|uid| *uid != user.uid));
+    if other {
+        forget_user(state);
+        state.clear_error();
+        state.notice_banner.1.set(None);
+    }
+    state.account.1.set(Some(user.uid.clone()));
     state.auth_user.1.set(Some(user));
+}
+
+/// Forgets what belongs to the user who leaves.
+fn forget_user(state: WorkspaceState) {
+    // Not on the report that comes before a session is restored.
+    if state.account.0.with_untracked(Option::is_some) {
+        state.account.1.set(None);
+        threads::reset_composer(state);
+        state.selected_thread_id.1.set(None);
+        state.new_thread_title.1.set(String::new());
+        state.dispatch_as_task.1.set(false);
+        state.dispatch_max_steps.1.set("15".to_owned());
+        state.dispatch_agent_id.1.set(String::new());
+        state.push_enabled.1.set(false);
+    }
+    state.threads.1.set(Vec::new());
+    state.messages.1.set(Vec::new());
+    state.tasks.1.set(Vec::new());
+    reset_tasks(state);
+    state.agents.1.set(Vec::new());
+    reset_agents(state);
+    state.memories.1.set(Vec::new());
+    reset_memories(state);
+    reset_confirm(state);
 }
 
 fn setup_collection_subscriptions(state: WorkspaceState) {
