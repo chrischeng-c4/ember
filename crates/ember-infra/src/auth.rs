@@ -42,16 +42,21 @@ impl HumanAuth {
         allowed_uids: &[String],
         emulator: bool,
     ) -> Result<Self, DomainError> {
-        let mut auth = FirebaseAuth::new(project_id)
+        let auth = FirebaseAuth::new(project_id)
             .map_err(|e| DomainError::InvalidInput(format!("invalid firebase project id: {e}")))?
             .emulator(emulator)
             .map_err(|e| {
                 DomainError::InvalidInput(format!("firebase auth emulator mode refused: {e}"))
             })?;
+        Ok(Self::with_allowlist(auth, allowed_uids, emulator))
+    }
+
+    /// Applies the allowlist rule of [`Self::new`] to `auth`.
+    fn with_allowlist(mut auth: FirebaseAuth, allowed_uids: &[String], _emulator: bool) -> Self {
         if !allowed_uids.is_empty() {
             auth = auth.allow_uids(allowed_uids.iter().cloned());
         }
-        Ok(Self { inner: auth })
+        Self { inner: auth }
     }
 
     /// Wraps a preconfigured [`FirebaseAuth`] instance (useful in tests).
