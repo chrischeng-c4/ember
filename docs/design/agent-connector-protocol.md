@@ -428,6 +428,7 @@ Direct assignments by a human do not count against the thread or daily limit. Wh
 
 ## 13. Security model
 
+- **Until PR 5 (section 18) there is no origin and no trigger list. No connector may connect to a production hub before it is done.**
 - Only the creator controls who can wake an agent and can get a new key for it.
 - The key identifies the agent. The server takes every identity and origin field from the key and from its own records.
 - All content (title, description, message, summary, payload, checkpoint) is **untrusted input**. Responses keep server-verified fields (`origin`, `root_origin`, `hop`, ids) separate from content fields.
@@ -483,10 +484,12 @@ Cloud Run ([pricing](https://cloud.google.com/run/pricing), Tier 1, request-base
 
 ### 14.5 Result per month (30 days)
 
+**Main estimate: about $1.42 a month** for the base case, with no free quota for a named database. Cloud Run adds $0 within its free tier. This does **not** include reads by the web UI. The row with a free quota is for comparison.
+
 | | All idle | Base | All busy |
 |---|---|---|---|
+| **Firestore, no free quota (main)** | $0.71 | $1.42 | $2.84 |
 | Firestore, with free quota | $0.07 | $0.73 | $2.04 |
-| Firestore, no free quota | $0.71 | $1.42 | $2.84 |
 | Cloud Run requests | $0 (0.58 M) | $0 (1.31 M) | $0.31 (2.76 M) |
 | Cloud Run CPU time | $0 (57,600 s) | $0 (130,560 s) | $2.32 (276,480 s) |
 
@@ -543,22 +546,39 @@ Listed only. Design comes first in its own step.
 
 ## 18. Delivery plan (pull requests)
 
-The order is the suggested one. Each PR writes its tests first.
+The order is the suggested one: 1, 2, 6a, **milestone M1**, then 3, 4, 5, 6b, 7, 8. Each PR writes its tests first.
+
+**Precondition:** M1 is for development only. Until PR 5 (origin and trigger list) is done, no connector may connect to a production hub.
 
 | # | Scope | Depends on | Acceptance |
 |---|---|---|---|
 | 1 | `task_runs` with `poll_keys` and `claimable_at`, indexed poll query, `agent_presence` with write throttling | — | Reads per poll do not change with 10 or 1,000 finished tasks. Two polls within 45 s write presence once. |
-| 2 | `run_id`, `claim_id`, slot, renew, release, attempts, `needs_human`, retry | 1 | Every row of the table in 7.3. A poll after lease expiry at the limit changes nothing and the same `run_id` resumes. Every release case in 5.2 frees the slot and no other event does. A human retries or cancels an expired lease. Stale claim gets 409. Two concurrent claims: one wins. Release with and without `started`. Release with `needs_human` goes to `needs_human`, frees the slot and is not offered again; without `started` or `reason`, or with a `reason` over 1 KiB, it is rejected. |
+| 2 | `run_id`, `claim_id`, slot, renew, release, attempts, `needs_human`, retry | 1 | Every row of the table in 7.3. A poll after lease expiry at the limit changes nothing and the same `run_id` resumes. Every release case in 5.2 frees the slot and no other event does. A human retries or cancels an expired lease. Stale claim gets 409. Two concurrent claims: one wins. Release with and without `started`. Release with `needs_human` goes to `needs_human`, frees the slot and is not offered again; without `started` or `reason`, or with a `reason` over 1 KiB, it is rejected. The existing CLI is changed just enough that the current scenarios still pass. |
+| 6a | Minimal `ember-client`: poll, claim, renew, release, complete, fail | 2 | Stored `run_id` and `claim_id` resume after a restart. Backoff and error classes. The dependency check below. |
 | 3 | Idempotency keys, atomic complete, stored progress | 2 | Sending each write twice makes one result and one message. A failed transaction changes neither task nor thread. Fail with `post_to_thread` behaves like complete. |
 | 4 | Agent reads of tasks and messages, `held` states, `approval_id` | 2, 3 | Every `held` state. `recover=1` returns the slot task. Foreign and absent ids give the same answer. Paging and size caps. Every message has the author kind, id and name from the server. |
 | 5 | Origin, trigger list, mention tasks, hop and limits, handoff switch | 3, 4 | A blocked root origin wakes nothing through any number of agents. A repeated message makes one task per agent. Each limit stops and posts a system message. A trigger list change removes the agent from open tasks, or moves them to `needs_human`. `author_in_trigger_list` for each row of the table in 7.10. Approve and retry outside the list get 403, cancel and reject work, and the unassigned retry rule holds. Only a user in the receiver's list resets the thread limit. A user who is not the creator gets 403 `NOT_AGENT_OWNER` on a list change or a key rotation, and the list and the key do not change. Revoke still works for them. |
-| 6 | `ember-client` crate and CLI update | 2–4 | See below. Existing CLI scenarios pass. |
+| 6b | The rest of `ember-client` and the CLI update | 6a, 3, 4 | Every endpoint of section 7 for agents. Writes use idempotency keys. Existing CLI scenarios pass. |
 | 7 | Presence and the screens in section 17 | 1, 5, design | UI tests for each state. Offline after 120 s. |
 | 8 | End-to-end scenario with two agents | all | In the emulator: mention → claim → handoff → approval → restart → complete, plus cancel and lease expiry |
 
-`ember-client` is extracted from `ember-cli`. Of the workspace crates it depends only on `ember-domain`: no `ember-infra` and no Firestore. TLS uses rustls. It has the HTTP calls, types, retry rules and error classes. It is MIT-licensed. Outside projects use it as a git dependency pinned to a `rev`. PR 6 checks the dependency tree for this.
+`ember-client` is extracted from `ember-cli`. Of the workspace crates it depends only on `ember-domain`: no `ember-infra` and no Firestore. TLS uses rustls. It has the HTTP calls, types, retry rules and error classes. It is MIT-licensed. Outside projects use it as a git dependency pinned to a `rev`. PR 6a checks the dependency tree for this.
 
-PR 6 can start after PR 2, so that a connector can be written early.
+### Milestone M1: one assigned task, end to end
+
+**After PR 2 and PR 6a.** In the emulator, with one agent and one task that a human assigns directly: assign → claim → hand the content to a session → complete and post to the thread.
+
+Acceptance:
+
+- An automated test in this repository runs the whole path with a **fake session**. It ends with a `completed` task and one result message in the thread.
+- A real session is verified on the connector side, not in this repository.
+
+**Limit at M1.** PR 3 is not done, so posting the result is today's behavior (`?post_to_thread=true`):
+
+- The message is a second write, not in the same transaction. A task can be `completed` with no message in the thread.
+- Complete cannot be resent safely. After a lost response, a resend gets `409`. The client treats the outcome as unknown, does not redo the work and tells the user.
+
+Mention tasks, handoff, limits and screens all come after M1.
 
 ## 19. Test plan
 
