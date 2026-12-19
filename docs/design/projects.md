@@ -40,7 +40,7 @@ Not in version 1:
 | `created_by`, `created_at`, `updated_at` | Set by the server |
 | `archived_at`, `archived_by`, `cleanup_pending` | Section 9 |
 
-**Names.** The server removes spaces at both ends, control characters and characters that change the text direction, and normalizes to NFC. Then 1–64 Unicode scalar values must be left, else `400 INVALID_INPUT`. Chinese, emoji and joined emoji are allowed. This is the name cleaning of agent enrollment E1; both use one function.
+**Names.** The server removes spaces at both ends, control characters and characters that change the text direction, and normalizes to NFC. Then 1–64 Unicode scalar values must be left, else `400 INVALID_INPUT`. Chinese, emoji and joined emoji are allowed. Agent enrollment needs the same cleaning for names; both use one function, which P1 adds.
 
 **Two projects may have the same name.** Nothing finds a project by name. When two active projects have the same name, the screens show the slug after it. The create dialog warns, but does not refuse.
 
@@ -492,7 +492,7 @@ The related work in Hangar is `chrischeng-c4/hangar#88`. These rules hold for ev
 
 ### 12.3 Who can create projects
 
-**Recommendation: in version 1, only people, in the web UI.** The dialog "New project" has the list of the owner's own machines: "These machines can register agents here". So a new workspace needs one dialog, and then the connector finds the project in `GET /machine`.
+**Recommendation: in version 1, only people, in the web UI.** The dialog "New project" has the list of the owner's own machines: "Machines that can register agents here". So a new workspace needs one dialog, and then the connector finds the project in `GET /machine`.
 
 The alternative is a permission for each machine, "can create up to 10 projects", set on the approval screen and off at first. It saves this dialog. A stolen credential could then fill the list with projects that have misleading names. It can be added later without changing data (`POST /machine/projects` and a counter on the machine record). Section 17.1 asks the owner.
 
@@ -527,7 +527,7 @@ C is a PR of the connector protocol, E one of agent enrollment.
 | 1 | **P1**, **P2** | The data structure first. Everything later writes the field from the start. |
 | 2 | **P3** | The rule exists before there are more agents, and C1 and E3 are tested against it |
 | 3 | **C1** | New run records with `project_id`; no migration of them later |
-| 4 | **P4** and **E1** | E1 changes agent creation; P4 is mostly new files. E1 and P4 share the name cleaning: the first of the two adds it. |
+| 4 | **P4** and **E1** | E1 changes agent creation; P4 is mostly new files. E1 uses the name cleaning that P1 added. |
 | 5 | **E2**, **E3**, **E4**, **E5** on the server, and at the same time **P5a**, **P5b** in the UI | Different crates. Approving needs a list of projects from P4, not the switcher. |
 | 6 | **Projects flag on**, then **P6** | Projects are useful without enrollment |
 | 7 | **E6a** and **C2**, then **C6a**, **E6b**, **E7**, **E8**, **E10** | As in agent enrollment, Plan A |
