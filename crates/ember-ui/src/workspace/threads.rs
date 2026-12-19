@@ -912,7 +912,10 @@ fn send_message(state: WorkspaceState, thread_id: String) {
     let staged = state.staged.0.get_untracked();
     let as_task = state.dispatch_as_task.0.get_untracked();
     if let Some(reason) = composer::send_blocker(&raw, &staged, as_task) {
-        state.set_error(reason);
+        // A reason about the files already shows next to the button.
+        if composer::send_blocker("-", &staged, false).is_none() {
+            state.set_error(reason);
+        }
         return;
     }
     let content = raw.trim().to_owned();
@@ -1214,5 +1217,23 @@ mod tests {
         assert!(out.contains("Max steps"), "{out}");
         assert!(out.contains("@alpha"), "{out}");
         assert!(!out.contains("@gone"), "{out}");
+    }
+
+    #[test]
+    fn sending_too_early_raises_a_banner_only_when_no_reason_is_on_screen() {
+        let state = signed_in();
+        state
+            .staged
+            .1
+            .set(vec![staged(1, "up.bin", UploadStatus::Uploading(1))]);
+        send_message(state, "t1".into());
+        assert_eq!(state.error_banner.0.get_untracked(), None);
+
+        state.staged.1.set(Vec::new());
+        send_message(state, "t1".into());
+        assert_eq!(
+            state.error_banner.0.get_untracked().as_deref(),
+            Some("Message cannot be empty.")
+        );
     }
 }
