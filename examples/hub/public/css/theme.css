@@ -1,0 +1,56 @@
+/*
+ * Ember colour roles, from the design's Theme board. Unlayered, so they win over
+ * Surface's defaults. With `prefers-contrast: more` Surface's own high-contrast
+ * roles apply instead (still dark, because of `color-scheme`).
+ */
+:root {
+  color-scheme: dark;
+
+  /* Not part of Material 3: success, for Active and Completed. */
+  --ember-success: #86efac;
+  --ember-on-success: #06280f;
+  --ember-success-container: #163922;
+  --ember-on-success-container: #c8f7d6;
+}
+
+@media not (prefers-contrast: more) {
+  :root {
+    --md-sys-color-primary: #f97316;
+    --md-sys-color-on-primary: #1f0b00;
+    --md-sys-color-primary-container: #5e2a08;
+    --md-sys-color-on-primary-container: #ffdcc6;
+    --md-sys-color-inverse-primary: #a33f00;
+    --md-sys-color-secondary: #dcc3b1;
+    --md-sys-color-on-secondary: #3a2a1f;
+    --md-sys-color-secondary-container: #4a392e;
+    --md-sys-color-on-secondary-container: #f4e1d3;
+    --md-sys-color-tertiary: #7fc6e6;
+    --md-sys-color-on-tertiary: #00344a;
+    --md-sys-color-tertiary-container: #124b63;
+    --md-sys-color-on-tertiary-container: #c9e9f8;
+    --md-sys-color-error: #ffb4a8;
+    --md-sys-color-on-error: #5f1208;
+    --md-sys-color-error-container: #8c1d18;
+    --md-sys-color-on-error-container: #ffdad4;
+    --md-sys-color-background: #0f0c0a;
+    --md-sys-color-on-background: #faf5f0;
+    --md-sys-color-surface: #0f0c0a;
+    --md-sys-color-surface-dim: #0f0c0a;
+    --md-sys-color-surface-bright: #382d27;
+    --md-sys-color-surface-container-lowest: #0a0807;
+    --md-sys-color-surface-container-low: #151110;
+    --md-sys-color-surface-container: #1b1613;
+    --md-sys-color-surface-container-high: #241d19;
+    --md-sys-color-surface-container-highest: #2e2520;
+    --md-sys-color-on-surface: #faf5f0;
+    --md-sys-color-on-surface-variant: #cbbcb0;
+    --md-sys-color-surface-variant: #46372e;
+    --md-sys-color-outline: #9d8b7e;
+    --md-sys-color-outline-variant: #46372e;
+    --md-sys-color-inverse-surface: #efe5de;
+    --md-sys-color-inverse-on-surface: #2e2520;
+    --md-sys-color-surface-tint: #f97316;
+    --md-sys-color-shadow: #000000;
+    --md-sys-color-scrim: #000000;
+  }
+}

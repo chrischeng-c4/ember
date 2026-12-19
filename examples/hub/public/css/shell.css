@@ -1,0 +1,298 @@
+/* Header */
+.ember-header {
+  position: sticky;
+  top: 0;
+  z-index: 30;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  flex-wrap: wrap;
+  gap: 16px;
+  min-height: 64px;
+  padding: 8px 16px 8px 20px;
+  background: var(--md-sys-color-surface);
+  border-bottom: 1px solid var(--md-sys-color-outline-variant);
+}
+
+.ember-brand {
+  display: flex;
+  align-items: center;
+  gap: 12px;
+  min-width: 0;
+}
+
+.ember-logo {
+  display: inline-flex;
+  flex: none;
+  align-items: center;
+  justify-content: center;
+  width: 34px;
+  height: 34px;
+  border-radius: 10px;
+  background: var(--md-sys-color-primary);
+  color: var(--md-sys-color-on-primary);
+}
+
+.ember-brand-name {
+  font-size: 22px;
+  line-height: 28px;
+  white-space: nowrap;
+}
+
+.ember-badge {
+  display: inline-flex;
+  align-items: center;
+  height: 24px;
+  padding: 0 8px;
+  border: 1px solid var(--md-sys-color-outline);
+  border-radius: 8px;
+  color: var(--md-sys-color-on-surface-variant);
+  font-size: 12px;
+  font-weight: 500;
+  letter-spacing: 0.5px;
+  white-space: nowrap;
+}
+
+.ember-header-actions,
+.ember-actions-wide {
+  display: flex;
+  align-items: center;
+  gap: 12px;
+}
+
+.ember-actions-phone {
+  display: none;
+}
+
+.ember-user-pill {
+  display: flex;
+  flex-direction: column;
+  justify-content: center;
+  height: 44px;
+  padding: 0 12px;
+  border-radius: 8px;
+  background: var(--md-sys-color-surface-container);
+}
+
+.ember-user-name {
+  font-size: 14px;
+  font-weight: 500;
+  line-height: 20px;
+}
+
+.ember-user-email {
+  color: var(--md-sys-color-on-surface-variant);
+  font-size: 12px;
+  line-height: 16px;
+}
+
+.ember-actions-wide .sm-button--text {
+  --sm-button-color: var(--md-sys-color-on-surface);
+}
+
+#ember-account .sm-menu__list {
+  min-width: 240px;
+}
+
+#ember-account .sm-menu__item:focus-visible {
+  outline-offset: -3px;
+}
+
+/* The name and email rows of the phone menu are labels, not disabled commands. */
+#ember-account .sm-menu__item:disabled {
+  opacity: 1;
+  color: var(--md-sys-color-on-surface);
+  cursor: default;
+}
+
+#ember-account .sm-menu__item:disabled + .sm-menu__item:disabled {
+  color: var(--md-sys-color-on-surface-variant);
+}
+
+/* Banners */
+.ember-banners {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
+.ember-banners:not(:empty) {
+  padding: 12px 20px 0;
+}
+
+.ember-banners .sm-button--text {
+  --sm-button-color: var(--md-sys-color-on-surface);
+}
+
+.ember-banners .sm-banner--error .sm-button--text {
+  --sm-button-color: var(--md-sys-color-on-error-container);
+}
+
+/* Main Workspace Layout (navigation rail; bottom bar on phones) */
+.ember-body {
+  flex: 1;
+  display: flex;
+  flex-direction: column;
+}
+
+.ember-workspace {
+  flex: 1;
+  display: grid;
+  grid-template-columns: 80px minmax(0, 1fr);
+  min-height: calc(100dvh - 64px);
+}
+
+.ember-nav {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: 12px;
+  padding: 12px 0;
+  background: var(--md-sys-color-surface);
+  border-right: 1px solid var(--md-sys-color-outline-variant);
+}
+
+.ember-nav-item {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: 4px;
+  width: 80px;
+  padding: 6px 0;
+  border: 0;
+  background: transparent;
+  color: var(--md-sys-color-on-surface-variant);
+  font-family: inherit;
+  font-size: 12px;
+  font-weight: 500;
+  line-height: 16px;
+  letter-spacing: 0.5px;
+  cursor: pointer;
+}
+
+.ember-nav-item:focus-visible {
+  outline-offset: -3px;
+}
+
+.ember-nav-indicator {
+  position: relative;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  width: 56px;
+  height: 32px;
+  border-radius: 16px;
+}
+
+.ember-nav-item:hover .ember-nav-indicator {
+  background: var(--md-sys-color-surface-container-high);
+}
+
+.ember-nav-item[aria-current="page"] {
+  color: var(--md-sys-color-on-surface);
+}
+
+.ember-nav-item[aria-current="page"] .ember-nav-indicator {
+  background: var(--md-sys-color-secondary-container);
+  color: var(--md-sys-color-on-secondary-container);
+}
+
+.ember-nav-badge {
+  position: absolute;
+  top: -4px;
+  left: calc(50% - 2px);
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  min-width: 16px;
+  height: 16px;
+  padding: 0 4px;
+  border-radius: 999px;
+  background: var(--md-sys-color-primary);
+  color: var(--md-sys-color-on-primary);
+  font-size: 11px;
+}
+
+.ember-nav-badge[hidden] {
+  display: none;
+}
+
+.ember-main {
+  min-width: 0;
+  padding: 20px;
+}
+
+.ember-tab-content {
+  height: 100%;
+}
+
+@media (max-width: 860px) {
+  .ember-header {
+    flex-wrap: nowrap;
+    gap: 8px;
+    height: 64px;
+    padding: 0 4px 0 16px;
+  }
+
+  .ember-logo {
+    width: 36px;
+    height: 36px;
+  }
+
+  .ember-actions-wide {
+    display: none;
+  }
+
+  .ember-actions-phone {
+    display: block;
+  }
+
+  #ember-account-button {
+    width: 48px;
+    height: 48px;
+  }
+
+  /* Messages sit above the navigation bar, like a snackbar. */
+  .ember-banners:not(:empty) {
+    position: fixed;
+    left: 12px;
+    right: 12px;
+    bottom: calc(92px + env(safe-area-inset-bottom));
+    z-index: 50;
+    padding: 0;
+  }
+
+  .ember-workspace {
+    grid-template-columns: minmax(0, 1fr);
+    padding-bottom: calc(80px + env(safe-area-inset-bottom));
+  }
+
+  .ember-nav {
+    position: fixed;
+    left: 0;
+    right: 0;
+    bottom: 0;
+    z-index: 40;
+    flex-direction: row;
+    gap: 0;
+    height: calc(80px + env(safe-area-inset-bottom));
+    padding: 0 0 env(safe-area-inset-bottom);
+    background: var(--md-sys-color-surface-container);
+    border-right: 0;
+    border-top: 1px solid var(--md-sys-color-outline-variant);
+  }
+
+  .ember-nav-item {
+    flex: 1;
+    width: auto;
+    padding: 12px 0 16px;
+  }
+
+  .ember-nav-indicator {
+    width: 64px;
+  }
+
+  .ember-main {
+    padding: 14px;
+  }
+}

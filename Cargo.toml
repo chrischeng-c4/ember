@@ -27,6 +27,7 @@ ember-ui = { path = "crates/ember-ui", default-features = false }
 # Weave crates.
 weave = { git = "https://github.com/chrischeng-c4/weave", rev = "d34a36f4ee9befa72110295d1e2514ab832bc629", default-features = false }
 weave-build = { git = "https://github.com/chrischeng-c4/weave", rev = "d34a36f4ee9befa72110295d1e2514ab832bc629" }
+weave-surface = { git = "https://github.com/chrischeng-c4/weave", rev = "d34a36f4ee9befa72110295d1e2514ab832bc629", default-features = false, features = ["html"] }
 weave-firebase = { git = "https://github.com/chrischeng-c4/weave", rev = "d34a36f4ee9befa72110295d1e2514ab832bc629" }
 
 # Server & HTTP.

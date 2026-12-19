@@ -1,0 +1,253 @@
+/* Threads Split Pane */
+.ember-threads-layout {
+  display: grid;
+  grid-template-columns: 290px minmax(0, 1fr);
+  gap: 18px;
+  min-height: calc(100dvh - 104px);
+}
+
+.ember-thread-sidebar {
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+  background: var(--bg-surface);
+  border: 1px solid var(--border-subtle);
+  border-radius: var(--radius-md);
+  padding: 14px;
+}
+
+.ember-panel-header,
+.ember-section-header,
+.ember-stage-header {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+}
+
+.ember-new-thread-form {
+  display: flex;
+  gap: 8px;
+}
+
+.ember-thread-list {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  overflow-y: auto;
+}
+
+.ember-thread-item {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  width: 100%;
+  padding: 11px 12px;
+  border-radius: var(--radius-sm);
+  border: 1px solid var(--border-subtle);
+  background: var(--bg-elevated);
+  color: var(--text-primary);
+  text-align: left;
+  cursor: pointer;
+  transition: border-color 0.14s ease, background 0.14s ease;
+}
+
+.ember-thread-item:hover {
+  background: var(--bg-hover);
+}
+
+.ember-thread-selected {
+  border-color: var(--ember-500);
+  background: rgba(249, 115, 22, 0.1);
+}
+
+.ember-thread-item-top {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+}
+
+.ember-thread-title {
+  font-weight: 600;
+  font-size: 0.94rem;
+}
+
+.ember-unread-dot {
+  width: 9px;
+  height: 9px;
+  border-radius: 50%;
+  background: var(--ember-500);
+  flex-shrink: 0;
+}
+
+.ember-thread-preview {
+  font-size: 0.84rem;
+  color: var(--text-secondary);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.ember-thread-stage {
+  background: var(--bg-surface);
+  border: 1px solid var(--border-subtle);
+  border-radius: var(--radius-md);
+  padding: 16px;
+  display: flex;
+  flex-direction: column;
+}
+
+.ember-thread-stage-inner {
+  display: flex;
+  flex-direction: column;
+  gap: 14px;
+  flex: 1;
+}
+
+.ember-message-stream {
+  flex: 1;
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+  overflow-y: auto;
+  max-height: 55dvh;
+  padding-right: 4px;
+}
+
+.ember-msg {
+  padding: 12px 14px;
+  border-radius: var(--radius-md);
+  border: 1px solid var(--border-subtle);
+  background: var(--bg-elevated);
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+
+.ember-msg-agent {
+  border-left: 3px solid var(--ember-500);
+}
+
+.ember-msg-system {
+  background: rgba(143, 126, 114, 0.1);
+  border-style: dashed;
+}
+
+.ember-msg-meta {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+
+.ember-msg-author {
+  font-weight: 600;
+  font-size: 0.9rem;
+}
+
+.ember-msg-body {
+  white-space: pre-wrap;
+  word-break: break-word;
+  color: var(--text-primary);
+}
+
+.ember-msg-mentions,
+.ember-attachments,
+.ember-meta-row,
+.ember-btn-row {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+
+.ember-attachment-link {
+  display: inline-flex;
+  align-items: center;
+  padding: 4px 10px;
+  border-radius: 6px;
+  background: var(--bg-surface);
+  border: 1px solid var(--border-strong);
+  color: var(--ember-400);
+  text-decoration: none;
+  font-family: inherit;
+  font-size: 0.82rem;
+  cursor: pointer;
+}
+
+.ember-attachment-link:focus-visible {
+  outline: 2px solid var(--ember-500);
+  outline-offset: 2px;
+}
+
+.ember-attachment-link:hover {
+  border-color: var(--ember-500);
+}
+
+/* Composer */
+.ember-composer-box {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+  padding-top: 12px;
+  border-top: 1px solid var(--border-subtle);
+}
+
+.ember-mention-chips {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  flex-wrap: wrap;
+}
+
+.ember-chips-label {
+  font-size: 0.8rem;
+  color: var(--text-muted);
+}
+
+.ember-chip {
+  padding: 3px 9px;
+  border-radius: 999px;
+  border: 1px solid rgba(249, 115, 22, 0.4);
+  background: var(--ember-glow);
+  color: var(--ember-400);
+  font-family: var(--font-mono);
+  font-size: 0.78rem;
+  cursor: pointer;
+}
+
+.ember-chip:hover {
+  background: rgba(249, 115, 22, 0.28);
+}
+
+.ember-composer-controls {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  flex-wrap: wrap;
+}
+
+.ember-dispatch-controls,
+.ember-dispatch-options {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  flex-wrap: wrap;
+}
+
+.ember-checkbox-label,
+.ember-inline-field {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  font-size: 0.86rem;
+  color: var(--text-secondary);
+}
+
+@media (max-width: 860px) {
+  .ember-threads-layout {
+    grid-template-columns: 1fr;
+  }
+}

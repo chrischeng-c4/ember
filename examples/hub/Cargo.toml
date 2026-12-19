@@ -16,6 +16,7 @@ required-features = ["ssr"]
 default = ["ssr"]
 ssr = [
     "weave/ssr",
+    "weave-surface/ssr",
     "weave-firebase/ssr",
     "ember-ui/ssr",
     "dep:ember-domain",
@@ -33,6 +34,7 @@ hydrate = ["weave/hydrate", "ember-ui/hydrate"]
 [dependencies]
 weave = { workspace = true }
 weave-firebase = { workspace = true }
+weave-surface = { workspace = true }
 ember-ui = { workspace = true }
 ember-domain = { workspace = true, optional = true }
 ember-infra = { workspace = true, optional = true }
@@ -43,6 +45,9 @@ reqwest = { workspace = true, optional = true }
 serde_json = { workspace = true, optional = true }
 tracing = { workspace = true, optional = true }
 tracing-subscriber = { workspace = true, optional = true }
+
+[dev-dependencies]
+tower = { workspace = true, features = ["util"] }
 
 [build-dependencies]
 weave-build = { workspace = true }

@@ -1,0 +1,149 @@
+/* Loading & Auth Gate */
+.ember-loading-card {
+  flex: 1;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  justify-content: center;
+  gap: 16px;
+  padding: 32px 16px;
+  color: var(--md-sys-color-on-surface-variant);
+}
+
+/* The sign-in screen has no header: the card carries the brand. */
+.ember-shell:has(.ember-auth-gate) .ember-header {
+  display: none;
+}
+
+.ember-auth-gate {
+  flex: 1;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  padding: 48px 24px;
+}
+
+.ember-auth-card {
+  display: flex;
+  flex-direction: column;
+  gap: 20px;
+  width: 100%;
+  max-width: 440px;
+  padding: 32px;
+  border-radius: 16px;
+  background: var(--md-sys-color-surface-container);
+}
+
+/* The notch of an outlined field takes the colour of the card behind it. */
+.ember-auth-card .sm-text-field {
+  --md-sys-color-surface: var(--md-sys-color-surface-container);
+  --sm-text-field-default-width: 100%;
+}
+
+/* Keeps the floating label above the outline drawn after it. */
+.ember-auth-card .sm-text-field__label {
+  z-index: 1;
+}
+
+.ember-auth-hero {
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+}
+
+.ember-auth-title {
+  display: flex;
+  align-items: center;
+  gap: 12px;
+}
+
+.ember-auth-title .ember-logo {
+  width: 40px;
+  height: 40px;
+}
+
+.ember-auth-title h1 {
+  font-size: 24px;
+  font-weight: 400;
+  line-height: 32px;
+}
+
+.ember-auth-hero p {
+  color: var(--md-sys-color-on-surface-variant);
+  font-size: 14px;
+  line-height: 20px;
+}
+
+.ember-auth-actions {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
+.ember-auth-actions .sm-button {
+  width: 100%;
+  min-height: 48px;
+}
+
+.ember-auth-divider {
+  display: flex;
+  align-items: center;
+  gap: 12px;
+  color: var(--md-sys-color-on-surface-variant);
+  font-size: 12px;
+  font-weight: 500;
+  letter-spacing: 0.5px;
+}
+
+.ember-auth-divider::before,
+.ember-auth-divider::after {
+  content: "";
+  flex: 1;
+  height: 1px;
+  background: var(--md-sys-color-outline-variant);
+}
+
+.ember-dev-fallback {
+  border-top: 1px solid var(--md-sys-color-outline-variant);
+  padding-top: 8px;
+}
+
+.ember-dev-fallback summary {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  min-height: 48px;
+  cursor: pointer;
+  list-style: none;
+  font-size: 14px;
+  font-weight: 500;
+}
+
+.ember-dev-fallback summary::-webkit-details-marker {
+  display: none;
+}
+
+.ember-dev-fallback[open] summary .ember-icon {
+  transform: rotate(180deg);
+}
+
+.ember-dev-fallback .ember-form-stack {
+  gap: 20px;
+  margin-top: 0;
+  padding: 16px 0 4px;
+}
+
+@media (max-width: 860px) {
+  .ember-auth-gate {
+    padding: 16px;
+  }
+
+  .ember-auth-card {
+    padding: 24px 20px;
+  }
+}
+
+.ember-auth-actions .sm-button--outlined {
+  --sm-button-color: var(--md-sys-color-on-surface);
+  --sm-button-border-color: var(--md-sys-color-outline);
+}

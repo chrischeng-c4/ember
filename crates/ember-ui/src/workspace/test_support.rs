@@ -1,0 +1,40 @@
+//! Fixtures shared by the screen tests.
+
+use chrono::Utc;
+use ember_domain::{Task, TaskStatus};
+
+pub(super) fn sample_task(status: TaskStatus) -> Task {
+    let now = Utc::now();
+    Task {
+        id: "task-1".into(),
+        thread_id: "thread-1".into(),
+        title: "Deploy release".into(),
+        description: "Push image".into(),
+        assigned_agent_id: None,
+        idempotency_key: None,
+        status,
+        step_count: 2,
+        max_steps: 15,
+        checkpoint_state: None,
+        approval_request: None,
+        approval_decision: None,
+        claimed_by_agent_id: None,
+        lease_expires_at: None,
+        result_summary: None,
+        artifact_ids: Vec::new(),
+        error_msg: None,
+        created_by: "user-a".into(),
+        created_at: now,
+        updated_at: now,
+    }
+}
+
+pub(super) fn assert_download_button(html: &str, label: &str) {
+    assert!(html.contains(label), "{html}");
+    assert!(
+        html.contains("<button type=\"button\" class=\"ember-attachment-link\""),
+        "{html}"
+    );
+    assert!(!html.contains("/api/v1/artifacts"), "{html}");
+    assert!(!html.contains("<a "), "{html}");
+}

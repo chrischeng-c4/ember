@@ -1,0 +1,73 @@
+/* Page defaults, and the names the four screens still use for theme roles. */
+
+:root {
+  --bg-base: var(--md-sys-color-background);
+  --bg-surface: var(--md-sys-color-surface-container-low);
+  --bg-elevated: var(--md-sys-color-surface-container);
+  --bg-hover: var(--md-sys-color-surface-container-high);
+  --border-subtle: var(--md-sys-color-outline-variant);
+  --border-strong: var(--md-sys-color-outline);
+
+  --text-primary: var(--md-sys-color-on-surface);
+  --text-secondary: var(--md-sys-color-on-surface-variant);
+  --text-muted: var(--md-sys-color-on-surface-variant);
+
+  --ember-400: var(--md-sys-color-primary);
+  --ember-500: var(--md-sys-color-primary);
+  --ember-600: var(--md-sys-color-primary);
+  --ember-glow: rgba(249, 115, 22, 0.16);
+
+  --ok-bg: var(--ember-success-container);
+  --ok-fg: var(--ember-on-success-container);
+  --warn-bg: var(--md-sys-color-primary-container);
+  --warn-fg: var(--md-sys-color-on-primary-container);
+  --danger-bg: var(--md-sys-color-error-container);
+  --danger-fg: var(--md-sys-color-on-error-container);
+
+  --radius-sm: 8px;
+  --radius-md: 12px;
+  --radius-lg: 16px;
+  --shadow-card: 0 8px 24px rgba(0, 0, 0, 0.28);
+
+  --font-sans: system-ui, -apple-system, "Segoe UI", Roboto, sans-serif;
+  --font-mono: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
+}
+
+*,
+*::before,
+*::after {
+  box-sizing: border-box;
+}
+
+html,
+body {
+  margin: 0;
+  padding: 0;
+  min-height: 100%;
+  background: var(--md-sys-color-background);
+  color: var(--md-sys-color-on-surface);
+  font-family: var(--font-sans);
+  font-size: 15px;
+  line-height: 1.5;
+  -webkit-font-smoothing: antialiased;
+}
+
+h1, h2, h3, p {
+  margin: 0;
+}
+
+a:focus-visible,
+button:focus-visible,
+input:not(.sm-text-field__input):focus-visible,
+textarea:not(.sm-text-field__input):focus-visible,
+select:focus-visible,
+summary:focus-visible {
+  outline: 3px solid var(--md-sys-color-primary);
+  outline-offset: 2px;
+}
+
+.ember-shell {
+  display: flex;
+  flex-direction: column;
+  min-height: 100dvh;
+}
