@@ -454,10 +454,30 @@ pub fn keep_focus() {
         .and_then(|w| w.document())
         .and_then(|d| d.active_element())
     {
+        use wasm_bindgen::JsCast;
         let id = active.id();
-        if !id.is_empty() {
-            spawn_local(async move { focus(&id) });
+        if id.is_empty() {
+            return;
         }
+        // A field that is drawn again would take the caret back to the start.
+        let caret = active
+            .dyn_ref::<web_sys::HtmlInputElement>()
+            .and_then(|input| {
+                input
+                    .selection_start()
+                    .ok()
+                    .flatten()
+                    .zip(input.selection_end().ok().flatten())
+            });
+        spawn_local(async move {
+            focus(&id);
+            if let Some((start, end)) = caret
+                && let Some(input) =
+                    element(&id).and_then(|el| el.dyn_into::<web_sys::HtmlInputElement>().ok())
+            {
+                let _ = input.set_selection_range(start, end);
+            }
+        });
     }
 }
 

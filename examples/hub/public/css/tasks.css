@@ -260,6 +260,19 @@
   padding-top: 4px;
 }
 
+.ember-tasks .ember-attachment-link {
+  min-height: 40px;
+  max-width: 100%;
+  padding: 4px 12px;
+  border-color: var(--md-sys-color-outline);
+  border-radius: 8px;
+  background: transparent;
+  color: var(--md-sys-color-on-surface);
+  font-size: 14px;
+  font-weight: 500;
+  text-align: start;
+}
+
 /* Approval */
 .ember-approval {
   display: flex;
@@ -289,8 +302,14 @@
   padding-top: 8px;
 }
 
+/* The notch of the outlined field takes the colour of the box behind it. */
 .ember-approval-decision .sm-text-field {
-  width: 100%;
+  --md-sys-color-surface: var(--md-sys-color-surface-container-highest);
+  --sm-text-field-default-width: 100%;
+}
+
+.ember-approval-decision .sm-text-field__label {
+  z-index: 1;
 }
 
 .ember-approval-tags,
@@ -397,6 +416,7 @@
   .ember-chips {
     flex-wrap: nowrap;
     overflow-x: auto;
+    scrollbar-width: none;
     padding: 4px;
     margin: -4px;
   }

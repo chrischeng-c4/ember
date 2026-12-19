@@ -835,4 +835,56 @@ mod tests {
         assert!(state.notice_banner.0.get_untracked().is_none());
         assert!(list(state).contains("ember-skeleton"));
     }
+
+    #[test]
+    fn the_screen_has_a_labelled_refresh_and_the_filters() {
+        let out = html(render_tasks_tab(WorkspaceState::new()));
+        assert!(out.contains("aria-label=\"Refresh tasks\""), "{out}");
+        assert!(out.contains("aria-label=\"Task filters\""), "{out}");
+    }
+
+    #[test]
+    fn refresh_shows_the_skeleton_and_retry_keeps_the_list() {
+        let state = loaded(vec![task("t1", "Deploy", TaskStatus::Queued)]);
+        retry_tasks(state);
+        assert!(list(state).contains("Deploy"));
+        refresh_tasks(state);
+        assert!(list(state).contains("ember-skeleton"));
+
+        let empty = WorkspaceState::new();
+        let seq = begin_load(empty);
+        apply_tasks(empty, seq, Err(offline()));
+        retry_tasks(empty);
+        assert!(list(empty).contains("ember-skeleton"));
+    }
+
+    #[test]
+    fn pressing_a_button_marks_the_task_once() {
+        let state = loaded(vec![
+            task("t1", "One", TaskStatus::WaitingApproval),
+            task("t2", "Two", TaskStatus::Running),
+        ]);
+        state.set_error("old");
+        decide_approval(state, "t1".into(), false);
+        cancel_task(state, "t1".into());
+        cancel_task(state, "t2".into());
+        let pending = state.task_pending.0.get_untracked();
+        assert_eq!(pending.get("t1"), Some(&TaskAction::Reject));
+        assert_eq!(pending.get("t2"), Some(&TaskAction::Cancel));
+        assert!(state.error_banner.0.get_untracked().is_none());
+    }
+
+    #[test]
+    fn a_conflict_reloads_the_list() {
+        let state = loaded(vec![task("t1", "Deploy", TaskStatus::Running)]);
+        assert!(begin_action(state, "t1", TaskAction::Cancel));
+        let before = state.tasks_requested.0.get_untracked();
+        let conflict = ApiError {
+            status: 409,
+            code: "CONFLICT".into(),
+            message: "already finished".into(),
+        };
+        apply_action(state, "t1", TaskAction::Cancel, Err(conflict));
+        assert_eq!(state.tasks_requested.0.get_untracked(), before + 1);
+    }
 }
