@@ -175,3 +175,73 @@ fn extract_demo_users(cfg: Option<&ClientConfig>) -> (String, String, String, St
         .unwrap_or(default_b);
     (a.0, a.1, b.0, b.1)
 }
+
+/// Bearer token input with its own error message.
+#[cfg_attr(not(test), expect(dead_code))]
+fn render_token_field(_state: WorkspaceState) -> View {
+    View::Empty
+}
+
+/// Signs in with the pasted token.
+#[cfg_attr(not(test), expect(dead_code))]
+fn submit_manual_token(_state: WorkspaceState) {}
+
+#[cfg(test)]
+mod tests {
+    use ember_domain::DemoUser;
+
+    use super::*;
+
+    fn html(view: View) -> String {
+        weave::render(view).html
+    }
+
+    #[test]
+    fn sign_in_screen_uses_surface_buttons() {
+        let out = html(render_auth_gate(WorkspaceState::new()));
+        assert!(out.contains("sm-button--filled"), "{out}");
+        assert!(out.contains("Sign in with Google"), "{out}");
+        assert!(out.contains("Manual Token / Dev Fallback"), "{out}");
+        assert!(out.contains("Continue with Token"), "{out}");
+        assert!(out.contains("sm-button--outlined"), "{out}");
+        assert!(!out.contains("Local Auth Emulator"), "{out}");
+    }
+
+    #[test]
+    fn sign_in_screen_offers_demo_users_with_the_emulator() {
+        let state = WorkspaceState::new();
+        state.config.1.set(Some(ClientConfig {
+            auth_emulator_url: Some("http://127.0.0.1:9099".into()),
+            demo_users: vec![DemoUser {
+                uid: "demo-user-a".into(),
+                email: "user-a@ember.local".into(),
+                display_name: "Demo User A".into(),
+            }],
+            ..ClientConfig::default()
+        }));
+        let out = html(render_auth_gate(state));
+        assert!(out.contains("Local Auth Emulator"), "{out}");
+        assert!(out.contains("Sign in as User A (Owner)"), "{out}");
+        assert!(out.contains("Sign in as User B (Partner)"), "{out}");
+        assert_eq!(out.matches("sm-button--tonal").count(), 2, "{out}");
+    }
+
+    #[test]
+    fn empty_token_reports_the_error_next_to_the_field() {
+        let state = WorkspaceState::new();
+        state.manual_token.1.set("   ".into());
+        submit_manual_token(state);
+        assert_eq!(state.error_banner.0.get_untracked(), None);
+        let out = html(render_token_field(state));
+        assert!(out.contains("Enter a bearer token first."), "{out}");
+        assert!(out.contains("aria-invalid=\"true\""), "{out}");
+        assert!(out.contains("type=\"password\""), "{out}");
+    }
+
+    #[test]
+    fn token_field_starts_without_an_error() {
+        let out = html(render_token_field(WorkspaceState::new()));
+        assert!(out.contains("Bearer / ID Token"), "{out}");
+        assert!(!out.contains("aria-invalid=\"true\""), "{out}");
+    }
+}

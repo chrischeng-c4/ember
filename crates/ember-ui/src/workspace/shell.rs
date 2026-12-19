@@ -240,9 +240,22 @@ pub fn count_pending_approvals(tasks: &[Task]) -> usize {
         .count()
 }
 
+/// Push, account and sign-out controls (desktop row and phone menu).
+#[cfg_attr(not(test), expect(dead_code))]
+fn render_header_actions(_state: WorkspaceState) -> View {
+    View::Empty
+}
+
+/// Spinner shown until the Firebase configuration is loaded.
+#[cfg_attr(not(test), expect(dead_code))]
+pub(super) fn render_loading() -> View {
+    View::Empty
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::bridge::AuthUser;
     use chrono::Utc;
     use std::collections::BTreeMap;
 
@@ -274,5 +287,84 @@ mod tests {
             sample_task(TaskStatus::WaitingApproval),
         ];
         assert_eq!(count_pending_approvals(&tasks), 2);
+    }
+
+    fn signed_in() -> WorkspaceState {
+        let state = WorkspaceState::new();
+        state.auth_user.1.set(Some(AuthUser {
+            uid: "uid-a".into(),
+            email: "owner@example.test".into(),
+            display_name: "Sample Owner".into(),
+            is_demo: false,
+        }));
+        state
+    }
+
+    fn html(view: View) -> String {
+        weave::render(view).html
+    }
+
+    #[test]
+    fn header_offers_push_user_and_sign_out_on_desktop_and_phone() {
+        let out = html(render_header_actions(signed_in()));
+        assert!(out.contains("ember-actions-wide"), "{out}");
+        assert!(out.contains("ember-actions-phone"), "{out}");
+        assert!(out.contains("aria-label=\"Account and settings\""), "{out}");
+        assert!(out.contains("<surface-menu"), "{out}");
+        for text in [
+            "Enable Push",
+            "Sample Owner",
+            "owner@example.test",
+            "Sign Out",
+        ] {
+            assert_eq!(out.matches(text).count(), 2, "{text}: {out}");
+        }
+    }
+
+    #[test]
+    fn header_shows_when_push_is_active() {
+        let state = signed_in();
+        state.push_enabled.1.set(true);
+        let out = html(render_header_actions(state));
+        assert_eq!(out.matches("Push Active").count(), 2, "{out}");
+        assert!(!out.contains("Enable Push"), "{out}");
+    }
+
+    #[test]
+    fn header_is_empty_when_signed_out() {
+        assert_eq!(html(render_header_actions(WorkspaceState::new())), "");
+    }
+
+    #[test]
+    fn nav_marks_the_current_screen_and_labels_counts() {
+        let state = signed_in();
+        state.active_tab.1.set(Tab::Tasks);
+        state
+            .tasks
+            .1
+            .set(vec![sample_task(TaskStatus::WaitingApproval)]);
+        let out = html(render_nav(state));
+        assert_eq!(out.matches("aria-current=\"page\"").count(), 1, "{out}");
+        assert!(out.contains("aria-label=\"1 need attention\""), "{out}");
+        assert_eq!(out.matches("<svg").count(), 4, "{out}");
+    }
+
+    #[test]
+    fn banners_use_surface_banners_with_roles_and_dismiss() {
+        let state = WorkspaceState::new();
+        state.set_error("Failed to load tasks: request timed out.");
+        state.set_notice("Memory saved.");
+        let out = html(render_banners(state));
+        assert_eq!(out.matches("class=\"sm-banner ").count(), 2, "{out}");
+        assert!(out.contains("role=\"alert\""), "{out}");
+        assert!(out.contains("role=\"status\""), "{out}");
+        assert_eq!(out.matches("Dismiss").count(), 2, "{out}");
+    }
+
+    #[test]
+    fn loading_shows_a_labelled_progress_indicator() {
+        let out = html(render_loading());
+        assert!(out.contains("role=\"progressbar\""), "{out}");
+        assert!(out.contains("Connecting to Ember Hub..."), "{out}");
     }
 }

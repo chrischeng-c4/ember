@@ -52,7 +52,7 @@ pub async fn run() -> Result<(), Box<dyn std::error::Error>> {
     let state = Arc::new(AppState::from_infra(infra));
     let api_router = ember_api::router(state, app_check);
 
-    let mut weave_app = crate::app();
+    let mut weave_app = web_app();
     if let Ok(build) = std::env::var("WEAVE_DEV_BUILD") {
         weave_app = weave_app.dev(&build);
     }
@@ -81,6 +81,11 @@ pub async fn run() -> Result<(), Box<dyn std::error::Error>> {
         .await?;
 
     Ok(())
+}
+
+/// The Weave pages and the assets they link to, without the JSON API.
+pub fn web_app() -> weave::App {
+    crate::app()
 }
 
 fn init_tracing() {
