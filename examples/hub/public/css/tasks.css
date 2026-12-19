@@ -165,8 +165,19 @@
   line-height: 18px;
 }
 
+/*
+ * The whole id is the text, so screen readers and copying get all of it; only
+ * the first eight characters show. One click selects it.
+ */
 .ember-task-id {
+  display: inline-block;
+  max-width: 9ch;
+  overflow: hidden;
   color: var(--md-sys-color-on-surface-variant);
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  vertical-align: top;
+  user-select: all;
 }
 
 .ember-task-desc,

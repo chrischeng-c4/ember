@@ -453,6 +453,7 @@ pub fn click_count(event: &weave::Event) -> i32 {
     {
         use wasm_bindgen::JsCast;
         event
+            .raw()
             .dyn_ref::<web_sys::MouseEvent>()
             .map_or(0, |mouse| mouse.detail())
     }
@@ -479,6 +480,18 @@ pub fn focused_id() -> Option<String> {
 
 /// Puts the focus back after the list that holds it is drawn again.
 pub fn keep_focus() {
+    restore_focus(true);
+}
+
+/// Like [`keep_focus`], but the page stays where it is: scrolling to the focused
+/// element would move other things under the pointer.
+pub fn keep_focus_in_place() {
+    restore_focus(false);
+}
+
+fn restore_focus(scroll: bool) {
+    #[cfg(not(target_arch = "wasm32"))]
+    let _ = scroll;
     #[cfg(target_arch = "wasm32")]
     if let Some(active) = web_sys::window()
         .and_then(|w| w.document())
@@ -500,7 +513,13 @@ pub fn keep_focus() {
                     .zip(input.selection_end().ok().flatten())
             });
         spawn_local(async move {
+            let at = web_sys::window()
+                .filter(|_| !scroll)
+                .and_then(|w| Some((w.scroll_x().ok()?, w.scroll_y().ok()?, w)));
             focus(&id);
+            if let Some((x, y, window)) = at {
+                window.scroll_to_with_x_and_y(x, y);
+            }
             if let Some((start, end)) = caret
                 && let Some(input) =
                     element(&id).and_then(|el| el.dyn_into::<web_sys::HtmlInputElement>().ok())

@@ -204,7 +204,7 @@ fn requested_at(task: &Task) -> DateTime<Utc> {
 
 /// Loading, failure or nothing to show.
 fn render_task_status(state: WorkspaceState) -> View {
-    bridge::keep_focus();
+    bridge::keep_focus_in_place();
     if !state.tasks_loaded.0.get() {
         return skeleton("Loading tasks");
     }
@@ -226,12 +226,12 @@ fn render_task_status(state: WorkspaceState) -> View {
 }
 
 fn render_approvals(state: WorkspaceState, waiting: Vec<Task>) -> View {
-    bridge::keep_focus();
+    bridge::keep_focus_in_place();
     render_cards(state, waiting)
 }
 
 fn render_others(state: WorkspaceState) -> View {
-    bridge::keep_focus();
+    bridge::keep_focus_in_place();
     render_cards(state, visible(state, false))
 }
 
@@ -266,9 +266,9 @@ fn places_differ(old: &[Task], new: &[Task]) -> bool {
     places(old) != places(new)
 }
 
-// Stub for the tests.
+/// The first eight characters, as much of an id as people are shown.
 fn short_id(id: &str) -> &str {
-    id
+    id.char_indices().nth(8).map_or(id, |(end, _)| &id[..end])
 }
 
 /// The task's title with its id, for names that must tell tasks apart.
@@ -403,6 +403,7 @@ fn render_task_card(state: WorkspaceState, task: Task) -> View {
             .with(|agents| format_lease_status(&lease_of, agents))
     };
     let title_id = format!("task-title-{}", task.id);
+    let full_id = task.id.clone();
     let approval = render_approval_box(state, &task);
     let cancel = if task.status.is_terminal() {
         View::Empty
@@ -455,7 +456,7 @@ fn render_task_card(state: WorkspaceState, task: Task) -> View {
                 <div class="ember-task-top">
                     <div>
                         <h3 id=title_id tabindex="-1">{task.title}</h3>
-                        <span class="ember-task-id">{task.id}</span>
+                        <span class="ember-task-id" title=full_id>{task.id}</span>
                     </div>
                     <span class=status_class>{status_label}</span>
                 </div>
@@ -510,9 +511,10 @@ fn apply_action(
         return;
     }
     let name = state.tasks.0.with_untracked(|list| {
+        let short = short_id(task_id);
         list.iter()
             .find(|t| t.id == task_id)
-            .map_or_else(|| task_id.to_owned(), task_name)
+            .map_or_else(|| short.to_owned(), |t| format!("{} ({short})", t.title))
     });
     // The button that was pressed may be gone when the card is drawn again.
     let had_focus = bridge::focused_id().is_some_and(|id| {
