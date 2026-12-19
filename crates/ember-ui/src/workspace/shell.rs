@@ -13,7 +13,7 @@ use weave_surface::{
 use super::agents::render_agents_tab;
 use super::icons::{self, logo, outline};
 use super::memories::render_memories_tab;
-use super::state::{Tab, WorkspaceState};
+use super::state::{Access, Tab, WorkspaceState};
 use super::tasks::render_tasks_tab;
 use super::threads::render_threads_tab;
 use crate::bridge;
@@ -46,6 +46,9 @@ fn render_header_actions(state: WorkspaceState) -> View {
     let Some(user) = state.auth_user.0.get() else {
         return View::Empty;
     };
+    if state.access.0.get() != Access::Allowed {
+        return View::Empty;
+    }
     let push_label = if state.push_enabled.0.get() {
         "Push Active"
     } else {
@@ -125,7 +128,7 @@ fn render_header_actions(state: WorkspaceState) -> View {
     }
 }
 
-fn sign_out(state: WorkspaceState) {
+pub(super) fn sign_out(state: WorkspaceState) {
     bridge::spawn_local(async move {
         if let Err(err) = bridge::sign_out().await {
             state.set_error(format!("Sign out failed: {err}"));
@@ -331,6 +334,20 @@ pub(super) fn render_loading() -> View {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn header_offers_nothing_until_access_is_allowed() {
+        use super::super::state::Access;
+        for access in [
+            Access::Checking,
+            Access::Denied,
+            Access::Failed { rejected: false },
+        ] {
+            let state = signed_in();
+            state.access.1.set(access);
+            assert_eq!(html(render_header_actions(state)), "", "{access:?}");
+        }
+    }
+
     use super::*;
     use crate::bridge::AuthUser;
     use chrono::Utc;
@@ -368,11 +385,13 @@ mod tests {
 
     fn signed_in() -> WorkspaceState {
         let state = WorkspaceState::new();
+        state.access.1.set(super::super::state::Access::Allowed);
         state.auth_user.1.set(Some(AuthUser {
             uid: "uid-a".into(),
             email: "owner@example.test".into(),
             display_name: "Sample Owner".into(),
             is_demo: false,
+            token_sign_in: None,
         }));
         state
     }

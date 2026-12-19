@@ -434,6 +434,14 @@ fn default_firestore_database() -> String {
     DEFAULT_FIRESTORE_DATABASE.to_owned()
 }
 
+/// Reply of `GET /api/v1/me`: the signed-in human, if the allowlist lets them in.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct MeResponse {
+    pub uid: String,
+    #[serde(default)]
+    pub email: Option<String>,
+}
+
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ClientConfig {
     pub firebase_api_key: String,

@@ -40,6 +40,7 @@ pub(super) const ATTACH: &str = "m20 11.5-8 8a5 5 0 0 1-7-7l8.5-8.5a3.3 3.3 0 0 
 pub(super) const SEND: &str = "M4 12 20 4l-4 16-4.5-6zM11.5 14 20 4";
 pub(super) const CLOSE: &str = "m6 6 12 12M18 6 6 18";
 pub(super) const FILE: &str = "M7 3.5h6.5L18 8v12.5H7zM13.5 3.5V8H18";
+pub(super) const COPY: &str = "M9 9h11v11H9zM5 15V5h10";
 pub(super) const CHECK: &str = "m5 12.5 4.5 4.5L19 7.5";
 pub(super) const WARNING: &str = "M12 4 21 19.5H3zM12 10v4.5M12 17v.2";
 pub(super) const KEY: &str =
