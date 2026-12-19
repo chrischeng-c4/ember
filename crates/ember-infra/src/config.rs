@@ -83,8 +83,9 @@ pub struct EmberInfra {
     pub client_config: ClientConfig,
 }
 
-fn parse_csv_list(raw: &str) -> Vec<String> {
-    raw.split(',')
+/// Trims the entries and drops the blank ones.
+fn non_blank<'a>(entries: impl Iterator<Item = &'a str>) -> Vec<String> {
+    entries
         .map(str::trim)
         .filter(|s| !s.is_empty())
         .map(str::to_owned)
@@ -101,7 +102,7 @@ fn format_emulator_url(host: &str) -> String {
 
 impl EmberRuntimeConfig {
     /// Loads configuration from environment variables, merging an optional JSON file
-    /// at `EMBER_CONFIG_PATH` when present.
+    /// at `EMBER_CONFIG_PATH`. When that variable is set, the file must exist.
     pub fn from_env() -> Result<Self, DomainError> {
         Self::from_vars(|key| std::env::var(key).ok())
     }
@@ -116,7 +117,7 @@ impl EmberRuntimeConfig {
 
         let config_path = env_non_empty("EMBER_CONFIG_PATH").map(PathBuf::from);
         let overlay = match &config_path {
-            Some(path) if path.exists() => {
+            Some(path) => {
                 let raw = std::fs::read_to_string(path).map_err(|e| {
                     DomainError::Internal(format!("read config {}: {e}", path.display()))
                 })?;
@@ -124,7 +125,7 @@ impl EmberRuntimeConfig {
                     DomainError::InvalidInput(format!("parse config {}: {e}", path.display()))
                 })?
             }
-            _ => FileConfigOverlay::default(),
+            None => FileConfigOverlay::default(),
         };
 
         let project_id = env_non_empty("EMBER_PROJECT_ID")
@@ -135,11 +136,15 @@ impl EmberRuntimeConfig {
 
         let region = env_non_empty("EMBER_REGION").unwrap_or_else(|| DEFAULT_REGION.to_owned());
 
-        let allowed_uids = env_non_empty("EMBER_ALLOWED_UIDS")
-            .or_else(|| env_non_empty("ALLOWED_USER_UIDS"))
-            .map(|s| parse_csv_list(&s))
-            .or(overlay.allowed_uids)
-            .unwrap_or_default();
+        // A variable with no UID in it (blank or only commas) counts as not set.
+        let allowed_uids = ["EMBER_ALLOWED_UIDS", "ALLOWED_USER_UIDS"]
+            .into_iter()
+            .filter_map(env_non_empty)
+            .map(|raw| non_blank(raw.split(',')))
+            .find(|uids| !uids.is_empty())
+            .unwrap_or_else(|| {
+                non_blank(overlay.allowed_uids.iter().flatten().map(String::as_str))
+            });
 
         let artifact_bucket = env_non_empty("EMBER_ARTIFACT_BUCKET").or(overlay.artifact_bucket);
 
@@ -227,7 +232,6 @@ impl EmberRuntimeConfig {
                 .as_deref()
                 .map(format_emulator_url),
             firestore_emulator_host: self.firestore_emulator_host.clone(),
-            allowed_uids: self.allowed_uids.clone(),
             demo_users: self.demo_users.clone(),
         }
     }
@@ -442,8 +446,7 @@ mod tests {
         let path = std::env::temp_dir().join(format!("ember-none-{}.json", uuid::Uuid::new_v4()));
         let err =
             EmberRuntimeConfig::from_vars(vars(&[("EMBER_CONFIG_PATH", path.to_str().unwrap())]))
-                .err()
-                .expect("a configured file that does not exist must be an error");
+                .expect_err("a configured file that does not exist must be an error");
         assert!(
             err.to_string().contains(path.to_str().unwrap()),
             "unclear error: {err}"

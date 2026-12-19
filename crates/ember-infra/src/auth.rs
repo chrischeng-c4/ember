@@ -2,6 +2,7 @@ use ember_domain::{
     API_KEY_PREFIX, AgentProfile, AgentStatus, DomainError, extract_prefix, hash_api_key,
     verify_hash_ct,
 };
+use tracing::warn;
 use weave_firebase::{AuthError, FirebaseAuth, FirebaseAuthClaims};
 
 use crate::repo::Repository;
@@ -33,7 +34,8 @@ pub struct HumanAuth {
 impl HumanAuth {
     /// Builds a [`HumanAuth`] verifier for `project_id`.
     ///
-    /// When `allowed_uids` is non-empty, only those UIDs are permitted (`403 Forbidden` otherwise).
+    /// Only the UIDs in `allowed_uids` are permitted (`403 Forbidden` otherwise). An empty list
+    /// permits nobody, except in emulator mode, where it permits every user.
     /// When `emulator` is `true`, unsigned Firebase Auth Emulator JWTs are accepted.
     /// Emulator mode needs a `demo-` project ID and is refused on Cloud Run and App Engine,
     /// so this returns an error (and the server does not start) when that is not the case.
@@ -52,8 +54,11 @@ impl HumanAuth {
     }
 
     /// Applies the allowlist rule of [`Self::new`] to `auth`.
-    fn with_allowlist(mut auth: FirebaseAuth, allowed_uids: &[String], _emulator: bool) -> Self {
-        if !allowed_uids.is_empty() {
+    fn with_allowlist(mut auth: FirebaseAuth, allowed_uids: &[String], emulator: bool) -> Self {
+        if let Some(warning) = allowlist_warning(allowed_uids, emulator) {
+            warn!("{warning}");
+        }
+        if !emulator || !allowed_uids.is_empty() {
             auth = auth.allow_uids(allowed_uids.iter().cloned());
         }
         Self { inner: auth }
@@ -88,8 +93,11 @@ impl HumanAuth {
 }
 
 /// The startup warning for this allowlist setup, if it needs one.
-fn allowlist_warning(_allowed_uids: &[String], _emulator: bool) -> Option<&'static str> {
-    None
+fn allowlist_warning(allowed_uids: &[String], emulator: bool) -> Option<&'static str> {
+    (!emulator && allowed_uids.is_empty()).then_some(
+        "no allowed UIDs are configured, so every signed-in user gets 403 Forbidden; \
+         set EMBER_ALLOWED_UIDS or `allowed_uids` in the config file",
+    )
 }
 
 /// Machine-to-machine agent API key verifier.
