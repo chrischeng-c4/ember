@@ -5,6 +5,7 @@
 mod agents;
 mod auth;
 mod composer;
+mod confirm;
 mod icons;
 mod memories;
 mod shared;
