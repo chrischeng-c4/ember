@@ -6,7 +6,7 @@ This file explains how to work in this repo. Read it before you change anything.
 
 Finish one step before you start the next one.
 
-1. **GitHub epic and issue.** Work on one epic at a time. Each task is a sub-issue of the epic. The epic states the goal, the scope and the order. The issue states acceptance criteria that a test can check. Look for an existing epic or issue first.
+1. **GitHub epic and issue.** Each iteration has one epic. Several epics may be in progress at once. Each task is a sub-issue of the epic. The epic states the goal, the scope and the order. The issue states acceptance criteria that a test can check. Look for an existing epic or issue first.
    *Done when* the issue exists and its acceptance criteria are testable.
 2. **Docs.** Write or update the spec, the design and the reason for each important decision in `docs/`.
    *Done when* the docs match the issue.
@@ -41,7 +41,7 @@ Agents do not make these decisions. Ask the repo owner first:
 
 ## 4. Checks
 
-These commands match `.github/workflows/ci.yml`. Run them before you push. CI runs the full test suite.
+`.github/workflows/ci.yml` is the source of truth for the checks. If it differs from the list below, follow the workflow. The commands below match it today. Run them before you push. CI runs the full test suite.
 
 ```bash
 cargo fmt --all -- --check
