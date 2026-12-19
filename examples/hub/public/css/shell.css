@@ -86,6 +86,18 @@
   line-height: 16px;
 }
 
+.ember-actions-wide .sm-button--text {
+  --sm-button-color: var(--md-sys-color-on-surface);
+}
+
+#ember-account .sm-menu__list {
+  min-width: 240px;
+}
+
+#ember-account .sm-menu__item:focus-visible {
+  outline-offset: -3px;
+}
+
 /* The name and email rows of the phone menu are labels, not disabled commands. */
 #ember-account .sm-menu__item:disabled {
   opacity: 1;
@@ -106,6 +118,14 @@
 
 .ember-banners:not(:empty) {
   padding: 12px 20px 0;
+}
+
+.ember-banners .sm-button--text {
+  --sm-button-color: var(--md-sys-color-on-surface);
+}
+
+.ember-banners .sm-banner--error .sm-button--text {
+  --sm-button-color: var(--md-sys-color-on-error-container);
 }
 
 /* Main Workspace Layout (navigation rail; bottom bar on phones) */

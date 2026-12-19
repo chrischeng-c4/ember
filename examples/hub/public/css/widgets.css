@@ -164,8 +164,8 @@
 
 .ember-btn-primary,
 .ember-btn-ember {
-  background: linear-gradient(135deg, var(--ember-500), var(--ember-600));
-  color: #160c07;
+  background: var(--md-sys-color-primary);
+  color: var(--md-sys-color-on-primary);
 }
 
 .ember-btn-secondary {

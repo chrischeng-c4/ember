@@ -32,6 +32,12 @@
 /* The notch of an outlined field takes the colour of the card behind it. */
 .ember-auth-card .sm-text-field {
   --md-sys-color-surface: var(--md-sys-color-surface-container);
+  --sm-text-field-default-width: 100%;
+}
+
+/* Keeps the floating label above the outline drawn after it. */
+.ember-auth-card .sm-text-field__label {
+  z-index: 1;
 }
 
 .ember-auth-hero {
@@ -130,4 +136,9 @@
   .ember-auth-card {
     padding: 24px 20px;
   }
+}
+
+.ember-auth-actions .sm-button--outlined {
+  --sm-button-color: var(--md-sys-color-on-surface);
+  --sm-button-border-color: var(--md-sys-color-outline);
 }
