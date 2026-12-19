@@ -69,6 +69,7 @@ pub(super) struct WorkspaceState {
     // Auth gate manual/dev fallback inputs.
     pub(super) manual_token: SignalPair<String>,
     pub(super) manual_name: SignalPair<String>,
+    pub(super) token_error: SignalPair<Option<String>>,
 
     // Threads & messages.
     pub(super) threads: SignalPair<Vec<Thread>>,
@@ -118,6 +119,7 @@ impl WorkspaceState {
 
             manual_token: signal(String::new()),
             manual_name: signal("Local Owner".to_owned()),
+            token_error: signal(None),
 
             threads: signal(Vec::new()),
             selected_thread_id: signal(None),

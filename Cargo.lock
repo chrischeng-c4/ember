@@ -600,6 +600,7 @@ dependencies = [
  "weave",
  "weave-build",
  "weave-firebase",
+ "weave-surface",
 ]
 
 [[package]]

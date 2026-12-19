@@ -124,7 +124,6 @@
 .ember-input:focus,
 .ember-textarea:focus,
 .ember-select:focus {
-  outline: none;
   border-color: var(--ember-500);
   box-shadow: 0 0 0 2px var(--ember-glow);
 }
@@ -187,8 +186,8 @@
 }
 
 .ember-btn-approve {
-  background: #16a34a;
-  color: #f0fdf4;
+  background: var(--md-sys-color-primary);
+  color: var(--md-sys-color-on-primary);
 }
 
 .ember-btn-danger {

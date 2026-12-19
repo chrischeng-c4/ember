@@ -85,7 +85,7 @@ pub async fn run() -> Result<(), Box<dyn std::error::Error>> {
 
 /// The Weave pages and the assets they link to, without the JSON API.
 pub fn web_app() -> weave::App {
-    crate::app()
+    crate::app().merge(weave_surface::assets_router())
 }
 
 fn init_tracing() {

@@ -1,4 +1,5 @@
 use weave::{View, view};
+use weave_surface::{surface_scripts, surface_styles};
 
 pub fn layout(page: View) -> View {
     view! {
@@ -8,6 +9,8 @@ pub fn layout(page: View) -> View {
                 <meta name="viewport" content="width=device-width, initial-scale=1"/>
                 <link rel="manifest" href="/manifest.json"/>
                 <link rel="icon" href="/icon.svg" type="image/svg+xml"/>
+                {surface_styles("")}
+                <link rel="stylesheet" href="/css/theme.css"/>
                 <link rel="stylesheet" href="/css/base.css"/>
                 <link rel="stylesheet" href="/css/shell.css"/>
                 <link rel="stylesheet" href="/css/auth.css"/>
@@ -20,6 +23,7 @@ pub fn layout(page: View) -> View {
             </head>
             <body>
                 {page}
+                {surface_scripts("")}
                 <script type="module" src="/firebase-bridge.js"></script>
             </body>
         </html>

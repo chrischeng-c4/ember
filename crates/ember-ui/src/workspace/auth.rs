@@ -2,10 +2,16 @@
 
 use ember_domain::ClientConfig;
 use weave::{View, view};
+use weave_surface::{
+    ButtonAction, ButtonAppearance, ButtonOptions, TextFieldKind, TextFieldOptions, WeaveHandler,
+    button, text_field,
+};
 
+use super::icons::{self, logo, outline};
 use super::refresh_all;
 use super::state::WorkspaceState;
 use crate::bridge;
+use crate::reactive::reactive_slot;
 
 pub(super) fn render_auth_gate(state: WorkspaceState) -> View {
     let cfg = state.config.0.get();
@@ -13,132 +19,101 @@ pub(super) fn render_auth_gate(state: WorkspaceState) -> View {
 
     let (email_a, name_a, email_b, name_b) = extract_demo_users(cfg.as_ref());
 
+    let demo_button = move |id: &str, label: &str, email: String, name: String| {
+        button(
+            ButtonOptions::new(
+                id,
+                label,
+                ButtonAction::Command(WeaveHandler::new(move |_| {
+                    sign_in_demo(state, email.clone(), name.clone());
+                })),
+            )
+            .appearance(ButtonAppearance::Tonal),
+        )
+    };
     let emulator_section = if has_emulator {
-        let email_a_clone = email_a.clone();
-        let name_a_clone = name_a.clone();
-        let email_b_clone = email_b.clone();
-        let name_b_clone = name_b.clone();
+        let first = demo_button("ember-demo-a", "Sign in as User A (Owner)", email_a, name_a);
+        let second = demo_button(
+            "ember-demo-b",
+            "Sign in as User B (Partner)",
+            email_b,
+            name_b,
+        );
         view! {
             <div class="ember-auth-divider"><span>"Local Auth Emulator"</span></div>
-            <div class="ember-demo-buttons">
-                <button
-                    type="button"
-                    class="ember-btn ember-btn-ember"
-                    on:click=move |_| {
-                        let email = email_a_clone.clone();
-                        let name = name_a_clone.clone();
-                        sign_in_demo(state, email, name);
-                    }
-                >
-                    "Sign in as User A (Owner)"
-                </button>
-                <button
-                    type="button"
-                    class="ember-btn ember-btn-secondary"
-                    on:click=move |_| {
-                        let email = email_b_clone.clone();
-                        let name = name_b_clone.clone();
-                        sign_in_demo(state, email, name);
-                    }
-                >
-                    "Sign in as User B (Partner)"
-                </button>
-            </div>
+            <div class="ember-auth-actions">{first}{second}</div>
         }
     } else {
         View::Empty
     };
 
+    let google = button(ButtonOptions::new(
+        "ember-google",
+        "Sign in with Google",
+        ButtonAction::Command(WeaveHandler::new(move |_| sign_in_google(state))),
+    ));
+    let name = state.manual_name.0.get_untracked();
+    let name_field = text_field(
+        TextFieldOptions::new("ember-display-name", "display_name", "Display Name")
+            .value(&name)
+            .placeholder("Local Owner")
+            .on_input(WeaveHandler::new(move |ev: weave::Event| {
+                if let Some(v) = ev.target_value() {
+                    state.manual_name.1.set(v);
+                }
+            })),
+    );
+    let with_token = button(
+        ButtonOptions::new(
+            "ember-token-submit",
+            "Continue with Token",
+            ButtonAction::Command(WeaveHandler::new(move |_| submit_manual_token(state))),
+        )
+        .appearance(ButtonAppearance::Outlined),
+    );
+
     view! {
         <section class="ember-auth-gate">
-            <div class="ember-auth-card">
+            <section class="ember-auth-card" aria-label="Sign in">
                 <div class="ember-auth-hero">
-                    <h1>"Ember Hub"</h1>
-                    <p class="ember-muted">
+                    <div class="ember-auth-title">{logo()}<h1>"Ember Hub"</h1></div>
+                    <p>
                         "Private multi-agent collaboration workspace. Sign in with an allowlisted account to access threads, approvals, agents, and shared memories."
                     </p>
                 </div>
 
-                <button
-                    type="button"
-                    class="ember-btn ember-btn-primary ember-btn-block"
-                    on:click=move |_| {
-                        state.clear_error();
-                        bridge::spawn_local(async move {
-                            match bridge::sign_in_google().await {
-                                Ok(user) => {
-                                    state.auth_user.1.set(Some(user));
-                                    refresh_all(state);
-                                }
-                                Err(err) => state.set_error(format!("Google sign-in failed: {err}")),
-                            }
-                        });
-                    }
-                >
-                    "Sign in with Google"
-                </button>
+                <div class="ember-auth-actions">{google}</div>
 
                 {emulator_section}
 
                 <details class="ember-dev-fallback">
-                    <summary>"Manual Token / Dev Fallback"</summary>
+                    <summary>"Manual Token / Dev Fallback"{outline(icons::CHEVRON)}</summary>
                     <div class="ember-form-stack">
-                        <label class="ember-field">
-                            <span>"Display Name"</span>
-                            <input
-                                type="text"
-                                class="ember-input"
-                                placeholder="Local Owner"
-                                value=state.manual_name.0.get_untracked()
-                                on:input=move |ev| {
-                                    if let Some(v) = ev.target_value() {
-                                        state.manual_name.1.set(v);
-                                    }
-                                }
-                            />
-                        </label>
-                        <label class="ember-field">
-                            <span>"Bearer / ID Token"</span>
-                            <input
-                                type="password"
-                                class="ember-input"
-                                placeholder="Paste Firebase ID token or dev token"
-                                on:input=move |ev| {
-                                    if let Some(v) = ev.target_value() {
-                                        state.manual_token.1.set(v);
-                                    }
-                                }
-                            />
-                        </label>
-                        <button
-                            type="button"
-                            class="ember-btn ember-btn-secondary"
-                            on:click=move |_| {
-                                let token = state.manual_token.0.get_untracked();
-                                let name = state.manual_name.0.get_untracked();
-                                if token.trim().is_empty() {
-                                    state.set_error("Enter a bearer token first.");
-                                    return;
-                                }
-                                state.clear_error();
-                                bridge::spawn_local(async move {
-                                    match bridge::set_manual_token(token.trim(), name.trim()).await {
-                                        Ok(user) => {
-                                            state.auth_user.1.set(Some(user));
-                                            refresh_all(state);
-                                        }
-                                        Err(err) => state.set_error(format!("Manual sign-in failed: {err}")),
-                                    }
-                                });
-                            }
-                        >
-                            "Continue with Token"
-                        </button>
+                        {name_field}
+                        <div aria-live="polite">
+                            {reactive_slot("div", "ember-token-field", move || {
+                                render_token_field(state)
+                            })}
+                        </div>
+                        <div class="ember-auth-actions">{with_token}</div>
                     </div>
                 </details>
-            </div>
+            </section>
         </section>
     }
+}
+
+fn sign_in_google(state: WorkspaceState) {
+    state.clear_error();
+    bridge::spawn_local(async move {
+        match bridge::sign_in_google().await {
+            Ok(user) => {
+                state.auth_user.1.set(Some(user));
+                refresh_all(state);
+            }
+            Err(err) => state.set_error(format!("Google sign-in failed: {err}")),
+        }
+    });
 }
 
 fn sign_in_demo(state: WorkspaceState, email: String, display_name: String) {
@@ -177,14 +152,48 @@ fn extract_demo_users(cfg: Option<&ClientConfig>) -> (String, String, String, St
 }
 
 /// Bearer token input with its own error message.
-#[cfg_attr(not(test), expect(dead_code))]
-fn render_token_field(_state: WorkspaceState) -> View {
-    View::Empty
+fn render_token_field(state: WorkspaceState) -> View {
+    let error = state.token_error.0.get();
+    let mut options = TextFieldOptions::new("ember-token", "token", "Bearer / ID Token")
+        .kind(TextFieldKind::Password)
+        .placeholder("Paste Firebase ID token or dev token")
+        .on_input(WeaveHandler::new(move |ev: weave::Event| {
+            if let Some(v) = ev.target_value() {
+                state.manual_token.1.set(v);
+            }
+        }));
+    if let Some(error) = error.as_deref() {
+        options = options.error(error);
+    }
+    text_field(options).unwrap_or(View::Empty)
 }
 
 /// Signs in with the pasted token.
-#[cfg_attr(not(test), expect(dead_code))]
-fn submit_manual_token(_state: WorkspaceState) {}
+fn submit_manual_token(state: WorkspaceState) {
+    let token = state.manual_token.0.get_untracked();
+    let name = state.manual_name.0.get_untracked();
+    if token.trim().is_empty() {
+        state
+            .token_error
+            .1
+            .set(Some("Enter a bearer token first.".to_owned()));
+        return;
+    }
+    // Only clear a shown error: every change redraws the field and empties it.
+    if state.token_error.0.get_untracked().is_some() {
+        state.token_error.1.set(None);
+    }
+    state.clear_error();
+    bridge::spawn_local(async move {
+        match bridge::set_manual_token(token.trim(), name.trim()).await {
+            Ok(user) => {
+                state.auth_user.1.set(Some(user));
+                refresh_all(state);
+            }
+            Err(err) => state.set_error(format!("Manual sign-in failed: {err}")),
+        }
+    });
+}
 
 #[cfg(test)]
 mod tests {

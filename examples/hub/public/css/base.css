@@ -1,35 +1,35 @@
-/* Ember Hub — Dark-First Warm Ember PWA Stylesheet */
+/* Page defaults, and the names the four screens still use for theme roles. */
 
 :root {
-  --bg-base: #0f0c0a;
-  --bg-surface: #181310;
-  --bg-elevated: #211a16;
-  --bg-hover: #2a211c;
-  --border-subtle: #312721;
-  --border-strong: #46372e;
+  --bg-base: var(--md-sys-color-background);
+  --bg-surface: var(--md-sys-color-surface-container-low);
+  --bg-elevated: var(--md-sys-color-surface-container);
+  --bg-hover: var(--md-sys-color-surface-container-high);
+  --border-subtle: var(--md-sys-color-outline-variant);
+  --border-strong: var(--md-sys-color-outline);
 
-  --text-primary: #faf5f0;
-  --text-secondary: #cbbcb0;
-  --text-muted: #8f7e72;
+  --text-primary: var(--md-sys-color-on-surface);
+  --text-secondary: var(--md-sys-color-on-surface-variant);
+  --text-muted: var(--md-sys-color-on-surface-variant);
 
-  --ember-400: #fb923c;
-  --ember-500: #f97316;
-  --ember-600: #ea580c;
+  --ember-400: var(--md-sys-color-primary);
+  --ember-500: var(--md-sys-color-primary);
+  --ember-600: var(--md-sys-color-primary);
   --ember-glow: rgba(249, 115, 22, 0.16);
 
-  --ok-bg: rgba(34, 197, 94, 0.14);
-  --ok-fg: #86efac;
-  --warn-bg: rgba(245, 158, 11, 0.18);
-  --warn-fg: #fcd34d;
-  --danger-bg: rgba(239, 68, 68, 0.16);
-  --danger-fg: #fca5a5;
+  --ok-bg: var(--ember-success-container);
+  --ok-fg: var(--ember-on-success-container);
+  --warn-bg: var(--md-sys-color-primary-container);
+  --warn-fg: var(--md-sys-color-on-primary-container);
+  --danger-bg: var(--md-sys-color-error-container);
+  --danger-fg: var(--md-sys-color-on-error-container);
 
   --radius-sm: 8px;
   --radius-md: 12px;
   --radius-lg: 16px;
   --shadow-card: 0 8px 24px rgba(0, 0, 0, 0.28);
 
-  --font-sans: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, Inter, sans-serif;
+  --font-sans: system-ui, -apple-system, "Segoe UI", Roboto, sans-serif;
   --font-mono: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
 }
 
@@ -44,8 +44,8 @@ body {
   margin: 0;
   padding: 0;
   min-height: 100%;
-  background: radial-gradient(circle at top right, #23160f 0%, var(--bg-base) 52%);
-  color: var(--text-primary);
+  background: var(--md-sys-color-background);
+  color: var(--md-sys-color-on-surface);
   font-family: var(--font-sans);
   font-size: 15px;
   line-height: 1.5;
@@ -54,6 +54,16 @@ body {
 
 h1, h2, h3, p {
   margin: 0;
+}
+
+a:focus-visible,
+button:focus-visible,
+input:not(.sm-text-field__input):focus-visible,
+textarea:not(.sm-text-field__input):focus-visible,
+select:focus-visible,
+summary:focus-visible {
+  outline: 3px solid var(--md-sys-color-primary);
+  outline-offset: 2px;
 }
 
 .ember-shell {

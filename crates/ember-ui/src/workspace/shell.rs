@@ -2,8 +2,16 @@
 
 use ember_domain::{DevicePlatform, RegisterDeviceRequest, Task, TaskStatus, Thread};
 use weave::{View, view};
+use weave_surface::{
+    BannerOptions, BannerSeverity, ButtonAction, ButtonAppearance, ButtonOptions,
+    IconButtonOptions, MaterialSymbol, MenuOptions, MenuPlacement, ProgressIndicatorOptions,
+    WeaveHandler, banner, button, circular_progress,
+    html::{MenuItem, MenuItemAction},
+    icon_button, menu,
+};
 
 use super::agents::render_agents_tab;
+use super::icons::{self, logo, outline};
 use super::memories::render_memories_tab;
 use super::state::{Tab, WorkspaceState};
 use super::tasks::render_tasks_tab;
@@ -19,73 +27,113 @@ pub(super) fn render_header(app_name: String, state: WorkspaceState) -> View {
         None => "Connecting".to_owned(),
     };
 
-    let badge_class = move || match state.config.0.get() {
-        Some(cfg) if cfg.auth_emulator_url.is_some() => "ember-badge ember-badge-emulator",
-        Some(cfg) if !cfg.firebase_project_id.is_empty() => "ember-badge ember-badge-live",
-        _ => "ember-badge ember-badge-local",
-    };
-
     view! {
         <header class="ember-header">
             <div class="ember-brand">
-                <span class="ember-logo" aria-hidden="true">
-                    <svg viewBox="0 0 24 24" width="22" height="22" fill="currentColor">
-                        <path d="M12 2C10.2 5.4 7 7.6 7 12.2C7 15.6 9.3 18.6 12 20C14.7 18.6 17 15.6 17 12.2C17 9.6 15.8 7.5 14.3 5.8C14.1 7.6 13.1 8.8 12.2 9.4C12.8 6.8 12.9 4.4 12 2ZM12 17.6C10.5 16.7 9.5 15 9.5 13.1C9.5 11.7 10.2 10.6 11.2 9.6C11.1 11 11.8 12 12.8 12.6C13.7 13.1 14.5 14 14.5 15.1C14.5 16.4 13.4 17.3 12 17.6Z"/>
-                    </svg>
-                </span>
+                {logo()}
                 <span class="ember-brand-name">{app_name}</span>
-                <span class=badge_class>{badge_text}</span>
+                <span class="ember-badge">{badge_text}</span>
             </div>
             {reactive_slot("div", "ember-header-actions", move || {
-                match state.auth_user.0.get() {
-                    Some(user) => {
-                        let push_label = if state.push_enabled.0.get() {
-                            "Push Active"
-                        } else {
-                            "Enable Push"
-                        };
-                        let push_cls = if state.push_enabled.0.get() {
-                            "ember-btn ember-btn-ghost ember-btn-active"
-                        } else {
-                            "ember-btn ember-btn-ghost"
-                        };
-                        let label = user.label().to_owned();
-                        let email = user.email.clone();
-                        view! {
-                            <button
-                                type="button"
-                                class=push_cls
-                                on:click=move |_| trigger_enable_push(state)
-                            >
-                                {push_label}
-                            </button>
-                            <div class="ember-user-pill">
-                                <span class="ember-user-name">{label}</span>
-                                <span class="ember-user-email">{email}</span>
-                            </div>
-                            <button
-                                type="button"
-                                class="ember-btn ember-btn-secondary"
-                                on:click=move |_| {
-                                    bridge::spawn_local(async move {
-                                        if let Err(err) = bridge::sign_out().await {
-                                            state.set_error(format!("Sign out failed: {err}"));
-                                        } else {
-                                            state.auth_user.1.set(None);
-                                            state.set_notice("Signed out.");
-                                        }
-                                    });
-                                }
-                            >
-                                "Sign Out"
-                            </button>
-                        }
-                    }
-                    None => View::Empty,
-                }
+                render_header_actions(state)
             })}
         </header>
     }
+}
+
+/// Push, account and sign-out controls (desktop row and phone menu).
+fn render_header_actions(state: WorkspaceState) -> View {
+    let Some(user) = state.auth_user.0.get() else {
+        return View::Empty;
+    };
+    let push_label = if state.push_enabled.0.get() {
+        "Push Active"
+    } else {
+        "Enable Push"
+    };
+    let name = user.label().to_owned();
+    let email = user.email.clone();
+
+    let push = button(
+        ButtonOptions::new(
+            "ember-push",
+            push_label,
+            ButtonAction::Command(WeaveHandler::new(move |_| trigger_enable_push(state))),
+        )
+        .appearance(ButtonAppearance::Tonal)
+        .leading_icon(MaterialSymbol::Notifications),
+    );
+    let out = button(
+        ButtonOptions::new(
+            "ember-sign-out",
+            "Sign Out",
+            ButtonAction::Command(WeaveHandler::new(move |_| sign_out(state))),
+        )
+        .appearance(ButtonAppearance::Text)
+        .leading_icon(MaterialSymbol::Logout),
+    );
+    let trigger = icon_button(IconButtonOptions::new(
+        "ember-account-button",
+        "Account and settings",
+        MaterialSymbol::MoreVert,
+        ButtonAction::Command(WeaveHandler::noop()),
+    ));
+    let account = trigger.and_then(|trigger| {
+        // The name and email are disabled items, so keyboard focus skips them.
+        menu(
+            MenuOptions::new("ember-account", trigger)
+                .label("Account")
+                .placement(MenuPlacement::BottomEnd)
+                .item(
+                    MenuItem::new(&name, MenuItemAction::Command(WeaveHandler::noop()))
+                        .disabled(true),
+                )
+                .item(
+                    MenuItem::new(&email, MenuItemAction::Command(WeaveHandler::noop()))
+                        .disabled(true),
+                )
+                .divider()
+                .item(
+                    MenuItem::new(
+                        push_label,
+                        MenuItemAction::Command(WeaveHandler::new(move |_| {
+                            trigger_enable_push(state);
+                        })),
+                    )
+                    .leading_icon(MaterialSymbol::Notifications),
+                )
+                .item(
+                    MenuItem::new(
+                        "Sign Out",
+                        MenuItemAction::Command(WeaveHandler::new(move |_| sign_out(state))),
+                    )
+                    .leading_icon(MaterialSymbol::Logout),
+                ),
+        )
+    });
+
+    view! {
+        <div class="ember-actions-wide">
+            {push}
+            <div class="ember-user-pill">
+                <span class="ember-user-name">{name.clone()}</span>
+                <span class="ember-user-email">{email.clone()}</span>
+            </div>
+            {out}
+        </div>
+        <div class="ember-actions-phone">{account}</div>
+    }
+}
+
+fn sign_out(state: WorkspaceState) {
+    bridge::spawn_local(async move {
+        if let Err(err) = bridge::sign_out().await {
+            state.set_error(format!("Sign out failed: {err}"));
+        } else {
+            state.auth_user.1.set(None);
+            state.set_notice("Signed out.");
+        }
+    });
 }
 
 fn trigger_enable_push(state: WorkspaceState) {
@@ -118,34 +166,49 @@ fn trigger_enable_push(state: WorkspaceState) {
 pub(super) fn render_banners(state: WorkspaceState) -> View {
     let mut nodes: Vec<View> = Vec::new();
     if let Some(err) = state.error_banner.0.get() {
-        nodes.push(view! {
-            <div class="ember-banner ember-banner-error" role="alert">
-                <span>{err}</span>
-                <button
-                    type="button"
-                    class="ember-banner-close"
-                    on:click=move |_| state.clear_error()
-                >
-                    "Dismiss"
-                </button>
-            </div>
-        });
+        nodes.extend(dismissible(
+            "ember-error",
+            &err,
+            BannerSeverity::Error,
+            move || state.clear_error(),
+        ));
     }
     if let Some(msg) = state.notice_banner.0.get() {
-        nodes.push(view! {
-            <div class="ember-banner ember-banner-notice" role="status">
-                <span>{msg}</span>
-                <button
-                    type="button"
-                    class="ember-banner-close"
-                    on:click=move |_| state.notice_banner.1.set(None)
-                >
-                    "Dismiss"
-                </button>
-            </div>
-        });
+        nodes.extend(dismissible(
+            "ember-notice",
+            &msg,
+            BannerSeverity::Success,
+            move || state.notice_banner.1.set(None),
+        ));
     }
     View::Fragment(nodes)
+}
+
+fn dismissible(
+    id: &str,
+    message: &str,
+    severity: BannerSeverity,
+    on_dismiss: impl Fn() + 'static,
+) -> Option<View> {
+    let role = if severity == BannerSeverity::Error {
+        "alert"
+    } else {
+        "status"
+    };
+    let dismiss = button(
+        ButtonOptions::new(
+            &format!("{id}-dismiss"),
+            "Dismiss",
+            ButtonAction::Command(WeaveHandler::new(move |_| on_dismiss())),
+        )
+        .appearance(ButtonAppearance::Text),
+    )?;
+    banner(
+        BannerOptions::new(id, message)
+            .severity(severity)
+            .role(role)
+            .action(dismiss),
+    )
 }
 
 pub(super) fn render_authenticated_layout(state: WorkspaceState) -> View {
@@ -167,41 +230,49 @@ pub(super) fn render_authenticated_layout(state: WorkspaceState) -> View {
 }
 
 fn render_nav(state: WorkspaceState) -> View {
-    let nav_btn = move |tab: Tab, label: &'static str, badge_fn: fn(WorkspaceState) -> usize| {
-        let cls = move || {
+    let nav_btn = move |tab: Tab,
+                        label: &'static str,
+                        icon: &'static str,
+                        badge_fn: fn(WorkspaceState) -> usize| {
+        let current = move || {
             if state.active_tab.0.get() == tab {
-                "ember-nav-item ember-nav-active"
+                "page"
             } else {
-                "ember-nav-item"
+                "false"
             }
         };
-        let badge_text = move || {
-            let count = badge_fn(state);
-            if count > 0 {
-                count.to_string()
-            } else {
-                String::new()
-            }
+        let badge_text = move || match badge_fn(state) {
+            0 => String::new(),
+            count => count.to_string(),
         };
-        let has_badge = move || badge_fn(state) > 0;
+        let badge_label = move || format!("{} need attention", badge_fn(state));
         view! {
             <button
                 type="button"
-                class=cls
+                class="ember-nav-item"
+                aria-current=current
                 on:click=move |_| state.active_tab.1.set(tab)
             >
+                <span class="ember-nav-indicator">
+                    {outline(icon)}
+                    <span
+                        class="ember-nav-badge"
+                        role="img"
+                        aria-label=badge_label
+                        hidden=move || badge_fn(state) == 0
+                    >{badge_text}</span>
+                </span>
                 <span class="ember-nav-label">{label}</span>
-                <span class="ember-nav-badge" hidden=move || !has_badge()>{badge_text}</span>
             </button>
         }
     };
 
     view! {
         <nav class="ember-nav" aria-label="Workspace navigation">
-            {nav_btn(Tab::Threads, "Threads", unread_threads_count)}
-            {nav_btn(Tab::Tasks, "Tasks", pending_approvals_count)}
-            {nav_btn(Tab::Agents, "Agents", |_| 0)}
-            {nav_btn(Tab::Memories, "Memories", |_| 0)}
+            {nav_btn(Tab::Threads, "Threads", icons::THREADS, unread_threads_count)}
+            {nav_btn(Tab::Tasks, "Tasks", icons::TASKS, pending_approvals_count)}
+            {nav_btn(Tab::Agents, "Agents", icons::AGENTS, |_| 0)}
+            {nav_btn(Tab::Memories, "Memories", icons::MEMORIES, |_| 0)}
         </nav>
     }
 }
@@ -240,16 +311,18 @@ pub fn count_pending_approvals(tasks: &[Task]) -> usize {
         .count()
 }
 
-/// Push, account and sign-out controls (desktop row and phone menu).
-#[cfg_attr(not(test), expect(dead_code))]
-fn render_header_actions(_state: WorkspaceState) -> View {
-    View::Empty
-}
-
 /// Spinner shown until the Firebase configuration is loaded.
-#[cfg_attr(not(test), expect(dead_code))]
 pub(super) fn render_loading() -> View {
-    View::Empty
+    let spinner = circular_progress(ProgressIndicatorOptions::circular(
+        "ember-connecting",
+        "Connecting to Ember Hub",
+    ));
+    view! {
+        <div class="ember-loading-card">
+            {spinner}
+            <p>"Connecting to Ember Hub..."</p>
+        </div>
+    }
 }
 
 #[cfg(test)]

@@ -4,6 +4,7 @@
 
 mod agents;
 mod auth;
+mod icons;
 mod memories;
 mod shared;
 mod shell;
@@ -13,7 +14,7 @@ mod tasks;
 mod test_support;
 mod threads;
 
-use weave::{View, el, view};
+use weave::{View, el};
 
 use crate::bridge;
 use crate::reactive::reactive_slot;
@@ -25,7 +26,7 @@ pub use state::{MemoryScopeFilter, Tab, TaskFilter};
 use agents::load_agents;
 use auth::render_auth_gate;
 use memories::load_memories;
-use shell::{render_authenticated_layout, render_banners, render_header};
+use shell::{render_authenticated_layout, render_banners, render_header, render_loading};
 use state::WorkspaceState;
 use tasks::load_tasks;
 use threads::{load_messages, load_threads};
@@ -48,12 +49,7 @@ pub fn workspace_view(app_name: String) -> View {
         }))
         .child(reactive_slot("div", "ember-body", move || {
             if !state.auth_ready.0.get() {
-                return view! {
-                    <div class="ember-loading-card">
-                        <div class="ember-spinner"></div>
-                        <p>"Connecting to Ember Hub..."</p>
-                    </div>
-                };
+                return render_loading();
             }
             if state.auth_user.0.get().is_none() {
                 render_auth_gate(state)
