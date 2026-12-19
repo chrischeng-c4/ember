@@ -1,6 +1,8 @@
 //! Composer rules with no DOM: staged attachments, the `@` list and the send gate.
 
-use ember_domain::{AgentProfile, AttachmentRef};
+use ember_domain::{AgentProfile, AgentStatus, AttachmentRef};
+
+use super::shared::format_bytes;
 
 /// The API's upload limit (`MAX_ARTIFACT_BODY_BYTES`).
 pub(super) const MAX_UPLOAD_BYTES: u64 = 25 * 1024 * 1024;
@@ -40,81 +42,154 @@ pub(super) enum MentionKey {
 }
 
 /// The status a file starts with. Too large a file never starts.
-pub(super) fn initial_status(_size_bytes: u64) -> UploadStatus {
-    UploadStatus::Uploading(0)
+pub(super) fn initial_status(size_bytes: u64) -> UploadStatus {
+    if size_bytes > MAX_UPLOAD_BYTES {
+        let limit = format_bytes(MAX_UPLOAD_BYTES);
+        UploadStatus::Failed(format!("Larger than the {limit} limit."))
+    } else {
+        UploadStatus::Uploading(0)
+    }
 }
 
 /// Whether a failed file is worth sending again.
-pub(super) fn can_retry(_item: &Staged) -> bool {
-    false
+pub(super) fn can_retry(item: &Staged) -> bool {
+    matches!(item.status, UploadStatus::Failed(_)) && item.size_bytes <= MAX_UPLOAD_BYTES
 }
 
 /// The `x-filename` value: a header carries bytes, so each UTF-8 byte becomes one char.
 pub(super) fn filename_header(name: &str) -> String {
-    name.to_owned()
+    name.chars()
+        .filter(|c| !c.is_control())
+        .collect::<String>()
+        .bytes()
+        .map(char::from)
+        .collect()
 }
 
 /// Why the message cannot be sent yet.
-pub(super) fn send_blocker(
-    _text: &str,
-    _staged: &[Staged],
-    _as_task: bool,
-) -> Option<&'static str> {
-    None
+pub(super) fn send_blocker(text: &str, staged: &[Staged], as_task: bool) -> Option<&'static str> {
+    let has = |wanted: fn(&UploadStatus) -> bool| staged.iter().any(|s| wanted(&s.status));
+    if has(|s| matches!(s, UploadStatus::Uploading(_))) {
+        return Some("Waiting for the upload to finish.");
+    }
+    if has(|s| matches!(s, UploadStatus::Failed(_))) {
+        return Some("Retry or remove the file that failed.");
+    }
+    if !text.trim().is_empty() {
+        None
+    } else if staged.is_empty() {
+        Some("Message cannot be empty.")
+    } else if as_task {
+        Some("Write what the task should do.")
+    } else {
+        None
+    }
 }
 
 /// The attachments the message carries.
-pub(super) fn attachments_of(_staged: &[Staged]) -> Vec<AttachmentRef> {
-    Vec::new()
+pub(super) fn attachments_of(staged: &[Staged]) -> Vec<AttachmentRef> {
+    staged
+        .iter()
+        .filter_map(|s| match &s.status {
+            UploadStatus::Done(att) => Some(att.clone()),
+            _ => None,
+        })
+        .collect()
 }
 
 /// The text to keep after `sent` was posted while the field stayed editable.
-pub(super) fn text_after_send(current: &str, _sent: &str) -> String {
-    current.to_owned()
+pub(super) fn text_after_send(current: &str, sent: &str) -> String {
+    current.strip_prefix(sent).unwrap_or(current).to_owned()
 }
 
 /// A task title from the first line, at most 80 characters.
 pub(super) fn task_title(content: &str) -> Option<String> {
-    content.lines().next().map(|l| l.trim().to_owned())
+    let line = content.lines().next()?.trim();
+    Some(if line.chars().count() > 80 {
+        let head: String = line.chars().take(77).collect();
+        format!("{head}...")
+    } else {
+        line.to_owned()
+    })
 }
 
 /// Byte offset of a UTF-16 offset, as `selectionStart` reports it.
-pub(super) fn byte_offset(_text: &str, _utf16: usize) -> usize {
-    0
+pub(super) fn byte_offset(text: &str, utf16: usize) -> usize {
+    let mut units = 0;
+    for (byte, c) in text.char_indices() {
+        if units >= utf16 {
+            return byte;
+        }
+        units += c.len_utf16();
+    }
+    text.len()
 }
 
 /// The `@word` that ends at the caret, if there is one.
-pub(super) fn mention_query(_text: &str, _caret: usize) -> Option<MentionQuery> {
-    None
+pub(super) fn mention_query(text: &str, caret: usize) -> Option<MentionQuery> {
+    let head = text.get(..caret)?;
+    let start = head.rfind('@')?;
+    let query = &head[start + 1..];
+    // The same characters the server treats as part of an email address.
+    let in_email = head[..start]
+        .chars()
+        .next_back()
+        .is_some_and(|c| c.is_ascii_alphanumeric() || "_-.+".contains(c));
+    if in_email || query.chars().any(char::is_whitespace) || query.chars().count() > 32 {
+        return None;
+    }
+    Some(MentionQuery {
+        start,
+        end: caret,
+        query: query.to_owned(),
+    })
 }
 
 /// Active agents whose slug or name matches.
-pub(super) fn mention_matches(_agents: &[AgentProfile], _query: &str) -> Vec<AgentProfile> {
-    Vec::new()
+pub(super) fn mention_matches(agents: &[AgentProfile], query: &str) -> Vec<AgentProfile> {
+    let query = query.to_lowercase();
+    agents
+        .iter()
+        .filter(|a| a.status == AgentStatus::Active)
+        .filter(|a| a.slug.starts_with(&query) || a.name.to_lowercase().contains(&query))
+        .cloned()
+        .collect()
 }
 
 /// Replaces the query with `@slug `; returns the text and the new caret byte offset.
-pub(super) fn insert_mention(text: &str, _query: &MentionQuery, _slug: &str) -> (String, usize) {
-    (text.to_owned(), 0)
+pub(super) fn insert_mention(text: &str, query: &MentionQuery, slug: &str) -> (String, usize) {
+    let mut out = format!("{}@{slug} ", &text[..query.start]);
+    let caret = out.len();
+    let rest = &text[query.end..];
+    out.push_str(rest.strip_prefix(' ').unwrap_or(rest));
+    (out, caret)
 }
 
 /// What a key does while the `@` list shows `count` agents.
 pub(super) fn mention_key(
-    _key: &str,
-    _composing: bool,
-    _key_code: u32,
-    _count: usize,
-    _active: usize,
+    key: &str,
+    composing: bool,
+    key_code: u32,
+    count: usize,
+    active: usize,
 ) -> MentionKey {
-    MentionKey::Ignore
+    // 229: the key belongs to the input method (Safari ends composition first).
+    if composing || key_code == 229 || count == 0 {
+        return MentionKey::Ignore;
+    }
+    match key {
+        "ArrowDown" => MentionKey::Move((active + 1) % count),
+        "ArrowUp" => MentionKey::Move((active + count - 1) % count),
+        "Enter" | "Tab" => MentionKey::Select(active.min(count - 1)),
+        "Escape" => MentionKey::Close,
+        _ => MentionKey::Ignore,
+    }
 }
 
 #[cfg(test)]
 mod tests {
-    use chrono::Utc;
-    use ember_domain::AgentStatus;
-
     use super::*;
+    use chrono::Utc;
 
     fn agent(slug: &str, name: &str, status: AgentStatus) -> AgentProfile {
         AgentProfile {
@@ -178,7 +253,7 @@ mod tests {
         let busy = staged(UploadStatus::Uploading(60));
         let failed = staged(UploadStatus::Failed("network".into()));
         assert_eq!(send_blocker("hi", &[], false), None);
-        assert_eq!(send_blocker("  ", &[done.clone()], false), None);
+        assert_eq!(send_blocker("  ", std::slice::from_ref(&done), false), None);
         assert_eq!(
             send_blocker("  ", &[], false),
             Some("Message cannot be empty.")

@@ -1,16 +1,31 @@
 //! Threads screen: thread list, messages and composer.
 
 use ember_domain::{
-    AgentProfile, AgentStatus, CreateThreadRequest, DispatchTaskOptions, Message, MessageRole,
-    PostMessageRequest, Thread, clamp_max_steps,
+    AgentProfile, AgentStatus, AttachmentRef, CreateThreadRequest, DispatchTaskOptions, Message,
+    MessageRole, PostMessageRequest, Thread, clamp_max_steps,
 };
 use weave::{View, view};
+use weave_surface::{
+    ButtonAction, ButtonAppearance, ButtonOptions, CheckboxOptions, MaterialSymbol,
+    ProgressIndicatorOptions, SelectOptions, TextFieldKind, TextFieldOptions, WeaveHandler, button,
+    checkbox, circular_progress, linear_progress, select, text_field,
+};
 
+use super::composer::{
+    self, MentionKey, MentionQuery, Staged, UploadStatus, attachments_of, byte_offset,
+    mention_matches,
+};
+use super::icons::{self, outline};
 use super::shared::{format_bytes, format_timestamp, render_attachment_button};
 use super::state::{Tab, WorkspaceState};
 use super::tasks::load_tasks;
 use crate::bridge;
 use crate::reactive::reactive_slot;
+
+const COMPOSER_ID: &str = "ember-composer";
+const FILE_INPUT_ID: &str = "ember-file-input";
+const BACK_ID: &str = "ember-back";
+const MENTION_LIST_ID: &str = "ember-mention-list";
 
 pub(super) fn load_threads(state: WorkspaceState) {
     bridge::spawn_local(async move {
@@ -28,15 +43,32 @@ pub(super) fn load_threads(state: WorkspaceState) {
             }
             Err(err) => state.set_error(format!("Failed to load threads: {err}")),
         }
+        if !state.threads_loaded.0.get_untracked() {
+            state.threads_loaded.1.set(true);
+        }
     });
 }
 
 pub(super) fn load_messages(state: WorkspaceState, thread_id: String) {
     bridge::spawn_local(async move {
         let path = format!("/api/v1/threads/{thread_id}/messages");
-        match bridge::api_get::<Vec<Message>>(&path).await {
+        let reply = bridge::api_get::<Vec<Message>>(&path).await;
+        // A slow reply must not replace the thread the user has moved to.
+        if state.selected_thread_id.0.get_untracked().as_ref() != Some(&thread_id) {
+            return;
+        }
+        let shown = state.messages_for.0.get_untracked().as_ref() == Some(&thread_id);
+        match reply {
             Ok(list) => state.messages.1.set(list),
-            Err(err) => state.set_error(format!("Failed to load messages: {err}")),
+            Err(err) => {
+                if !shown {
+                    state.messages.1.set(Vec::new());
+                }
+                state.set_error(format!("Failed to load messages: {err}"));
+            }
+        }
+        if !shown {
+            state.messages_for.1.set(Some(thread_id));
         }
     });
 }
@@ -50,55 +82,97 @@ fn mark_thread_read(state: WorkspaceState, thread_id: String) {
     });
 }
 
-pub(super) fn render_threads_tab(state: WorkspaceState) -> View {
+fn open_thread(state: WorkspaceState, thread_id: String) {
+    state.selected_thread_id.1.set(Some(thread_id.clone()));
+    state.conversation_open.1.set(true);
+    // Phones hide the list, so move the focus along; hidden on desktop.
+    bridge::focus(BACK_ID);
+    load_messages(state, thread_id.clone());
+    mark_thread_read(state, thread_id);
+}
+
+fn close_conversation(state: WorkspaceState) {
+    state.conversation_open.1.set(false);
+    if let Some(tid) = state.selected_thread_id.0.get_untracked() {
+        bridge::focus(&format!("ember-thread-{tid}"));
+    }
+}
+
+/// Forgets the draft when the user signs out.
+pub(super) fn reset_composer(state: WorkspaceState) {
+    for item in state.staged.0.get_untracked() {
+        bridge::drop_file(item.key);
+    }
+    state.staged.1.set(Vec::new());
+    state.composer_text.1.set(String::new());
+    state.conversation_open.1.set(false);
+    state.messages_for.1.set(None);
+    state.threads_loaded.1.set(false);
+}
+
+fn icon_only(
+    id: &'static str,
+    class: &'static str,
+    label: &'static str,
+    icon: &'static str,
+    on_click: impl Fn() + 'static,
+) -> View {
     view! {
-        <div class="ember-threads-layout">
-            <aside class="ember-thread-sidebar">
+        <button type="button" id=id class=class aria-label=label title=label on:click=move |_| on_click()>
+            {outline(icon)}
+        </button>
+    }
+}
+
+pub(super) fn render_threads_tab(state: WorkspaceState) -> View {
+    let layout = move || {
+        if state.conversation_open.0.get() {
+            "ember-threads-layout ember-conversation-open"
+        } else {
+            "ember-threads-layout"
+        }
+    };
+    let title = state.new_thread_title;
+    view! {
+        <div class=layout>
+            <aside class="ember-thread-sidebar" aria-label="Thread list">
                 <div class="ember-panel-header">
                     <h2>"Threads"</h2>
-                    <button
-                        type="button"
-                        class="ember-btn ember-btn-ghost ember-btn-sm"
-                        on:click=move |_| load_threads(state)
-                    >
-                        "Refresh"
-                    </button>
+                    {icon_only("ember-refresh", "ember-icon-btn", "Refresh threads", icons::REFRESH, move || {
+                        state.threads_loaded.1.set(false);
+                        load_threads(state);
+                    })}
                 </div>
 
                 {reactive_slot("div", "ember-new-thread-wrap", move || {
                     let _nonce = state.new_thread_nonce.0.get();
-                    view! {
-                        <div class="ember-new-thread-form">
-                            <input
-                                type="text"
-                                class="ember-input"
-                                placeholder="New thread title..."
-                                on:input=move |ev| {
-                                    if let Some(v) = ev.target_value() {
-                                        state.new_thread_title.1.set(v);
-                                    }
+                    let value = title.0.get_untracked();
+                    let field = text_field(
+                        TextFieldOptions::new("ember-new-thread", "title", "New thread")
+                            .value(&value)
+                            .placeholder("New thread title...")
+                            .on_input(WeaveHandler::new(move |ev: weave::Event| {
+                                if let Some(v) = ev.target_value() {
+                                    title.1.set(v);
                                 }
-                            />
-                            <button
-                                type="button"
-                                class="ember-btn ember-btn-primary ember-btn-sm"
-                                on:click=move |_| create_thread(state)
-                            >
-                                "New"
-                            </button>
-                        </div>
-                    }
+                            })),
+                    );
+                    let new = button(
+                        ButtonOptions::new(
+                            "ember-new-thread-button",
+                            "New",
+                            ButtonAction::Command(WeaveHandler::new(move |_| create_thread(state))),
+                        )
+                        .leading_icon(MaterialSymbol::Add),
+                    );
+                    view! { <div class="ember-new-thread-form">{field}{new}</div> }
                 })}
 
-                {reactive_slot("div", "ember-thread-list", move || {
-                    render_thread_list(state)
-                })}
+                {reactive_slot("div", "ember-thread-list", move || render_thread_list(state))}
             </aside>
 
-            <section class="ember-thread-stage">
-                {reactive_slot("div", "ember-thread-stage-inner", move || {
-                    render_active_thread(state)
-                })}
+            <section class="ember-thread-stage" aria-label="Conversation">
+                {reactive_slot("div", "ember-thread-stage-inner", move || render_active_thread(state))}
             </section>
         </div>
     }
@@ -119,47 +193,77 @@ fn create_thread(state: WorkspaceState) {
         };
         match bridge::api_post::<_, Thread>("/api/v1/threads", &req).await {
             Ok(thread) => {
-                let tid = thread.id.clone();
                 state.new_thread_title.1.set(String::new());
                 state.new_thread_nonce.1.update(|n| *n += 1);
-                state.selected_thread_id.1.set(Some(tid.clone()));
                 load_threads(state);
-                load_messages(state, tid);
+                open_thread(state, thread.id);
             }
             Err(err) => state.set_error(format!("Create thread failed: {err}")),
         }
     });
 }
 
+fn skeleton(label: &'static str) -> View {
+    let rows: Vec<View> = (0..3)
+        .map(|_| {
+            view! {
+                <div class="ember-skeleton" aria-hidden="true">
+                    <span></span><span></span><span></span>
+                </div>
+            }
+        })
+        .collect();
+    view! {
+        <div class="ember-skeleton-list" role="status" aria-label=label>{rows}</div>
+    }
+}
+
+fn empty_state(icon: &'static str, title: Option<&'static str>, text: &'static str) -> View {
+    let title = title.map_or(View::Empty, |t| view! { <h3>{t}</h3> });
+    view! {
+        <div class="ember-thread-empty">
+            <span class="ember-empty-icon">{outline(icon)}</span>
+            {title}
+            <p>{text}</p>
+        </div>
+    }
+}
+
 fn render_thread_list(state: WorkspaceState) -> View {
+    bridge::keep_focus();
+    if !state.threads_loaded.0.get() {
+        return skeleton("Loading threads");
+    }
     let threads = state.threads.0.get();
-    let selected = state.selected_thread_id.0.get();
-    let uid = state
-        .auth_user
-        .0
-        .with(|u| u.as_ref().map(|x| x.uid.clone()))
-        .unwrap_or_default();
+    let uid = current_uid(state);
 
     if threads.is_empty() {
-        return view! {
-            <div class="ember-empty-state">
-                <p>"No threads yet. Create one to start collaborating with agents."</p>
-            </div>
-        };
+        return empty_state(
+            icons::THREADS,
+            None,
+            "No threads yet. Create one to start collaborating with agents.",
+        );
     }
 
     let items: Vec<View> = threads
         .into_iter()
         .map(|thread| {
-            let is_selected = selected.as_deref() == Some(thread.id.as_str());
             let is_unread = thread.unread_by.get(&uid).copied().unwrap_or(false);
-            let cls = if is_selected {
-                "ember-thread-item ember-thread-selected"
+            let cls = if is_unread {
+                "ember-thread-item ember-thread-unread"
             } else {
                 "ember-thread-item"
             };
             let tid = thread.id.clone();
-            let title = thread.title.clone();
+            let current_id = thread.id.clone();
+            let current = move || {
+                if state.selected_thread_id.0.get().as_ref() == Some(&current_id) {
+                    "true"
+                } else {
+                    "false"
+                }
+            };
+            let element_id = format!("ember-thread-{}", thread.id);
             let preview = thread
                 .last_message_preview
                 .clone()
@@ -169,23 +273,20 @@ fn render_thread_list(state: WorkspaceState) -> View {
             view! {
                 <button
                     type="button"
+                    id=element_id
                     class=cls
-                    on:click=move |_| {
-                        let id = tid.clone();
-                        state.selected_thread_id.1.set(Some(id.clone()));
-                        load_messages(state, id.clone());
-                        mark_thread_read(state, id);
-                    }
+                    aria-current=current
+                    on:click=move |_| open_thread(state, tid.clone())
                 >
-                    <div class="ember-thread-item-top">
-                        <span class="ember-thread-title">{title}</span>
+                    <span class="ember-thread-item-top">
+                        <span class="ember-thread-title">{thread.title}</span>
                         {if is_unread {
-                            view! { <span class="ember-unread-dot" aria-label="Unread"></span> }
+                            view! { <span class="ember-unread-dot" role="img" aria-label="Unread"></span> }
                         } else {
                             View::Empty
                         }}
-                    </div>
-                    <p class="ember-thread-preview">{preview}</p>
+                    </span>
+                    <span class="ember-thread-preview">{preview}</span>
                     <span class="ember-timestamp">{time_str}</span>
                 </button>
             }
@@ -195,183 +296,267 @@ fn render_thread_list(state: WorkspaceState) -> View {
     View::Fragment(items)
 }
 
+fn current_uid(state: WorkspaceState) -> String {
+    state
+        .auth_user
+        .0
+        .with(|u| u.as_ref().map(|x| x.uid.clone()))
+        .unwrap_or_default()
+}
+
 fn render_active_thread(state: WorkspaceState) -> View {
     let Some(thread_id) = state.selected_thread_id.0.get() else {
-        return view! {
-            <div class="ember-empty-stage">
-                <h3>"Select a thread"</h3>
-                <p class="ember-muted">"Choose an existing thread or create a new one from the sidebar."</p>
-            </div>
-        };
+        return empty_state(
+            icons::THREADS,
+            Some("Select a thread"),
+            "Choose an existing thread or create a new one from the sidebar.",
+        );
     };
 
-    let thread_title = state
-        .threads
-        .0
-        .with(|list| {
-            list.iter()
-                .find(|t| t.id == thread_id)
-                .map(|t| t.title.clone())
-        })
-        .unwrap_or_else(|| thread_id.clone());
-
-    let refresh_tid = thread_id.clone();
-    let send_tid = thread_id.clone();
+    let title_id = thread_id.clone();
+    let reload_id = thread_id.clone();
 
     view! {
         <div class="ember-stage-header">
-            <div>
-                <h2>{thread_title}</h2>
+            {icon_only(BACK_ID, "ember-icon-btn ember-back", "Back to threads", icons::BACK, move || {
+                close_conversation(state);
+            })}
+            <div class="ember-stage-title">
+                {reactive_slot("h2", "ember-stage-name", move || {
+                    let title = state.threads.0.with(|list| {
+                        list.iter().find(|t| t.id == title_id).map(|t| t.title.clone())
+                    });
+                    let title = title.unwrap_or_else(|| title_id.clone());
+                    view! { <span>{title}</span> }
+                })}
                 <span class="ember-mono ember-muted">{thread_id.clone()}</span>
             </div>
             <button
                 type="button"
-                class="ember-btn ember-btn-ghost ember-btn-sm"
-                on:click=move |_| load_messages(state, refresh_tid.clone())
+                class="ember-reload"
+                aria-label="Reload messages"
+                on:click=move |_| {
+                    state.messages_for.1.set(None);
+                    load_messages(state, reload_id.clone());
+                }
             >
-                "Reload Messages"
+                {outline(icons::REFRESH)}
+                <span>"Reload Messages"</span>
             </button>
         </div>
 
-        {reactive_slot("div", "ember-message-stream", move || {
-            render_message_stream(state)
-        })}
+        <div class="ember-message-stream">
+            {reactive_slot("div", "ember-message-list", move || render_message_stream(state))}
+        </div>
 
+        {render_composer(state)}
+    }
+}
+
+fn render_message_stream(state: WorkspaceState) -> View {
+    let selected = state.selected_thread_id.0.get();
+    if state.messages_for.0.get() != selected {
+        return skeleton("Loading messages");
+    }
+    let messages = state.messages.0.get();
+    if messages.is_empty() {
+        return empty_state(
+            icons::THREADS,
+            None,
+            "No messages in this thread yet. Say hello or @mention an agent below.",
+        );
+    }
+    let uid = current_uid(state);
+    let items: Vec<View> = messages
+        .into_iter()
+        .map(|msg| render_message(state, msg, &uid))
+        .collect();
+    View::Fragment(items)
+}
+
+fn render_message(state: WorkspaceState, msg: Message, uid: &str) -> View {
+    let ts = format_timestamp(msg.created_at);
+    let agent_task = msg.role != MessageRole::Human;
+    let task_badge = msg.task_id.as_ref().map_or(View::Empty, |tid| {
+        let label = format!("Task {tid}");
+        let cls = if agent_task {
+            "ember-task-chip ember-task-chip-agent"
+        } else {
+            "ember-task-chip"
+        };
+        view! {
+            <button type="button" class=cls on:click=move |_| state.active_tab.1.set(Tab::Tasks)>
+                {label}
+            </button>
+        }
+    });
+    let attachments = if msg.attachments.is_empty() {
+        View::Empty
+    } else {
+        let links: Vec<View> = msg
+            .attachments
+            .iter()
+            .map(|att| {
+                let label = format!("{} ({})", att.filename, format_bytes(att.size_bytes));
+                render_attachment_button(
+                    state,
+                    att.artifact_id.clone(),
+                    att.filename.clone(),
+                    label,
+                )
+            })
+            .collect();
+        view! { <div class="ember-attachments">{links}</div> }
+    };
+
+    if msg.role == MessageRole::System {
+        return view! {
+            <div class="ember-msg-system" title=ts>
+                <span>{msg.content}</span>
+                {task_badge}
+                {attachments}
+            </div>
+        };
+    }
+
+    let (role_label, role_cls) = if msg.role == MessageRole::Agent {
+        ("Agent", "ember-msg ember-msg-agent")
+    } else if msg.author_id == uid {
+        ("Human", "ember-msg ember-msg-human ember-msg-mine")
+    } else {
+        ("Human", "ember-msg ember-msg-human")
+    };
+    let mentions: Vec<View> = msg
+        .mentions
+        .iter()
+        .map(|m| {
+            let text = format!("@{m}");
+            view! { <span class="ember-mention">{text}</span> }
+        })
+        .collect();
+    let mentions = if mentions.is_empty() {
+        View::Empty
+    } else {
+        view! { <div class="ember-msg-mentions">{mentions}</div> }
+    };
+
+    view! {
+        <article class=role_cls>
+            <div class="ember-msg-meta">
+                <span class="ember-msg-author">{msg.author_name}</span>
+                <span class="ember-role">{role_label}</span>
+                {task_badge}
+                <span class="ember-timestamp">{ts}</span>
+            </div>
+            <div class="ember-bubble">
+                <div class="ember-msg-body">{msg.content}</div>
+                {mentions}
+                {attachments}
+            </div>
+        </article>
+    }
+}
+
+// -----------------------------------------------------------------------------
+// Composer
+// -----------------------------------------------------------------------------
+
+fn render_composer(state: WorkspaceState) -> View {
+    let text = state.composer_text.0.get_untracked();
+    let expanded = move || {
+        if open_mentions(state).is_some() {
+            "true"
+        } else {
+            "false"
+        }
+    };
+    let active = move || {
+        open_mentions(state).map_or(String::new(), |(_, agents)| {
+            let index = state.mention_index.0.get().min(agents.len() - 1);
+            format!("ember-mention-{index}")
+        })
+    };
+    let dispatch = checkbox(
+        CheckboxOptions::new("ember-dispatch", "dispatch", "Dispatch as Task")
+            .checked(state.dispatch_as_task.0.get_untracked())
+            .on_change(WeaveHandler::new(move |_| {
+                state.dispatch_as_task.1.update(|v| *v = !*v);
+            })),
+    );
+
+    view! {
         <div class="ember-composer-box">
-            {reactive_slot("div", "ember-mention-chips", move || {
-                render_agent_mention_chips(state)
-            })}
+            {reactive_slot("div", "ember-mention-chips", move || render_agent_mention_chips(state))}
+            {reactive_slot("div", "ember-staged", move || render_staged(state))}
 
-            {reactive_slot("div", "ember-composer-input-wrap", move || {
-                let _nonce = state.composer_nonce.0.get();
-                let current_val = state.composer_text.0.get_untracked();
-                view! {
-                    <textarea
-                        class="ember-textarea"
-                        rows="3"
-                        placeholder="Write a message... Use @agent-slug to mention an agent."
-                        on:input=move |ev| {
-                            if let Some(v) = ev.target_value() {
-                                state.composer_text.1.set(v);
-                            }
-                        }
-                    >{current_val}</textarea>
-                }
-            })}
+            <div class="ember-composer-field">
+                {reactive_slot("div", "ember-mention-popup", move || render_mention_list(state))}
+                <label for=COMPOSER_ID>"Message"</label>
+                <textarea
+                    id=COMPOSER_ID
+                    rows="3"
+                    role="combobox"
+                    aria-autocomplete="list"
+                    aria-controls=MENTION_LIST_ID
+                    aria-expanded=expanded
+                    aria-activedescendant=active
+                    placeholder="Write a message... Use @agent-slug to mention an agent."
+                    on:input=move |ev| on_composer_input(state, &ev)
+                    on:keydown=move |ev| on_composer_key(state, &ev)
+                    on:keyup=move |ev| track_caret(state, &ev)
+                    on:click=move |ev| track_caret(state, &ev)
+                    on:focus=move |_| state.mention_dismissed.1.set(None)
+                    on:blur=move |_| close_mentions(state)
+                >{text}</textarea>
+            </div>
 
             <div class="ember-composer-controls">
-                <div class="ember-dispatch-controls">
-                    <label class="ember-checkbox-label">
-                        <input
-                            type="checkbox"
-                            checked=state.dispatch_as_task.0
-                            on:change=move |_| {
-                                state.dispatch_as_task.1.update(|v| *v = !*v);
-                            }
-                        />
-                        <span>"Dispatch as Task"</span>
-                    </label>
-
-                    {reactive_slot("div", "ember-dispatch-options", move || {
-                        if !state.dispatch_as_task.0.get() {
-                            return View::Empty;
-                        }
-                        let active_agents: Vec<AgentProfile> = state
-                            .agents
-                            .0
-                            .get()
-                            .into_iter()
-                            .filter(|a| a.status == AgentStatus::Active)
-                            .collect();
-                        let current_steps = state.dispatch_max_steps.0.get_untracked();
-
-                        let mut agent_options = vec![view! {
-                            <option value="">"Any available agent"</option>
-                        }];
-                        for agent in active_agents {
-                            let val = agent.id.clone();
-                            let label = format!("@{} ({})", agent.slug, agent.name);
-                            agent_options.push(view! {
-                                <option value=val>{label}</option>
-                            });
-                        }
-
-                        view! {
-                            <label class="ember-inline-field">
-                                <span>"Max steps"</span>
-                                <input
-                                    type="number"
-                                    min="1"
-                                    max="100"
-                                    class="ember-input ember-input-xs"
-                                    value=current_steps
-                                    on:input=move |ev| {
-                                        if let Some(v) = ev.target_value() {
-                                            state.dispatch_max_steps.1.set(v);
-                                        }
-                                    }
-                                />
-                            </label>
-                            <select
-                                class="ember-select"
-                                on:change=move |ev| {
-                                    if let Some(v) = ev.target_value() {
-                                        state.dispatch_agent_id.1.set(v);
-                                    }
-                                }
-                            >
-                                {agent_options}
-                            </select>
-                        }
-                    })}
-                </div>
-
-                <button
-                    type="button"
-                    class="ember-btn ember-btn-primary"
-                    on:click=move |_| send_message(state, send_tid.clone())
-                >
-                    "Send"
-                </button>
+                <input
+                    type="file"
+                    id=FILE_INPUT_ID
+                    multiple=true
+                    hidden=true
+                    on:change=move |_| stage_picked_files(state)
+                />
+                {icon_only("ember-attach", "ember-icon-btn", "Attach a file", icons::ATTACH, || {
+                    bridge::click(FILE_INPUT_ID);
+                })}
+                <div class="ember-dispatch">{dispatch}</div>
+                {reactive_slot("div", "ember-dispatch-options", move || render_dispatch_options(state))}
+                {reactive_slot("div", "ember-send", move || {
+                    let thread_id = state.selected_thread_id.0.get().unwrap_or_default();
+                    render_send_row(state, thread_id)
+                })}
             </div>
         </div>
     }
 }
 
 fn render_agent_mention_chips(state: WorkspaceState) -> View {
-    let active_agents: Vec<AgentProfile> = state
-        .agents
-        .0
-        .get()
-        .into_iter()
-        .filter(|a| a.status == AgentStatus::Active)
-        .collect();
-
-    if active_agents.is_empty() {
+    let agents = mention_matches(&state.agents.0.get(), "");
+    if agents.is_empty() {
         return View::Empty;
     }
-
-    let chips: Vec<View> = active_agents
+    let chips: Vec<View> = agents
         .into_iter()
         .map(|agent| {
-            let slug = agent.slug.clone();
-            let chip_label = format!("@{slug}");
+            let slug = agent.slug;
+            let label = format!("@{slug}");
             view! {
                 <button
                     type="button"
                     class="ember-chip"
                     on:click=move |_| {
-                        let insert = format!("@{slug} ");
-                        state.composer_text.1.update(|text| {
-                            if !text.is_empty() && !text.ends_with(' ') && !text.ends_with('\n') {
-                                text.push(' ');
-                            }
-                            text.push_str(&insert);
-                        });
-                        state.composer_nonce.1.update(|n| *n += 1);
+                        let mut text = state.composer_text.0.get_untracked();
+                        if !text.is_empty() && !text.ends_with(' ') && !text.ends_with('\n') {
+                            text.push(' ');
+                        }
+                        text.push_str(&format!("@{slug} "));
+                        let end = text.len();
+                        replace_composer(state, text, end);
                     }
                 >
-                    {chip_label}
+                    {label}
                 </button>
             }
         })
@@ -383,118 +568,356 @@ fn render_agent_mention_chips(state: WorkspaceState) -> View {
     }
 }
 
-fn render_message_stream(state: WorkspaceState) -> View {
-    let messages = state.messages.0.get();
-    if messages.is_empty() {
-        return view! {
-            <div class="ember-empty-state">
-                <p>"No messages in this thread yet. Say hello or @mention an agent below."</p>
-            </div>
-        };
+/// Puts `text` in the field with the caret at byte offset `caret`.
+fn replace_composer(state: WorkspaceState, text: String, caret: usize) {
+    let utf16 = text[..caret].encode_utf16().count();
+    bridge::set_textarea(COMPOSER_ID, &text, utf16);
+    state.composer_caret.1.set(utf16);
+    state.composer_text.1.set(text);
+    bridge::focus(COMPOSER_ID);
+}
+
+/// The `@word` at the caret, whether or not its list was closed.
+fn caret_query(state: WorkspaceState) -> Option<MentionQuery> {
+    let text = state.composer_text.0.get();
+    let caret = byte_offset(&text, state.composer_caret.0.get());
+    composer::mention_query(&text, caret)
+}
+
+/// The open `@` list: its query and at least one agent.
+fn open_mentions(state: WorkspaceState) -> Option<(MentionQuery, Vec<AgentProfile>)> {
+    let query = caret_query(state)?;
+    if state.mention_dismissed.0.get() == Some(query.start) {
+        return None;
     }
+    let agents = mention_matches(&state.agents.0.get(), &query.query);
+    (!agents.is_empty()).then_some((query, agents))
+}
 
-    let items: Vec<View> = messages
+fn render_mention_list(state: WorkspaceState) -> View {
+    let Some((query, agents)) = open_mentions(state) else {
+        return view! {
+            <ul id=MENTION_LIST_ID class="ember-mention-list" role="listbox" aria-label="Agents" hidden=true></ul>
+        };
+    };
+    let selected = state.mention_index.0.get().min(agents.len() - 1);
+    let options: Vec<View> = agents
         .into_iter()
-        .map(|msg| {
-            let (role_label, role_cls) = match msg.role {
-                MessageRole::Human => ("Human", "ember-msg ember-msg-human"),
-                MessageRole::Agent => ("Agent", "ember-msg ember-msg-agent"),
-                MessageRole::System => ("System", "ember-msg ember-msg-system"),
-            };
-            let ts = format_timestamp(msg.created_at);
-
-            let mention_pills: Vec<View> = msg
-                .mentions
-                .iter()
-                .map(|m| {
-                    let text = format!("@{m}");
-                    view! { <span class="ember-pill ember-pill-mention">{text}</span> }
-                })
-                .collect();
-
-            let task_badge = msg.task_id.as_ref().map(|tid| {
-                let label = format!("Task {tid}");
-                view! {
-                    <button
-                        type="button"
-                        class="ember-pill ember-pill-task"
-                        on:click=move |_| state.active_tab.1.set(Tab::Tasks)
-                    >
-                        {label}
-                    </button>
-                }
-            });
-
-            let attachments_view = if msg.attachments.is_empty() {
-                View::Empty
-            } else {
-                let links: Vec<View> = msg
-                    .attachments
-                    .iter()
-                    .map(|att| {
-                        let label = format!("{} ({})", att.filename, format_bytes(att.size_bytes));
-                        render_attachment_button(
-                            state,
-                            att.artifact_id.clone(),
-                            att.filename.clone(),
-                            label,
-                        )
-                    })
-                    .collect();
-                view! { <div class="ember-attachments">{links}</div> }
-            };
-
+        .enumerate()
+        .map(|(index, agent)| {
+            let id = format!("ember-mention-{index}");
+            let chosen = if index == selected { "true" } else { "false" };
+            let slug = format!("@{}", agent.slug);
+            let query = query.clone();
             view! {
-                <article class=role_cls>
-                    <div class="ember-msg-meta">
-                        <span class="ember-msg-author">{msg.author_name}</span>
-                        <span class="ember-pill ember-pill-role">{role_label}</span>
-                        {task_badge}
-                        <span class="ember-timestamp">{ts}</span>
-                    </div>
-                    <div class="ember-msg-body">{msg.content}</div>
-                    {if mention_pills.is_empty() {
-                        View::Empty
-                    } else {
-                        view! { <div class="ember-msg-mentions">{mention_pills}</div> }
-                    }}
-                    {attachments_view}
-                </article>
+                <li
+                    id=id
+                    role="option"
+                    aria-selected=chosen
+                    on:mousedown=move |ev| ev.prevent_default()
+                    on:click=move |_| pick_mention(state, &query, &agent.slug)
+                >
+                    <span class="ember-mention-slug">{slug}</span>
+                    <span class="ember-mention-name">{agent.name.clone()}</span>
+                </li>
             }
         })
         .collect();
+    view! {
+        <ul id=MENTION_LIST_ID class="ember-mention-list" role="listbox" aria-label="Agents">
+            {options}
+        </ul>
+    }
+}
 
+fn pick_mention(state: WorkspaceState, query: &MentionQuery, slug: &str) {
+    let text = state.composer_text.0.get_untracked();
+    let (text, caret) = composer::insert_mention(&text, query, slug);
+    replace_composer(state, text, caret);
+}
+
+fn close_mentions(state: WorkspaceState) {
+    if let Some(query) = caret_query(state) {
+        state.mention_dismissed.1.set(Some(query.start));
+    }
+}
+
+fn track_caret(state: WorkspaceState, ev: &weave::Event) {
+    if let Some(caret) = bridge::caret_of(ev)
+        && caret != state.composer_caret.0.get_untracked()
+    {
+        state.composer_caret.1.set(caret);
+        state.mention_index.1.set(0);
+    }
+}
+
+fn on_composer_input(state: WorkspaceState, ev: &weave::Event) {
+    if let Some(v) = ev.target_value() {
+        state.composer_text.1.set(v);
+        state.mention_index.1.set(0);
+        track_caret(state, ev);
+    }
+}
+
+fn on_composer_key(state: WorkspaceState, ev: &weave::Event) {
+    let press = bridge::key_press(ev);
+    let Some((query, agents)) = open_mentions(state) else {
+        return;
+    };
+    // Shift+Tab leaves the field.
+    if press.shift && press.key == "Tab" {
+        return;
+    }
+    let active = state.mention_index.0.get_untracked();
+    match composer::mention_key(
+        &press.key,
+        press.composing,
+        press.code,
+        agents.len(),
+        active,
+    ) {
+        MentionKey::Ignore => return,
+        MentionKey::Move(index) => state.mention_index.1.set(index),
+        MentionKey::Select(index) => pick_mention(state, &query, &agents[index].slug),
+        MentionKey::Close => state.mention_dismissed.1.set(Some(query.start)),
+    }
+    ev.prevent_default();
+}
+
+// -----------------------------------------------------------------------------
+// Attachments
+// -----------------------------------------------------------------------------
+
+fn stage_picked_files(state: WorkspaceState) {
+    let first = state.next_staged_key.0.get_untracked();
+    let picked = bridge::take_files(FILE_INPUT_ID, first);
+    state.next_staged_key.1.set(first + picked.len() as u64);
+    for file in picked {
+        let item = Staged {
+            key: file.key,
+            name: file.name,
+            size_bytes: file.size_bytes,
+            status: composer::initial_status(file.size_bytes),
+        };
+        let start = matches!(item.status, UploadStatus::Uploading(_)).then(|| item.clone());
+        state.staged.1.update(|list| list.push(item));
+        if let Some(item) = start {
+            upload(state, item.key, item.name);
+        }
+    }
+}
+
+/// Changes one staged file, if it is still there.
+fn set_status(state: WorkspaceState, key: u64, status: UploadStatus) {
+    if state.staged.0.with(|l| l.iter().any(|s| s.key == key)) {
+        state.staged.1.update(|list| {
+            if let Some(item) = list.iter_mut().find(|s| s.key == key) {
+                item.status = status;
+            }
+        });
+    }
+}
+
+fn upload(state: WorkspaceState, key: u64, name: String) {
+    set_status(state, key, UploadStatus::Uploading(0));
+    bridge::spawn_local(async move {
+        let header = composer::filename_header(&name);
+        let mut shown = 0;
+        let progress = move |percent: u8| {
+            // Whole steps only: each change draws the list again.
+            let step = percent / 10 * 10;
+            if step > shown {
+                shown = step;
+                set_status(state, key, UploadStatus::Uploading(step));
+            }
+        };
+        let status = match bridge::upload_file(key, &header, progress).await {
+            Ok(meta) => UploadStatus::Done(AttachmentRef {
+                artifact_id: meta.id,
+                filename: meta.filename,
+                content_type: meta.content_type,
+                size_bytes: meta.size_bytes,
+                gcs_uri: meta.gcs_uri,
+            }),
+            Err(err) => UploadStatus::Failed(format!("Upload failed: {err}")),
+        };
+        set_status(state, key, status);
+    });
+}
+
+fn remove_staged(state: WorkspaceState, key: u64) {
+    bridge::drop_file(key);
+    state.staged.1.update(|list| list.retain(|s| s.key != key));
+    bridge::focus("ember-attach");
+}
+
+fn render_staged(state: WorkspaceState) -> View {
+    bridge::keep_focus();
+    let items: Vec<View> = state
+        .staged
+        .0
+        .get()
+        .into_iter()
+        .map(|item| render_staged_file(state, item))
+        .collect();
     View::Fragment(items)
 }
 
-fn render_composer(_state: WorkspaceState) -> View {
-    View::Empty
+fn render_staged_file(state: WorkspaceState, item: Staged) -> View {
+    let key = item.key;
+    let size = format!("({})", format_bytes(item.size_bytes));
+    let (cls, verb) = match item.status {
+        UploadStatus::Uploading(_) => ("ember-file ember-file-uploading", "Cancel upload of"),
+        UploadStatus::Done(_) => ("ember-file", "Remove"),
+        UploadStatus::Failed(_) => ("ember-file ember-file-failed", "Remove"),
+    };
+    let remove_label = format!("{verb} {}", item.name);
+    let remove_id = format!("ember-file-remove-{key}");
+    let detail = match &item.status {
+        UploadStatus::Uploading(percent) => {
+            let id = format!("ember-file-progress-{key}");
+            let name = format!("Uploading {}", item.name);
+            let mut options = ProgressIndicatorOptions::linear(&id, &name);
+            options.value = Some(f32::from(*percent) / 100.0);
+            linear_progress(options).unwrap_or(View::Empty)
+        }
+        UploadStatus::Done(_) => View::Empty,
+        UploadStatus::Failed(why) => {
+            let why = why.clone();
+            let retry = if composer::can_retry(&item) {
+                let id = format!("ember-file-retry-{key}");
+                let name = item.name.clone();
+                button(
+                    ButtonOptions::new(
+                        &id,
+                        "Retry",
+                        ButtonAction::Command(WeaveHandler::new(move |_| {
+                            upload(state, key, name.clone());
+                        })),
+                    )
+                    .appearance(ButtonAppearance::Text),
+                )
+                .unwrap_or(View::Empty)
+            } else {
+                View::Empty
+            };
+            view! { <div class="ember-file-error"><span role="alert">{why}</span>{retry}</div> }
+        }
+    };
+    view! {
+        <div class=cls>
+            <div class="ember-file-row">
+                {outline(icons::FILE)}
+                <span class="ember-file-name">{item.name.clone()}</span>
+                <span class="ember-file-size">{size}</span>
+                <button
+                    type="button"
+                    id=remove_id
+                    class="ember-icon-btn"
+                    aria-label=remove_label
+                    on:click=move |_| remove_staged(state, key)
+                >
+                    {outline(icons::CLOSE)}
+                </button>
+            </div>
+            {detail}
+        </div>
+    }
 }
 
-fn render_staged(_state: WorkspaceState) -> View {
-    View::Empty
+// -----------------------------------------------------------------------------
+// Sending
+// -----------------------------------------------------------------------------
+
+fn render_dispatch_options(state: WorkspaceState) -> View {
+    if !state.dispatch_as_task.0.get() {
+        return View::Empty;
+    }
+    let agents = mention_matches(&state.agents.0.get(), "");
+    let labels: Vec<(String, String)> = agents
+        .iter()
+        .filter(|a| a.status == AgentStatus::Active)
+        .map(|a| (a.id.clone(), format!("@{} ({})", a.slug, a.name)))
+        .collect();
+    let chosen = state.dispatch_agent_id.0.get_untracked();
+    let steps = state.dispatch_max_steps.0.get_untracked();
+
+    let mut assignee = SelectOptions::new("ember-assignee", "assignee", "Assign to")
+        .option("", "Any available agent")
+        .selected_value(&chosen)
+        .on_change(WeaveHandler::new(move |ev: weave::Event| {
+            if let Some(v) = ev.target_value() {
+                state.dispatch_agent_id.1.set(v);
+            }
+        }));
+    for (id, label) in &labels {
+        assignee = assignee.option(id, label);
+    }
+    let max_steps = text_field(
+        TextFieldOptions::new("ember-max-steps", "max_steps", "Max steps")
+            .kind(TextFieldKind::Number)
+            .value(&steps)
+            .on_input(WeaveHandler::new(move |ev: weave::Event| {
+                if let Some(v) = ev.target_value() {
+                    state.dispatch_max_steps.1.set(v);
+                }
+            })),
+    );
+    View::Fragment(vec![
+        select(assignee).unwrap_or(View::Empty),
+        max_steps.unwrap_or(View::Empty),
+    ])
 }
 
-fn render_mention_list(_state: WorkspaceState) -> View {
-    View::Empty
-}
-
-fn render_dispatch_options(_state: WorkspaceState) -> View {
-    View::Empty
-}
-
-fn render_send_row(_state: WorkspaceState, _thread_id: String) -> View {
-    View::Empty
+fn render_send_row(state: WorkspaceState, thread_id: String) -> View {
+    bridge::keep_focus();
+    if state.sending.0.get() {
+        let spinner = circular_progress(ProgressIndicatorOptions::circular(
+            "ember-sending",
+            "Posting message",
+        ));
+        return view! {
+            <span class="ember-send-status" role="status">"Posting message..."</span>
+            <button type="button" id="ember-send-button" class="ember-send-button" disabled=true>
+                {spinner}
+                "Sending"
+            </button>
+        };
+    }
+    // Only the attachments can hold a message back before the user tries.
+    let waiting = composer::send_blocker("-", &state.staged.0.get(), false);
+    let held = if waiting.is_some() { "true" } else { "false" };
+    let reason = waiting.unwrap_or_default();
+    view! {
+        <span id="ember-send-reason" class="ember-send-status" role="status">{reason}</span>
+        <button
+            type="button"
+            id="ember-send-button"
+            class="ember-send-button"
+            aria-disabled=held
+            aria-describedby="ember-send-reason"
+            on:click=move |_| send_message(state, thread_id.clone())
+        >
+            {outline(icons::SEND)}
+            "Send"
+        </button>
+    }
 }
 
 fn send_message(state: WorkspaceState, thread_id: String) {
-    let content = state.composer_text.0.get_untracked().trim().to_owned();
-    if content.is_empty() {
-        state.set_error("Message cannot be empty.");
+    if state.sending.0.get_untracked() {
         return;
     }
+    let raw = state.composer_text.0.get_untracked();
+    let staged = state.staged.0.get_untracked();
+    let as_task = state.dispatch_as_task.0.get_untracked();
+    if let Some(reason) = composer::send_blocker(&raw, &staged, as_task) {
+        state.set_error(reason);
+        return;
+    }
+    let content = raw.trim().to_owned();
 
-    let dispatch_task = if state.dispatch_as_task.0.get_untracked() {
+    let dispatch_task = as_task.then(|| {
         let parsed_steps = state
             .dispatch_max_steps
             .0
@@ -502,45 +925,45 @@ fn send_message(state: WorkspaceState, thread_id: String) {
             .trim()
             .parse::<u32>()
             .ok();
-        let max_steps = Some(clamp_max_steps(parsed_steps));
-        let assigned_raw = state.dispatch_agent_id.0.get_untracked();
-        let assigned_agent_id = if assigned_raw.trim().is_empty() {
-            None
-        } else {
-            Some(assigned_raw)
-        };
-        let title = content.lines().next().map(|l| {
-            let trimmed = l.trim();
-            if trimmed.len() > 80 {
-                format!("{}...", &trimmed[..77])
-            } else {
-                trimmed.to_owned()
-            }
-        });
-        Some(DispatchTaskOptions {
-            title,
-            assigned_agent_id,
-            max_steps,
+        let assigned = state.dispatch_agent_id.0.get_untracked();
+        DispatchTaskOptions {
+            title: composer::task_title(&content),
+            assigned_agent_id: (!assigned.trim().is_empty()).then_some(assigned),
+            max_steps: Some(clamp_max_steps(parsed_steps)),
             idempotency_key: None,
-        })
-    } else {
-        None
-    };
+        }
+    });
 
     state.clear_error();
+    let sent_keys: Vec<u64> = staged.iter().map(|s| s.key).collect();
     let req = PostMessageRequest {
         content,
-        attachments: Vec::new(),
+        attachments: attachments_of(&staged),
         task_id: None,
         dispatch_task,
     };
+    state.sending.1.set(true);
+    bridge::focus(COMPOSER_ID);
 
     bridge::spawn_local(async move {
         let path = format!("/api/v1/threads/{thread_id}/messages");
-        match bridge::api_post::<_, Message>(&path, &req).await {
+        let reply = bridge::api_post::<_, Message>(&path, &req).await;
+        state.sending.1.set(false);
+        match reply {
             Ok(_) => {
-                state.composer_text.1.set(String::new());
-                state.composer_nonce.1.update(|n| *n += 1);
+                let current = state.composer_text.0.get_untracked();
+                let rest = composer::text_after_send(&current, &raw);
+                let end = rest.encode_utf16().count();
+                bridge::set_textarea(COMPOSER_ID, &rest, end);
+                state.composer_caret.1.set(end);
+                state.composer_text.1.set(rest);
+                for key in &sent_keys {
+                    bridge::drop_file(*key);
+                }
+                state
+                    .staged
+                    .1
+                    .update(|list| list.retain(|s| !sent_keys.contains(&s.key)));
                 load_messages(state, thread_id);
                 load_threads(state);
                 if req.dispatch_task.is_some() {

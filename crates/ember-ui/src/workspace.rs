@@ -73,6 +73,7 @@ fn bootstrap_workspace(state: WorkspaceState) {
         && !thread_id.is_empty()
     {
         state.selected_thread_id.1.set(Some(thread_id));
+        state.conversation_open.1.set(true);
         state.active_tab.1.set(Tab::Threads);
     }
 
@@ -97,6 +98,7 @@ fn bootstrap_workspace(state: WorkspaceState) {
             } else {
                 state.threads.1.set(Vec::new());
                 state.messages.1.set(Vec::new());
+                threads::reset_composer(state);
                 state.tasks.1.set(Vec::new());
                 state.agents.1.set(Vec::new());
                 state.memories.1.set(Vec::new());
