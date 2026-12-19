@@ -15,7 +15,7 @@ use ember_domain::{
 use serde::Deserialize;
 use uuid::Uuid;
 
-use crate::auth::{Caller, verify_artifact_caller};
+use crate::auth::Caller;
 use crate::error::ApiError;
 use crate::state::AppState;
 
@@ -158,12 +158,6 @@ pub async fn upload_artifact(
     Ok((StatusCode::CREATED, Json(meta)))
 }
 
-#[derive(Debug, Default, Deserialize)]
-pub struct ArtifactDownloadQuery {
-    #[serde(default)]
-    pub token: Option<String>,
-}
-
 /// `Content-Disposition` with an ASCII `filename` and the exact name as RFC 5987 `filename*`.
 fn attachment_disposition(filename: &str) -> String {
     let mut name: String = filename.chars().filter(|c| !c.is_control()).collect();
@@ -190,12 +184,10 @@ fn attachment_disposition(filename: &str) -> String {
 }
 
 pub async fn download_artifact(
+    _caller: Caller,
     State(state): State<Arc<AppState>>,
     Path(artifact_id): Path<String>,
-    Query(query): Query<ArtifactDownloadQuery>,
-    headers: HeaderMap,
 ) -> Result<Response, ApiError> {
-    let _caller = verify_artifact_caller(&state, &headers, query.token.as_deref()).await?;
     let (meta, bytes) = state.artifacts.get(&artifact_id).await?;
 
     // The uploader controls the stored type and name. Never let a browser render the bytes

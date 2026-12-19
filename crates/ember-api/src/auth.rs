@@ -117,32 +117,6 @@ pub async fn verify_dual_bearer(
     }
 }
 
-/// Verifies caller credentials for `GET /artifacts/{id}`, checking `Authorization` header first
-/// and allowing an optional `?token=<bearer>` query parameter fallback.
-pub async fn verify_artifact_caller(
-    state: &AppState,
-    headers: &HeaderMap,
-    query_token: Option<&str>,
-) -> Result<Caller, ApiError> {
-    if let Some(auth_header) = extract_auth_header(headers) {
-        return verify_dual_bearer(state, Some(auth_header)).await;
-    }
-
-    if let Some(tok) = query_token.map(str::trim).filter(|s| !s.is_empty()) {
-        let bearer = if tok
-            .split_once(' ')
-            .is_some_and(|(scheme, _)| scheme.eq_ignore_ascii_case("bearer"))
-        {
-            tok.to_owned()
-        } else {
-            format!("Bearer {tok}")
-        };
-        return verify_dual_bearer(state, Some(&bearer)).await;
-    }
-
-    Err(DomainError::Unauthorized("missing Authorization header".into()).into())
-}
-
 fn extract_auth_header(headers: &HeaderMap) -> Option<&str> {
     headers.get(AUTHORIZATION).and_then(|v| v.to_str().ok())
 }
