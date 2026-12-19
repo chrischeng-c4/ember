@@ -7,6 +7,7 @@ use weave_surface::{
     TextFieldOptions, WeaveHandler, button, text_field,
 };
 
+use super::agents::load_agents;
 use super::confirm::{open_confirm, render_confirm};
 use super::icons::{self, outline};
 use super::shared::{
@@ -49,6 +50,10 @@ fn apply_memories(state: WorkspaceState, seq: u64, reply: Result<Vec<MemoryEntry
     let failed = reply.is_err();
     match reply {
         Ok(list) => {
+            // The author may be an agent that registered since the agents were loaded.
+            if list.iter().any(|m| has_unlisted_author(state, m)) {
+                load_agents(state);
+            }
             if state.memories.0.with_untracked(|old| *old != list) {
                 state.memories.1.set(list);
             }
@@ -61,6 +66,20 @@ fn apply_memories(state: WorkspaceState, seq: u64, reply: Result<Vec<MemoryEntry
     if !state.memories_loaded.0.get_untracked() {
         state.memories_loaded.1.set(true);
     }
+}
+
+/// A shared memory by neither the signed-in user nor a listed agent.
+fn has_unlisted_author(state: WorkspaceState, memory: &MemoryEntry) -> bool {
+    let by = &memory.created_by;
+    memory.scope == MemoryScope::Shared
+        && state
+            .account
+            .0
+            .with_untracked(|uid| uid.as_ref() != Some(by))
+        && state
+            .agents
+            .0
+            .with_untracked(|agents| !agents.iter().any(|a| &a.id == by))
 }
 
 /// Makes replies to earlier loads out of date.

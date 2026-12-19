@@ -122,8 +122,10 @@
   display: inline-flex;
   flex: none;
   align-items: center;
+  min-width: 0;
   max-width: 100%;
   min-height: 24px;
+  overflow-wrap: anywhere;
   padding: 0 8px;
   border-radius: 8px;
   background: var(--md-sys-color-surface-container-highest);
