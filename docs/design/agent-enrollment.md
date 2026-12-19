@@ -377,7 +377,7 @@ Places and the limits of 5.1 are per machine, not per project. A slug is unique 
 | Registered, in project A | Without a project | None, as for another project |
 | Registered, but its record has no project | Anything | None. Every request except `/agent/me` and `/agent/retire` is refused with `403 PROJECT_NOT_ALLOWED`. |
 
-This also holds for a registered agent in the default project. projects.md reads a missing field as the default project until its last PR (P6), but only for people and hand-made agents. So the backfill (P2), which also covers files, **and P6** must be done in production before enrollment is turned on.
+This also holds for a registered agent in the default project. projects.md reads a missing field as the default project until its last PR (P6), but only for people and hand-made agents. So the backfill (P2), which also covers files, must be complete, also in its second run right before P6, **and P6** must be done in production before enrollment is turned on.
 
 ## 6. Places and idle agents
 
@@ -1094,7 +1094,7 @@ P1–P6 are the PRs of projects.md. There is no separate PR for projects here: t
 2. Connector 1
 3. P4 and E1
 4. E2, E3, E4, E5, and at the same time P5a, P5b
-5. Projects flag on, then **P6**
+5. Projects flag on, then the second run of the backfill and **P6**
 6. E6a and connector 2, then connector 6a, E6b, E7, E8, E10
 7. **Enrollment flag on**
 8. Connector 3, 4, 5 and E9
