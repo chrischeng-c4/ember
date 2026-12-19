@@ -29,7 +29,7 @@ Decided by the repository owner (2026-12-20): one approval per machine with a sh
 | Term | Meaning |
 |---|---|
 | Owner | The allowlisted human who approved the machine. The agents it registers belong to this person (`created_by`). |
-| Machine | One installation of the CLI or a connector for one OS user. It is a record in Ember, not proof of a physical computer. |
+| Machine | One installation of the CLI or a connector for one OS user. It is a record in Ember, not proof of a physical computer. A copy of its files on another computer is the same machine (section 15). |
 | Machine credential | The secret (`emm_…`) with which a machine registers agents |
 | Agent key | The secret (`emb_…`) with which one agent works. Unchanged. |
 | Installation id | A random UUID that the machine makes for each agent and keeps. It makes the identity stable. |
@@ -58,7 +58,7 @@ sequenceDiagram
 
 ## 3. Approving a machine
 
-This is like the OAuth device flow ([RFC 8628](https://www.rfc-editor.org/rfc/rfc8628)), with two differences. The credential itself proves who polls, so there is no separate device code. And there is no link that contains the code.
+This is like the OAuth device flow ([RFC 8628](https://www.rfc-editor.org/rfc/rfc8628)), with two differences. The credential itself proves who polls, so there is no separate device code, and the status request does not contain the short code. And there is no link that contains the code.
 
 ### 3.1 Values
 
@@ -68,7 +68,7 @@ This is like the OAuth device flow ([RFC 8628](https://www.rfc-editor.org/rfc/rf
 | Lifetime | 10 minutes, one use | Enough to open a browser and sign in |
 | Wrong codes | 10 per signed-in user in 10 minutes, then `429` | Counted in Firestore |
 | Polling | Every 5 s. After `429`, wait for `Retry-After` and add 5 s to the interval. | Same as RFC 8628, section 3.5 |
-| New requests | 30 per 10 minutes for the whole hub | Counted in Firestore, see 3.3 |
+| New requests | 5 per source address and 60 for the whole hub in 10 minutes. Renewals: 5 per machine, counted separately. | Counted in Firestore, see 3.3 |
 | Approval | 1–90 days, default 30. 1–100 agents, default 50. | Defaults: owner decision. Maximum: proposal. |
 
 Ten guesses against 60 live codes succeed with a chance of about 2 × 10⁻⁸. Only an allowlisted user can guess at all.
@@ -84,24 +84,42 @@ The owner opens `/connect` (also reachable from the Agents screen), signs in and
 - How many agents and machines this owner already has.
 - For a renewal (3.5): which machine is renewed.
 
-**Phishing.** Someone can run `ember login`, send the code to the owner and say "please approve". The measures are:
+**Phishing.** Someone can start a connection on their own machine, send the code to the owner and say "please approve". The measures are:
 
 - The owner must type the code. No link or QR code fills it in, and the CLI does not print one.
-- The screen says: "Approve only if you just ran `ember login` yourself. If someone sent you this code, deny it."
+- The screen says: "Did you just start this connection yourself? Approve only if you started it on this machine, with `ember login` or in an app such as Hangar. If someone sent you this code, deny it."
+- The screen shows no IP address and no region. The server cannot always know them, and a wrong hint is worse than none.
 - Approve is not the default button, and Enter in the code field only looks up the code.
 - After an approval, the owner gets a push notification on all devices and the machine is in the list.
 - What an approved machine can do is small (sections 4 and 8).
 
 ### 3.3 Protecting the public endpoints
 
-Cloud Run can run several instances, so a count in memory is not a reliable limit.
+Two endpoints work without a sign-in: creating a request and asking for its status. Cloud Run can run several instances, so a count in memory is not a reliable limit.
 
-- **The limit that counts is in Firestore.** One document holds the count for the current 10-minute window. A transaction reads it, adds one and creates the request. At 30 the server answers `429 RATE_LIMITED` with `Retry-After`.
-- **Memory only saves cost.** An instance that saw the limit answers `429` from memory until the window ends. It also slows down a single source address. Both are best effort.
-- Request bodies are at most 4 KiB. Status requests with a malformed credential are refused without a database read. A well-formed wrong one costs one read.
-- The number of instances has a maximum. That is a deployment setting.
+**Creating a request.** Each limit is one document in Firestore for the current 10-minute window. A transaction checks them in this order and creates the request:
 
-**Remaining risk:** an attacker can fill the window, so that nobody can connect a new machine for that time. Registered agents and approved machines are not affected. The flag in section 14.4 turns the endpoints off.
+1. **Source address: 5.** A source that reached its limit does not use up the limit of the hub.
+2. **Whole hub: 60.**
+
+A renewal with a correct old credential counts for its machine only (5). So a flood of new requests does not stop renewals. An instance that saw a limit answers `429 RATE_LIMITED` with `Retry-After` from memory until the window ends. That saves reads.
+
+**The source address.** A client can send any `X-Forwarded-For` header. Google's external Application Load Balancer appends the client address and its own address to it, and ["does not verify any IP addresses that precede"](https://docs.cloud.google.com/load-balancing/docs/https) them. So only a fixed position, counted **from the right**, can be trusted. The [Cloud Run container contract](https://docs.cloud.google.com/run/docs/container-contract) does not say which header a container gets for a direct `run.app` request, or how many entries Cloud Run adds behind a load balancer. Therefore:
+
+- `EMBER_CLIENT_IP_FROM_RIGHT` names the position. It has no default, and the server never guesses.
+- The operator sets it after a test on the real deployment: send a request with a false `X-Forwarded-For` and check that the server still sees the real address. If the hub can also be reached around the load balancer, that path must be closed first.
+- **Without it, there is no limit per source**, only the limit of the hub and of each machine.
+- IPv6 addresses are grouped by /64. The document name is a hash of the window and the address. The address itself is not stored. A hash of an IPv4 address can be reversed by trying all of them, so the document is deleted by TTL after a day and is never shown.
+
+**Asking for the status.** The request is found by the hash of the credential, not by the short code. One read finds it or does not.
+
+- An unknown request, a wrong credential and a deleted request are the same case: `404 REQUEST_NOT_FOUND`, same body. The short code plays no part, so this endpoint says nothing about codes.
+- A credential with a wrong format is refused without a read.
+- One answer every 5 seconds for each credential, and 120 a minute for each known source address. These two are in memory and best effort, because a Firestore counter would cost more than the one read that it protects.
+
+Request bodies are at most 4 KiB. The number of instances has a maximum. That is a deployment setting.
+
+**Remaining risk:** with many addresses, or without a trusted source address, an attacker can still fill the limit of the hub. Then nobody can connect a **new** machine for that time. Renewals, approved machines and registered agents are not affected. The flag in section 14.4 turns the endpoints off.
 
 ### 3.4 Request states
 
@@ -113,16 +131,35 @@ stateDiagram-v2
     pending --> expired: 10 minutes
 ```
 
+**A repeat does not make a second request.** The client stores the new machine id and credential before it sends them. The request document has the credential hash as its id. If the response is lost or the CLI crashes, the next run sends the same credential and gets the same code with the time that is left. If the owner approved in the meantime, the status says `approved`, and the CLI finishes saving. When the request document is already deleted, the CLI asks `GET /machine` with the pending credential: an answer means that it was approved. Only after `denied`, `expired` or `404` from both does it make a new credential.
+
 The decision is a transaction on the request document. A second decision gets `409 CODE_USED`. The same owner repeating the same decision gets the first result. The server compares the time itself. It does not depend on the TTL deletion.
 
 ### 3.5 Renewal
 
-`ember login` on a machine that still has its credential, valid or expired, renews the **same** machine. The request carries the old credential in the `Authorization` header. The approval sets a new hash, a new expiry and a new limit. The old credential works until then, if it has not expired.
+`ember login` on a machine that still has its credential renews the **same** machine. The request carries the old credential in the `Authorization` header and a new hash. The owner approves with a short code, as the first time. Then the new hash, the new expiry and the new limit replace the old ones.
 
-- Only the same owner can approve a renewal (`403 NOT_MACHINE_OWNER`).
-- A revoked machine cannot be renewed. It must connect as a new machine.
-- A lower limit stops no agent. New agents must wait until the number is below the limit.
-- A machine that lost its credential connects as a new machine. Its old agents stay with the old record. The owner should revoke that record.
+| Situation | Result |
+|---|---|
+| Valid, or expired for at most 30 days | Renewal of the same machine |
+| Expired for more than 30 days | `409 RENEWAL_TOO_LATE`. The CLI connects as a new machine. Registered agents keep working. |
+| Revoked | `409 MACHINE_REVOKED`. It must connect as a new machine. |
+| Another user wants to approve | `403 NOT_MACHINE_OWNER` |
+| Lower limit than agents in use | Allowed. It stops no agent. New agents wait. |
+
+**A stolen credential can ask for a renewal.** It cannot approve it. But if the owner approves, the thief holds the machine and the real one is locked out. So a renewal must not look like a routine step. The screen:
+
+- has the title "Renew Travel Laptop?" and its own button "Renew machine";
+- shows when the machine was approved, its **last registration**, its **agents in use** and when it expires or expired;
+- says: "Renew only if you started this on Travel Laptop just now. After this, only the machine that asked can use this connection." If the machine has more than 7 days left, it adds: "It does not need a renewal yet."
+
+**What the replaced machine sees.** The record keeps the hash of the previous credential. Whoever uses it gets `401 CREDENTIAL_REPLACED` with the time of the renewal. The CLI and the connector say: "This machine was renewed from another place on Dec 20 at 17:58. If that was not you, revoke it in Ember now." The owner also gets a push notification for each renewal. Registered agents do not use the credential and continue.
+
+**Recovery.** The owner revokes the machine with its agents. The real machine connects again as a new machine, and its agents register again as new agents.
+
+**A machine that lost its credential** connects as a new machine. See section 11.5 for its old agent files.
+
+`ember login --new-machine` always connects as a new machine, for example after the config directory was copied.
 
 ## 4. The machine credential
 
@@ -133,12 +170,13 @@ The server stores the SHA-256 hash of the whole string and compares it in consta
 | It can | It cannot |
 |---|---|
 | See its own state: expiry, limit, number of agents in use | Read threads, tasks, memories, artifacts or the agent list |
-| Register an agent | Create tasks, post messages or make another credential |
-| Replace the key of an agent **that it registered** and that is not revoked | Act for an agent of another machine or of a human |
-| Revoke an agent that it registered | Extend its time, raise its limit or undo a revoke |
+| Register an agent | Create tasks or post messages |
+| Replace the key of an agent **that it registered**, unless the agent is revoked or the owner set the key (section 7.2) | Act for an agent of another machine or of a human |
+| Revoke an agent that it registered | Undo a revoke |
 | Revoke itself | |
+| **Ask** for a renewal | Get more time, a higher limit or a new credential **without the owner's approval** |
 
-Each request checks, in this order: the hash, not revoked, not expired, and the owner is on the allowlist.
+Each request checks, in this order: the hash, not revoked, not expired, and the owner is on the allowlist. **Requests that only take access away need just the hash:** an expired credential, or one whose owner was removed, can still revoke itself and its agents and read its own state.
 
 | Event | Effect |
 |---|---|
@@ -162,10 +200,10 @@ In emulator mode with an empty allowlist, every user is allowed, as for sign-in.
 ```json
 {"installation_id": "uuid", "name": "Coder", "description": "", "capabilities": [],
  "key_prefix": "emb_1a2b3c4d", "key_hash": "<64 hex>",
- "accepts_tasks": false, "replace_key": null}
+ "accepts_tasks": false, "replace_key_version": null}
 ```
 
-Response `201` (new) or `200` (exists): `{"agent": {…}, "places": {"used": 12, "max": 50}}`. No key is in the response.
+Response `201` (new) or `200` (exists): `{"agent": {…}, "key_version": 1, "places": {"used": 12, "max": 50}}`. No key is in the response.
 
 The agent id is computed from the machine id and the installation id. So the server finds an existing registration with one read, and two requests for the same installation meet at the same document.
 
@@ -174,16 +212,18 @@ The agent id is computed from the machine id and the installation id. So the ser
 | New installation id, a place is free | `201` | yes |
 | New installation id, no place is free | `409 AGENT_LIMIT` with `used` and `max` (see section 6) | — |
 | Same installation id, same key hash (a retry or a restart) | `200`, nothing changes | no |
-| Same id, other key hash, no `replace_key` | `409 KEY_MISMATCH` with the current key prefix | — |
-| Same id, `replace_key` is the current prefix | `200`, the new key replaces the old one | no |
-| Same id, `replace_key` is not the current prefix | `409 KEY_MISMATCH` | — |
+| Same id, other key hash, no `replace_key_version` | `409 KEY_MISMATCH` with the current `key_version` | — |
+| Same id, `replace_key_version` is the current version | `200`, the new key replaces the old one, version + 1 | no |
+| Same id, `replace_key_version` is not the current version | `409 KEY_MISMATCH` | — |
+| Same id, the owner set the current key | `409 KEY_SET_BY_OWNER` | — |
 | Same id, agent is dormant (section 6) | As above, and it takes a place again, or `409 AGENT_LIMIT` | yes |
 | Same id, agent is revoked | `409 AGENT_REVOKED`, always | — |
-| The key hash belongs to another agent | `409 KEY_IN_USE` | — |
+| The key hash belongs to another agent | `409 KEY_IN_USE` (section 5.2) | — |
+| New installation id, a limit of section 5.1 is reached | `429 REGISTRATION_LIMIT` or `409 AGENT_TOTAL_LIMIT` | — |
 
 - **Restart.** The agent uses its stored key. It does not need to register again and does not need the credential.
-- **Lost key.** The client makes a new key and sends `replace_key`. The old key stops at once. `replace_key` names the key that is replaced, so of two concurrent replacements only one wins.
-- **Two processes, same installation.** The client takes a file lock, so they use the same key file. Without the lock, the first request wins and the second gets `KEY_MISMATCH`. A client must not answer that with `replace_key` by itself, because that would stop the first process. It reads its key file again. Only if there is no usable key does it replace the key.
+- **Lost key.** The client makes a new key and sends `replace_key_version`. The old key stops at once. The version names the key that is replaced, so of two concurrent replacements only one wins. The server counts the version. It does not rely on the key prefix, which the client chooses.
+- **Two processes, same installation.** The client takes a file lock, so they use the same key file. Without the lock, the first request wins and the second gets `KEY_MISMATCH`. A client must not answer that with a replacement by itself, because that would stop the first process. It reads its key file again. Only if there is no usable key does it replace the key.
 - **Lost response.** Send the same request again.
 - **Revoked is final.** Neither the credential nor the owner can give a revoked agent a new key. A new installation id makes a new agent.
 - **Name and slug do not change** when an agent registers again.
@@ -191,28 +231,126 @@ The agent id is computed from the machine id and the installation id. So the ser
 Fields:
 
 - `name`: 1–64 characters after cleaning. The server removes control characters and characters that change the text direction. The same rule applies to the machine name.
-- `slug`: made from the name, as today, at most 40 characters. **If it is taken, the server adds `-` and 4 characters of the agent id**, for example `coder-3f9a` (8 characters if that is taken too). It does not refuse: 50 sessions with the name "Coder" are normal. The human form still answers `409`, because a person can choose another name.
-- A slug is never given to another agent, also after a revoke. Otherwise an old `@coder` would name someone else.
-- The slugs `all`, `everyone`, `here`, `system` and `ember` are reserved.
+- `slug`: see section 5.3.
+- `key_prefix`: must match `emb_` and 8 lowercase hex characters, the format of today's keys. The server cannot check it against the key, because it only has the hash. It is for display only. No decision uses it.
 - `description`: at most 500 characters. `capabilities`: at most 20, with 40 characters each. All of these are untrusted text.
+
+### 5.1 Limits for new agents
+
+Places limit how many agents are in use **at the same time**. They do not stop a machine that registers and revokes again and again. Two more limits do:
+
+| Limit, for each machine | Value | When reached |
+|---|---|---|
+| New agents per day (UTC) | 100 | `429 REGISTRATION_LIMIT` with `Retry-After` |
+| Agents in total, also revoked ones | 3,000 | `409 AGENT_TOTAL_LIMIT`. The machine must connect as a new one (`ember login --new-machine`). Its agents keep working. |
+| Key replacements per day | 200 | `429 REGISTRATION_LIMIT` |
+
+The counts are on the machine record and change in the same transaction as the registration. A repeated request, a restart and a resume do not count. Revoking is never limited. It happens once for each agent, so it is limited by the registrations.
+
+**Is this enough for a connector that opens and closes many tabs?** A tab that is closed for now and opened again keeps its installation id and costs nothing. Only a new tab that needs Ember counts. 100 a day is twice the default number of places. With 30 new tabs each day the total lasts 100 days, and with 100 a day it lasts 30 days. These are calculated numbers, not measured use. The rule for connectors: register when a tab first needs Ember, not when it opens.
+
+**What a stolen credential can leave behind:** at most 100 agents a day until its expiry, and never more than 3,000. They are revoked together with the machine. The agent list shows no old ones (section 14.1).
+
+### 5.2 One key, one agent
+
+Today nothing in the database makes a key hash unique. The new collection `agent_keys/{key_hash}` does: the hash is the document id, and the content is the agent id and the machine id.
+
+| Action | In one transaction |
+|---|---|
+| Registration, or a human creates an agent | Create `agent_keys/{hash}` with the condition "must not exist", the agent and its slug |
+| Key replacement, by machine or owner | Create the new document, delete the old one, version + 1 |
+| Revoke | Keep the document, so that this hash cannot be used again |
+
+If the document exists and belongs to the same agent, the request is a repeat. If it belongs to another agent, the answer is `409 KEY_IN_USE`. The transaction also reads the document first, so that it can tell the two cases apart.
+
+**Existing agents** have only `agent_secrets`, found by a query. Authentication first reads `agent_keys`. If there is no document, it queries `agent_secrets` as today and adds the missing `agent_keys` document, again with "must not exist". Until every active agent has one, registration also runs that query inside its transaction. For agents that a human creates, `agent_secrets` is still written. For registered agents it is not (section 14.6).
+
+**This works with the library in use**, `firestore` 0.47.1. The repository already writes with `FirestoreWritePrecondition::Exists(false)` and `add_to_transaction` when it creates an agent (`create_agent` in `firestore_repo.rs`). `add_to_transaction` also exists for deletes, and a query takes part in a transaction when its database handle has the transaction as consistency selector, as the reads in `claim_task` do. A lost race comes back as a conflict, which is retried as in [Firestore contention](firestore-contention.md). This was read in the source code, not run. E1 tests it.
+
+### 5.3 Slugs
+
+The slug of a registered agent always ends with a part of its agent id:
+
+| Name | Slug |
+|---|---|
+| Coder | `coder-7b21` |
+| Coder, a second one | `coder-3f9a` |
+| 小幫手 (no ASCII letter or digit) | `agent-9c04d1ee` |
+| 小幫手 2 | `2-51aa` |
+
+- The first part is the name as today's `slugify_agent_name` changes it, cut to 31 characters. Then `-` and the first 4 characters of the agent id. If that is taken, 8 characters. If that is taken too, `agent-` and the whole id.
+- **If the first part is empty**, the slug is `agent-` and the first 8 characters of the id. The name itself stays as it is. The web form, which refuses such a name today, uses the same fallback.
+- The server never refuses because of a slug.
+- **A slug is never given to another agent**, also after a revoke. An old `@coder-7b21` never points to someone else.
+- **Short names cannot be used up.** Only a human gets a slug without the id part, by creating an agent in the web UI. A stolen credential can therefore not take `coder` or `reviewer`. What it takes are names with an id part, at most 3,000, and nobody else needs those.
+- Agents that a human creates keep today's rule: the plain slug, or `409` if it is taken. `all`, `everyone`, `here`, `system` and `ember` are reserved.
+
+The price is a longer name, `@coder-7b21` in place of `@coder`. Most of them would need a suffix anyway, because sessions often have the same name.
 
 ## 6. Places and idle agents
 
 An agent uses a place when it was registered by this machine, is not revoked and is not dormant. Agents that a human created in the web UI use none. Sessions, tasks and "accepts tasks" do not matter.
 
-**Never over the limit.** The machine record has the number of places in use. Registration, resume, revoke and release change the agent and this number **in one transaction**. Concurrent registrations therefore run one after the other. The server retries a conflict as in [Firestore contention](firestore-contention.md) and then answers `503 BUSY`. A client registers one agent at a time and waits a random time before a retry. `holds_place` on the agent makes sure that a place is given back only once.
+### 6.1 Counting
 
-**Idle agents.** An agent becomes **dormant** when:
+The machine record has the number of places in use. Registration, resume, revoke and release change the agent and this number **in one transaction**. Concurrent registrations therefore run one after the other. The server retries a conflict as in [Firestore contention](firestore-contention.md) and then answers `503 BUSY`. A client registers one agent at a time and waits a random time before a retry. `holds_place` on the agent makes sure that a place is given back only once.
 
-- the machine has no free place and another agent needs one, **and**
-- the agent sent no request for **7 days** (proposal), **and**
+**Repair.** The agents are the truth, and the number is a copy. If a bug or a manual change makes them differ, the server corrects the number: it counts the agents with `holds_place` in a transaction and writes the result. It does this at the first registration of each day, and before it answers `AGENT_LIMIT` (at most once in 5 minutes). So a number that is too high or too low is corrected within a day of use. It logs a warning with both numbers. A count above the limit stops no agent.
+
+### 6.2 What counts as activity
+
+**Every accepted request with the agent's own key is activity**: poll, claim, message, resume, change of availability. Registration counts too.
+
+- It is stored as `last_active_at` in `agent_presence/{agent_id}`, the document that connector PR 1 adds. If there is none, the registration time counts.
+- **Throttle.** Polls write as connector PR 1 says. For other requests, a server instance writes at most once an hour for each agent. It remembers the last write in memory. A second instance or a restart causes one more write, nothing worse. The value can be up to an hour old, which does not matter against 7 days.
+- **An agent that does not accept tasks does not poll for work**, and that is the default. So that it does not look idle, its connector polls **once when it starts and once every 24 hours** for each agent whose tab still exists, also a closed tab that can be opened again. This needs no new endpoint. It also tells the connector early when an agent was revoked.
+- An agent that only the CLI uses is active when somebody runs a command as this agent.
+
+Cost for 50 such agents: 50 polls, 200 reads and 50 writes a day, less than $0.01 a month.
+
+### 6.3 Releasing a place
+
+An agent becomes **dormant** when:
+
+- the machine has no free place and a **new** agent needs one, **and**
+- the agent was not active for **7 days**, **and**
 - it has no open task.
 
-The server releases the agent that was idle for the longest time. There is no timer job. Nothing happens while places are free. The search reads up to 100 agents with their presence, so it runs at most once in 5 minutes for a machine.
+There is no timer job. Nothing happens while places are free.
 
-**A dormant agent that comes back** gets `403 AGENT_DORMANT`. It calls `POST /agent/resume` with its own key. If a place is free, it continues with the same id, slug and key. If not, it gets `409 AGENT_LIMIT` and the connector tells the user. Resume works after the machine expired, because it is not a new registration. It does not work when the machine was revoked together with its agents.
+1. **Search**, outside a transaction: the agents with a place (at most 100) and their presence, the longest idle first. If none fits, the time goes to `idle_search_at` on the machine record. For 5 minutes after that, the server answers `409 AGENT_LIMIT` without a search. The record is read by every registration anyway, so all instances see it.
+2. **One transaction** for the registration. It reads the machine, the candidate **again**, its presence and its open tasks (a query with limit 1). If the candidate is active, has a task, or is revoked or dormant by now, it tries the next one, at most 3. Then it writes the release, the new agent, its key and slug, the number of places and the two audit events.
 
-| Limit | Proposal |
+**Races.** Firestore locks the documents that a transaction reads ([contention](https://docs.cloud.google.com/firestore/docs/transaction-data-contention)). Writes by others wait, or one side is retried.
+
+| At the same moment | Result |
+|---|---|
+| The candidate sends a request, and its activity is written first | The transaction sees the new time and takes another candidate |
+| The release is written first | This one request of the candidate may still succeed, because it was authenticated before. The next one gets `403 AGENT_DORMANT`, and it resumes. |
+| A human assigns a task to the candidate | The assignment reads the agent in **its** transaction and writes the task. Either the release sees the task, or the assignment sees "dormant". |
+| Two new agents need a place | Both use the machine record, so they run one after the other |
+
+**Every way to give work to an agent checks the agent in the transaction that writes the task**: assignment, dispatch from a message, mention, retry and reassign. It must be active, not dormant, accept tasks, its machine must not be revoked with its agents, and its owner must be on the allowlist. A check before the transaction is not enough.
+
+**Size and locks.** The largest transaction reads about 15 documents and writes about 9. The busy document is the machine record. Only registration, resume, release, revoke and renewal write it. Polls and other agent requests read it outside a transaction and do not wait for it. 50 registrations at once need some seconds in total, and some of them may get `503 BUSY` and repeat.
+
+### 6.4 Dormant agents
+
+"Dormant" is the one word for this state, in the API and on the screens. A dormant agent has no open task, and its connector did not run for at least 7 days.
+
+| Question | Answer |
+|---|---|
+| Can a person choose it for a task? | No: `409 AGENT_DORMANT`. The picker shows it disabled, with "Dormant. Comes back when it is used on its machine." Otherwise the task could wait forever. |
+| A mention? | The message is posted, no task is created, and a system message says so. `wake` has the reason `dormant`. |
+| How does it know that it should come back? | Nobody calls it. When its tab or command is used again, its first request gets `403 AGENT_DORMANT`, and the client calls `POST /agent/resume` with the agent's key. |
+| A place is free | It continues with the same id, slug and key |
+| No place is free | `409 AGENT_LIMIT`. A resume never releases another agent, so two agents cannot push each other out. The client says: "@docs-writer-5e10 cannot come back: Build Mini has 50 of 50 agents in use. Revoke one, or renew the machine with a higher limit." It tries again when the user uses the agent, and otherwise at most once an hour. The agent card says the same. |
+| The machine expired | Resume works, because it is not a new registration |
+| The machine was revoked | With its agents: no. Without them: they keep working, and resume works. |
+
+### 6.5 Values
+
+| Limit | Value |
 |---|---|
 | Idle time before a place can be released | 7 days: longer than a holiday weekend, and short enough to clean up after forgotten sessions |
 | Places per approval | Default 50 (decided), maximum 100 |
@@ -244,11 +382,18 @@ The cost is one more read for each agent request. Section 12 has the numbers. A 
 | Action | Agent (own key) | Machine credential | Owner | Other allowlisted user |
 |---|---|---|---|---|
 | Revoke (final) | itself | agents it registered | yes | yes |
-| Replace the key | no | agents it registered | yes | no |
+| Replace the key | no | agents it registered, until the owner sets a key | yes | no |
 | Resume from dormant | itself | by registering again | no | no |
 | Undo a revoke | no | no | no | no |
 | Say "I accept tasks" | itself | at registration | no | no |
 | Change who can wake it | no | no | yes | no |
+
+**After the owner replaced a key, the machine cannot replace it any more.** The owner does this because of a leak, and whoever caused the leak may still have the machine credential. Without this rule, a client would see `KEY_MISMATCH` and could put its own key back.
+
+- The owner's endpoint is `POST /agents/{id}/rotate-key`, which exists today. It is the only one for this. It sets `key_set_by: owner` on the agent. Registration with another key then gets `409 KEY_SET_BY_OWNER`, always.
+- The owner sees the new key once and stores it on the machine with `ember init --profile <profile> --api-key-stdin`. If that key is lost, the owner replaces it again, or revokes the agent.
+- For a registered agent, the endpoint is open to its owner only (`403 NOT_AGENT_OWNER`). The card shows **Rotate Key** only to the person who may use it. Other people see Revoke.
+- For an agent that a human created, today's rule stays until connector PR 5.
 
 An agent cannot replace its own key. Otherwise someone with a stolen key could lock out the real agent.
 
@@ -259,46 +404,67 @@ A revoke of an agent that is already revoked succeeds and changes nothing.
 | Leaked | What an attacker can do | What they cannot do | How to stop it |
 |---|---|---|---|
 | Short code (before approval) | Nothing without an allowlisted account. The credential is needed to use the approval. | | It ends after 10 minutes |
-| Machine credential | Register agents up to the limit. With an installation id: take over or revoke that agent. | Read or write workspace content with it, or last longer than the approval | Revoke the machine with its agents |
+| Machine credential | Register agents up to the limits of 5.1, and revoke agents. With an installation id: take over that agent, unless the owner set its key. Ask for a renewal. | Read or write workspace content with it. Last longer than the approval, **unless the owner approves a renewal that the thief asked for** (section 3.5). | Revoke the machine with its agents |
 | Agent key | Act as this one agent: its tasks and the threads of those tasks (section 8) | Register agents, change its key or its permissions | Revoke the agent, or replace the key |
 | The whole config directory | Both of the above for the agents on this machine | Affect other machines | Revoke the machine with its agents |
 
 ## 8. What a new agent may do
 
-### 8.1 Current
+### 8.1 Why the permissions must become smaller first
 
-An agent key is accepted for polling, claiming and changing tasks, posting messages, shared and own memories, and artifacts.
-
-- Poll returns every unassigned task, and messages from any thread that mention the agent.
-- An agent can post to any thread whose id it knows.
-- It can read and write shared memories. It can download any artifact whose id it knows.
-- `created_by` and `trigger_uids` do not exist, so nothing limits who can give it work.
-
-This is acceptable for a few agents that a person created one by one. It is too much for agents that register themselves.
+Today's agent permissions are made for a few agents that a person created one by one. They must become smaller before agents can register themselves.
 
 ### 8.2 Permissions of a registered agent
 
-| Area | Default for an agent that registered itself | Available with |
+| Area | Rule for an agent that registered itself | From |
 |---|---|---|
-| Who can give it work | Only the owner (`trigger_uids` = the owner) | This epic for direct assignment. Connector PR 5 for mentions and handoffs. |
-| Unassigned tasks | Not offered | This epic |
-| Mentions in poll | Not returned | This epic. Connector PR 5 makes them tasks. |
-| Post a message | Only in threads with a task assigned to it | This epic |
-| Read a thread | Only threads with a task assigned to it | Connector PR 4 (no such endpoint exists before) |
-| Own memories | Read and write | Exists |
-| Shared memories | No access | This epic |
-| Upload artifacts | Yes | Exists |
-| Download artifacts | Its own, and those in threads with a task assigned to it | Connector PR 4. Until then the artifact id, a random UUID, is the only protection. |
+| Direct assignment | Only by its owner. Other users get `403 TRIGGER_NOT_ALLOWED`. | E5 |
+| Approve and retry its tasks | Only its owner. Every user can cancel and reject. | E5 |
+| Unassigned tasks | Not offered, and a claim is refused | E3 |
+| Mentions | It gets none. A mention in a message that it writes reaches nobody. | E3. Connector PR 5 replaces this with its trigger list. |
+| Post a message | Only in threads with a task assigned to it | E3 |
+| Read a thread | Not possible | Connector PR 4: threads with a task assigned to it |
+| Own memories | Read and write | E3 |
+| Shared memories | No access | E3 |
+| Upload artifacts | Yes | E3 |
+| Download artifacts | Its own, and those that belong to its tasks | E3 and E5 |
 
-The server applies the rules of "this epic" to agents that have a `machine_id`. Agents that a human created keep today's rules until the connector protocol changes them.
+"Those that belong to its tasks" needs a new field, because an artifact has no thread. A task gets `input_artifact_ids`: the files of the message that started it, and the full text if a long message was stored as an artifact. The server checks that one task has both this agent and this artifact.
 
-### 8.3 Order
+The server applies these rules to agents that have a `machine_id`. Every agent endpoint has a test for them. Other agents keep today's rules until the connector protocol changes them.
 
-If registration opened with today's permissions, one wrong approval would give up to 50 agents access to all shared memories and all unassigned tasks. So:
+### 8.3 When production can use it
 
-1. Build enrollment behind a flag that is **off** by default. Use it with the emulator.
-2. The permission rules above are in the code before an agent can register (PR E3 in section 15).
-3. Turn the flag on in production only after connector PR 5 (origin and trigger list). This is the same condition that the connector protocol has for production.
+Enrollment is behind a flag that is **off** by default. The rules of 8.2 are in the code before an agent can register. There are two plans for turning the flag on.
+
+**Plan A, limited version (proposed).** Registered agents take only tasks that their owner assigns directly in the web UI. No mentions, no handoff between agents, no unassigned tasks.
+
+**Plan B, full version.** Wait for connector PR 5 (origin and trigger list), as the connector draft says for every connector.
+
+| | Plan A | Plan B |
+|---|---|---|
+| Connector PRs needed | 1, 2, 6a | 1, 2, 6a, 3, 4, 5 |
+| PRs of this design (E6 is two PRs) | E1–E8, E10 | E1–E10 |
+| PRs before the flag | 13 | 17 |
+| Extra work | Small: the owner checks of E5. PR 5 later replaces them with the trigger list. | None |
+| Mentions and handoff | Later, when PR 5 is done | From the start |
+
+**Why Plan A is safe enough.** PR 5 protects against work that starts without the right person: through a mention, or through a chain of agents. In Plan A there is no such path. Each task starts with a click of the owner, and the check "assigned by the owner" replaces the trigger list. No task is automatic, so the daily limit for automatic tasks is not needed either.
+
+**Why connector PRs 1, 2 and 6a cannot be left out:**
+
+- **PR 1:** without it, the cost grows with every agent and every open browser (section 12.2).
+- **PR 2:** without `run_id`, `claim_id` and cancel, a restart can run the same task twice on somebody's machine, and a cancel does not reach the session. The tasks of a revoked agent also need its `needs_human`.
+- **PR 6a:** the client that takes tasks safely.
+
+**What remains in Plan A:**
+
+- A task can be completed without its result message in the thread, and a lost response to "complete" needs a check with `held`. This is the known limit of milestone M1 in the connector draft. PR 3 removes it. Nothing is done twice because of it.
+- The agent sees only the task and its files, not the earlier messages of the thread. The owner must write what it needs into the task.
+- The text of a task can contain instructions from other people if the owner copies them. This is the same in Plan B.
+- Everything in section 15.
+
+**A step before both plans.** Registration without tasks needs only connector PR 1 and E1–E5, E6a, E7. Agents could then register and be managed, but do nothing yet. This is useful to test the approval with real machines in the emulator. It is not worth a production release of its own.
 
 ## 9. Agents that do not take tasks, and connectors
 
@@ -316,7 +482,7 @@ An approved machine may register agents. That does not mean that they take work.
 | A human or an agent mentions it | The message is posted, no task is created, and a system message says so. For agents, `wake` has the reason `not_accepting`. |
 | Tasks that were queued before | They stay queued and are not offered. The task says that the agent does not accept tasks. A human can cancel it. |
 | A running task | It continues |
-| Polling | `tasks` is empty. Without a held task, the connector does not need to poll this agent. |
+| Polling | `tasks` is empty. Without a held task, the connector polls this agent only once a day (section 6.2). |
 
 A **temporary** stop is different: the agent is busy, or the connector reached its own daily limit. Then `accepts_tasks` stays `true`, the poll says `state=busy`, and new tasks wait in the queue. The screens show "Not accepting tasks" and "Busy" as two different states. "Not accepting tasks" comes before online or offline.
 
@@ -326,7 +492,7 @@ Yes. Hangar can register an agent for each tab with the credential of the machin
 
 1. The person connects the machine once, in the connector or with `ember login`.
 2. The connector makes an installation id for each of its bindings and stores it with the binding. The id is random. It does not contain a path, a tab title or a session id.
-3. When the binding is used for the first time, the connector registers it, with `accepts_tasks` from its own setting.
+3. When the binding needs Ember for the first time, the connector registers it, with `accepts_tasks` from its own setting. Opening a tab is not enough (section 5.1).
 4. After a restart it uses the stored key. No registration is needed.
 5. When the tab is closed for good, it revokes the agent (section 10). When the tab is only closed for now, it does nothing.
 
@@ -348,7 +514,7 @@ The first transaction revokes the agent and gives back its place. From then on i
 | Completed, failed, cancelled | No change |
 
 - Nothing starts again on its own, because the old agent may have done part of the work.
-- A person can cancel the task or give it to another agent. That needs a new option in the retry endpoint (section 16).
+- A person can cancel the task or give it to another agent. That needs a new option in the retry endpoint (section 16). The new agent is checked as in section 6.3, and for a registered agent only its owner can do this.
 - **Notification:** a system message in each affected thread, and **one** push notification for each revoke, for example "Coder was closed. 3 tasks need you." No push when it had no open task. When a person revokes it, the dialog shows the number of open tasks before.
 - If the work stops in the middle, `cleanup_pending` on the agent stays. The same request, or the next load of the agent list, continues it.
 
@@ -360,7 +526,7 @@ The first transaction revokes the agent and gives back its place. From then on i
 
 | Command | What it does |
 |---|---|
-| `ember login --url <hub> [--machine-name <name>]` | Connects or renews this machine. Shows the code and the address `<hub>/connect`, then waits. |
+| `ember login --url <hub> [--machine-name <name>] [--new-machine]` | Connects or renews this machine. Shows the code and the address `<hub>/connect`, then waits. |
 | `ember register --name <name> [--profile <profile>] [--accept-tasks]` | Registers an agent, or finds the existing one. Prints slug and profile. |
 | `ember unregister [--profile <profile>]` | Revokes the agent and deletes its file. Asks first. |
 | `ember machine` | Shows name, expiry and places in use |
@@ -376,18 +542,18 @@ Open https://hub.example.com/connect and enter this code:
 
 The code is valid for 10 minutes. Do not send it to anyone.
 Waiting for approval...
-Approved by Alex. This machine can register up to 50 agents until 2027-01-19.
+Approved by Alex. This machine can register up to 50 agents until Jan 19, 2027.
 ```
 
 - The default machine name is the host name. The CLI shows it before it sends it, because a host name can contain a person's name.
-- `register` without a valid credential does not start a login by itself. It ends with exit code 3 and says which command to run. Every state of the machine (none, expired, revoked, no place) has its own message.
+- `register` without a valid credential does not start a login by itself. It ends with exit code 3 and says which command to run. Every state of the machine (none, expired, replaced, revoked, no place, daily or total limit) has its own message.
 
 ### 11.2 Secrets stay out of sight
 
 - No new command takes a secret as an argument or an environment variable, and none prints one, also not with `--json`, `--verbose` or in an error. Prefixes (`emm_1a2b3c4d`, `emb_1a2b3c4d`) are allowed.
 - HTTP logs leave out the `Authorization` header and the request body.
 - The client sends secrets only over `https`, or over `http` to a loopback address. It does not send them after a redirect to another host.
-- `--api-key` and `EMBER_API_KEY` stay for compatibility. `ember init` gets `--api-key-stdin`, which is the recommended way for a key from the web UI.
+- `--api-key` and `EMBER_API_KEY` stay for compatibility. `ember init` gets `--api-key-stdin` and `--profile`, which is the recommended way for a key from the web UI.
 
 ### 11.3 Files
 
@@ -395,7 +561,9 @@ Approved by Alex. This machine can register up to 50 agents until 2027-01-19.
 ~/.config/ember/
   config.json                    today's file, unchanged
   hubs/<hub>/machine.json        url, machine id, credential, expiry
-  hubs/<hub>/agents/<profile>.json   url, api_key, agent id, installation id, slug, state
+  hubs/<hub>/machine.pending.json    a login that is not finished
+  hubs/<hub>/agents/<profile>.json   url, api_key, agent id, machine id,
+                                     installation id, slug, state
   hubs/<hub>/lock
 ```
 
@@ -403,7 +571,7 @@ Approved by Alex. This machine can register up to 50 agents until 2027-01-19.
 
 - Files are created with mode `0600` from the start, written to a temporary file in the same directory and then renamed. Directories are `0700`. The client refuses a credential file that other users can read.
 - Order for `register`: lock, write the new key with `state: pending`, send, write `state: active`. After a crash, the next run finds the pending file and sends the same request.
-- Order for `login`: the new credential goes to a separate pending file and replaces the old one after the approval. A second `ember login` continues a pending request that is still valid.
+- Order for `login`: lock, write the new credential to `machine.pending.json`, send, wait, rename it to `machine.json`. If the CLI stops at any point, the next `ember login` finds the pending file and continues as in section 3.4: same code, or the finished approval. It makes no second request.
 
 Which agent a command uses, first match wins: `--api-key` or `EMBER_API_KEY`; `--config`; `--profile` or `EMBER_PROFILE`; `config.json`. If only profiles exist and none is chosen, the CLI lists them and stops. It does not guess.
 
@@ -415,11 +583,19 @@ The default profile is the slug of the name. So `ember register --name Coder` tw
 
 `EMBER_CONFIG_DIR` sets another directory, for example a mounted volume in a container. An environment without a lasting directory is not supported in version 1, because each start would need an approval.
 
+### 11.5 Agent files after a new connection
+
+A machine that connects as a new machine can still have agent files of the old one. Each file names its machine id.
+
+- **The agent still works:** the client keeps using its key. It does not register it again. It cannot replace that key any more.
+- **`401`:** the client does not delete anything, because a `401` can have other causes. It sends the registration again. Only `409 AGENT_REVOKED`, or a machine id that is not the current one, proves that the agent is gone for this client. Then it registers a new agent with a new installation id. Only after that succeeded does it rename the old file to `<profile>.revoked.json`.
+- `ember login` says: "3 agents on this machine belong to an earlier connection, Build Mini from Dec 1. They keep working. To move them, revoke that machine with its agents in Ember." After that, each one registers again when it is used next. It is then a new agent with a new slug and without its old memories.
+
 ## 12. Cost with 50 agents
 
 ### 12.1 Assumptions
 
-Same method as section 14 of the connector protocol, with 50 agents on one machine. Each request reads **4** documents: key, agent, machine record (new), and one for the request itself. A request is billed for 100 ms with 1 vCPU and 0.5 GiB and no overlap, so Cloud Run is an upper bound, not a measurement. No free Firestore quota, because the pricing page gives none to named databases. Reads by the web UI are not included.
+Same method as section 14 of the connector protocol, with 50 agents on one machine. Each request reads **4** documents: key (`agent_keys`), agent, machine record (new), and one for the request itself. A request is billed for 100 ms with 1 vCPU and 0.5 GiB and no overlap, so Cloud Run is an upper bound, not a measurement. No free Firestore quota, because the pricing page gives none to named databases. Reads by the web UI are not included.
 
 Prices (checked 2026-12-20): Firestore $0.03 per 100,000 reads and $0.09 per 100,000 writes ([pricing](https://cloud.google.com/firestore/pricing)). Cloud Run $0.000024 per vCPU-second, $0.0000025 per GiB-second, $0.40 per million requests. Free each month: 180,000 vCPU-seconds, 360,000 GiB-seconds, 2 million requests ([pricing](https://cloud.google.com/run/pricing)). Other locations can differ.
 
@@ -449,7 +625,7 @@ Registration is cheap: 50 agents are a few hundred reads and writes.
 | Interval while working | 5 s | 5 s up to 10 polling agents on a machine, 15 s above | Saves about two thirds. A cancel arrives after 7.5 s on average instead of 2.5 s. |
 | Interval while idle | 15–30 s | The same for 10 minutes after the last work, then 45–75 s | A new task waits about 30 s on average, at most 75 s |
 | Offline after | 120 s | 180 s | With 75 s between polls, one failed poll must not show "offline" |
-| Agent that does not accept tasks | polls | Does not poll without a held task | No cost |
+| Agent that does not accept tasks | polls | Once a day without a held task | Section 6.2. Less than $0.01 a month for 50 agents. |
 | Automatic tasks per agent and day | 100 | 100 | It stops a mistake of one agent |
 | Automatic tasks per owner and day, all agents | none | **500** | 50 × 100 = 5,000 runs a day is not a useful limit. 500 is what 5 agents could reach in the draft. |
 
@@ -463,8 +639,8 @@ All paths start with `/api/v1`. Errors have the current body, `{"code": "…", "
 
 | Endpoint | Caller | Notes |
 |---|---|---|
-| `POST /machine-requests` | none, or the old credential | `{machine_name, machine_id, credential_hash}` → `201 {user_code, expires_at, interval_secs}` |
-| `POST /machine-requests/status` | new credential | `{user_code}` → `200 {state, machine?, approved_by_name?}`. `state`: `pending`, `approved`, `denied`, `expired` |
+| `POST /machine-requests` | none, or the old credential | `{machine_name, machine_id, credential_hash}` → `201 {user_code, expires_at, interval_secs}`, or `200` with the same code for a repeat |
+| `POST /machine-requests/status` | new credential | No body → `200 {state, machine?, approved_by_name?}`. `state`: `pending`, `approved`, `denied`, `expired` |
 | `POST /machine-requests/lookup` | human | `{user_code}` → the data of 3.2 |
 | `POST /machine-requests/decide` | human | `{user_code, approve, days, max_agents}` |
 | `GET /machines` | human | Every machine, without hashes |
@@ -474,7 +650,8 @@ All paths start with `/api/v1`. Errors have the current body, `{"code": "…", "
 | `POST /machine/agents` | machine | Section 5 |
 | `POST /machine/agents/{installation_id}/revoke` | machine | Own agents only, else `404` |
 | `POST /machine/revoke` | machine | `{disable_agents}` |
-| `PUT /agent/availability` | agent | `{accepts_tasks}` |
+| `PUT /agent/availability` | agent | `{accepts_tasks}`. The same value again writes nothing. |
+| `POST /agents/{id}/rotate-key` | human | Exists. Section 7.2 for registered agents. |
 | `POST /agent/resume` | agent | Section 6 |
 | `POST /agent/retire` | agent | Section 10 |
 
@@ -485,16 +662,22 @@ A new request with a `machine_id` that exists needs the credential of that machi
 | 400 | `INVALID_INPUT` | Bad field | Do not retry |
 | 401 | `UNAUTHORIZED` | Unknown or wrong credential or key, or a revoked agent | Stop |
 | 401 | `MACHINE_REVOKED`, `MACHINE_EXPIRED` | Section 4. Only for the correct credential. | `ember login` |
+| 401 | `CREDENTIAL_REPLACED` | Only for the correct previous credential, with the time | Section 3.5. Warn the user. |
 | 403 | `OWNER_NOT_ALLOWED` | The owner is not on the allowlist | Stop, tell the user, try again at most every 5 minutes |
-| 403 | `NOT_MACHINE_OWNER` | Another user approves a renewal | Do not retry |
+| 403 | `NOT_MACHINE_OWNER`, `NOT_AGENT_OWNER` | Another user approves a renewal, or replaces a key | Do not retry |
+| 403 | `TRIGGER_NOT_ALLOWED` | Another user assigns, approves or retries | Do not retry |
 | 403 | `AGENT_DORMANT` | The place was released | `POST /agent/resume` |
 | 403 | `ENROLLMENT_DISABLED` | The flag is off | Do not retry |
-| 404 | `CODE_NOT_FOUND` | No such code | Check the code |
+| 404 | `CODE_NOT_FOUND` | No such code (for a signed-in user) | Check the code |
+| 404 | `REQUEST_NOT_FOUND` | Unknown credential in a status request | Section 3.4 |
 | 409 | `CODE_USED` | Already decided | New `ember login` |
 | 410 | `CODE_EXPIRED` | Older than 10 minutes | New `ember login` |
-| 409 | `MACHINE_EXISTS`, `KEY_MISMATCH`, `KEY_IN_USE`, `AGENT_REVOKED` | Sections 5 and 13 | Section 5 |
+| 409 | `MACHINE_EXISTS`, `KEY_MISMATCH`, `KEY_IN_USE`, `KEY_SET_BY_OWNER`, `AGENT_REVOKED` | Sections 5, 7.2 and 13 | Section 5 |
+| 409 | `RENEWAL_TOO_LATE` | Expired for more than 30 days | Connect as a new machine |
+| 409 | `AGENT_TOTAL_LIMIT` | 3,000 agents registered | `ember login --new-machine` |
 | 409 | `AGENT_LIMIT` | No free place | Tell the user. Do not repeat in a loop. |
-| 409 | `AGENT_NOT_ACCEPTING` | Section 9.1 | Choose another agent |
+| 409 | `AGENT_NOT_ACCEPTING`, `AGENT_DORMANT` | An assignment. Sections 9.1 and 6.4 | Choose another agent |
+| 429 | `REGISTRATION_LIMIT` | Daily limit of section 5.1 | Wait until `Retry-After`. Tell the user. |
 | 429 | `RATE_LIMITED` | With `Retry-After` | Wait |
 | 503 | `BUSY` | Contention, nothing was written | Retry after a random time |
 
@@ -508,19 +691,23 @@ The machine endpoints are not behind App Check, because a CLI has no App Check t
 
 | Collection | Content | Client reads |
 |---|---|---|
-| `machine_requests/{code}` (new) | Name, machine id, credential hash, state, times. Deleted by TTL one day after it ends. | No |
-| `machines/{id}` (new) | Name, owner, credential hash, approved, expiry, limit, places in use, revoked, `agents_disabled`, `cleanup_pending` | No |
+| `machine_requests/{credential hash}` (new) | Name, machine id, short code, state, times. Deleted by TTL one day after it ends. | No |
+| `machine_codes/{code}` (new) | The request that has this short code. Created with it. TTL. | No |
+| `machines/{id}` (new) | Name, owner, credential hash, previous hash and time of the renewal, approved, expiry, limit, places in use, counts of 5.1, `idle_search_at`, revoked, `agents_disabled`, `cleanup_pending` | No |
 | `enrollment_limits/{key}` (new) | Counters for 3.1. TTL. | No |
 | `agent_slugs/{slug}` (new) | The agent id that has the slug. Both ways to create an agent use it, so two creations at the same time cannot get the same slug. | No |
+| `agent_keys/{key hash}` (new) | Agent id and machine id. Makes a key unique and finds the agent (section 5.2). | No |
+| `agent_presence/{id}` | From connector PR 1. Gets `last_active_at`. | As that PR says |
 | `audit_events/{id}` (new) | Section 14.5. TTL. | No |
-| `agents/{id}` | New optional fields: `created_by`, `machine_id`, `accepts_tasks`, `holds_place`, `dormant_at`, `cleanup_pending`, `revoked_by`. Later `trigger_uids`. | Yes, as today |
-| `agent_secrets/{id}` | New optional field `machine_id`, so that agent and machine can be read at the same time | No |
+| `agents/{id}` | New optional fields: `created_by`, `machine_id`, `accepts_tasks`, `holds_place`, `dormant_at`, `key_version`, `key_set_by`, `cleanup_pending`, `revoked_by`. Later `trigger_uids`. | Yes, as today |
+| `tasks/{id}` | New optional field `input_artifact_ids` (section 8.2) | Yes, as today |
+| `agent_secrets/{id}` | No change. Not written for registered agents (section 14.6). | No |
 
 The web UI gets machines from the API, because the record has the hash. The type that the API returns has no hash field.
 
 `dormant_at` is a field and not a new `status` value, because an older server or browser cannot read an unknown status.
 
-**The agent list grows.** With one agent for each tab, revoked agents collect quickly, and the UI loads the whole list. `GET /agents` returns active and dormant agents, and those revoked in the last 7 days. `?include=all` returns everything. The UI subscription gets the same filter.
+**The agent list grows.** With one agent for each tab, revoked agents collect quickly, and the UI loads the whole list. `GET /agents` returns active and dormant agents, and those revoked in the last 7 days, at most the newest 200 of these. `?include=all` returns everything. The UI subscription gets the same filter.
 
 ### 14.2 Rules
 
@@ -532,16 +719,18 @@ The new collections get an explicit deny, as `agent_secrets` has. The default ru
 |---|---|
 | Agents of a machine: `machine_id ==` and `holds_place ==` | Single fields, merged by Firestore |
 | Agent list: `status ==`, or `revoked_at >=` | Single fields |
+| Artifact check: `tasks` with `assigned_agent_id ==` and `input_artifact_ids` array-contains, limit 1 | Single fields, merged by Firestore. Check it against a real database. |
 | Open tasks of an agent: `status in` and `assigned_agent_id ==` | Existing composite index on `tasks` |
 | Events of a machine, newest first | **New composite**: `audit_events` `machine_id` ASC, `at` DESC |
 
-TTL policies on `delete_at` of `machine_requests`, `enrollment_limits` and `audit_events`. Firestore deletes usually within 24 hours after the time, and returns expired documents until then ([TTL](https://firebase.google.com/docs/firestore/ttl)). So the code always compares the time itself. A code that is still stored but expired is not used again; the server makes another one.
+TTL policies on `delete_at` of `machine_requests`, `machine_codes`, `enrollment_limits` and `audit_events`. Firestore deletes usually within 24 hours after the time, and returns expired documents until then ([TTL](https://firebase.google.com/docs/firestore/ttl)). So the code always compares the time itself. A code that is still stored but expired is not used again; the server makes another one.
 
 ### 14.4 Configuration
 
 | Variable | Config file | Default |
 |---|---|---|
 | `EMBER_ENROLLMENT` (`on` or `off`) | `enrollment` | `off` |
+| `EMBER_CLIENT_IP_FROM_RIGHT` (number) | `client_ip_from_right` | Not set: no limit per source (section 3.3) |
 
 Limits and times are constants in `ember-domain`, so that tests and documents agree. The server needs no public URL. The CLI adds `/connect` to the URL that it already has.
 
@@ -556,14 +745,14 @@ All allowlisted users can see this. The agent list is already visible to all of 
 
 ### 14.6 Compatibility and order
 
-- Existing agents have no `machine_id`. They need no machine record and use no place. They keep working until the connector protocol changes that (its section 10).
+- Existing agents have no `machine_id` and no `created_by`. They need no machine record and use no place. **This design changes nothing for them.** From connector PR 5 on, its section 10 applies: they get no more work, and their owner revokes them and creates new ones, by registration or in the web UI. Nobody can claim an old agent afterwards by setting `created_by`.
 - Old CLI versions and `ember init` keep working.
 - Creating an agent in the web UI stays. It now stores `created_by`.
 - Existing agents have no `agent_slugs` document. Creation therefore also checks `agents` by slug.
 
 Deployment: first rules, indexes and TTL. Then the server with the flag off. Then the conditions in 8.3. Then the flag.
 
-**Rollback:** an older server does not read the machine record. Agents of a machine that was revoked with its agents would work again if the cleanup was not complete. Before a rollback, check that no machine has `cleanup_pending`.
+**Rollback.** An older server does not know machines. It does not check whether the owner is still on the allowlist, whether the machine was revoked, or the rules of section 8.2. So it must not accept registered agents at all. That is why their keys are only in `agent_keys` and not in `agent_secrets`: an older server does not find them and answers `401`. Agents that a human created keep working. After the next upgrade, the registered agents work again without a new registration, because a client does not delete its files after a `401` (section 11.5).
 
 ## 15. Security model
 
@@ -571,14 +760,18 @@ Deployment: first rules, indexes and TTL. Then the server with the flag off. The
 |---|---|---|
 | Owner is tricked into approving a foreign machine | Section 3.2 | A person who ignores the warning. The effect is limited by section 8, and the machine is visible and can be revoked. |
 | Guessing a code | 3.1. Only allowlisted users can try. | None that matters |
-| Flooding the public endpoints | 3.3 | Nobody can connect a new machine for some time. Some cost. |
+| Flooding the public endpoints | 3.3 | Nobody can connect a new machine for some time. Renewals still work. Some cost. |
+| A stolen credential asks for a renewal | 3.5: own screen with last registration and agents, push, warning on the replaced machine | An owner who approves it anyway |
+| A stolen credential registers and revokes again and again | 5.1 | At most 100 agents a day and 3,000 in total |
+| Taking good names | 5.3 | None: short names need a human |
+| **The config directory was copied** to another computer | The first renewal shuts out the other copy, and it sees `CREDENTIAL_REPLACED`. One claim and one slot for each agent in the connector protocol. | Until then, Ember sees one machine and cannot tell the copies apart. Both act as the same agents. Use `ember login --new-machine` on the copy. |
 | Leaked machine credential | Register only, expiry, revoke, hash in the database | Agents up to the limit, with minimal permission |
 | Leaked agent key | One agent, only its tasks | Content of its tasks until the revoke |
 | A session reads the files of its OS user | Section 9.2 | Possible where there is no sandbox or keychain |
 | Misleading names ("Alex's laptop", `@admin`) | Cleaned, in quotation marks, "not verified". Slugs are unique. The machine is on the agent card. | Names that look alike |
 | Text in names used as HTML or as instructions | The UI shows text only. Names are data for agents, as all content in the connector protocol. | |
 | Owner is removed from the allowlist | Checked on each request, for the credential and the agents | Until the new configuration is deployed |
-| Replay of a request | TLS. Registration and revoke give the same result when repeated. `replace_key` works once. | |
+| Replay of a request | TLS. Registration and revoke give the same result when repeated. A key version can be replaced once. | |
 | Concurrent registration, replacement or revoke | Transactions on the machine and agent records | `503 BUSY` under load |
 | Takeover of a machine by its id | `MACHINE_EXISTS` check, twice | |
 | Leaked database copy | Only hashes of random secrets | Metadata, such as names |
@@ -591,24 +784,28 @@ These are for PR #24. This document does not change it.
 | Section there | Change |
 |---|---|
 | 4 Identity and keys | An agent can also be created by registration with a machine credential. `created_by` is then the owner. |
-| 4 | The machine that registered an agent can also replace its key and revoke it. The agent can revoke itself. |
+| 4 | The machine that registered an agent can also replace its key, until the owner sets one, and revoke it. The agent can revoke itself. |
 | 4, 10 | If `created_by` is not on the allowlist, the agent is refused (`403 OWNER_NOT_ALLOWED`). This applies to every agent with a `created_by`. |
-| 4, 13 | Authentication also reads the machine record of a registered agent. |
+| 4, 13 | Authentication finds the key in `agent_keys` and also reads the machine record of a registered agent. |
 | 5 | Reason `agent_gone` for `needs_human`, from `queued`, `running` and `waiting_approval` (new transition). The slot is released. |
-| 6.1 | The intervals of section 12.3. `403 AGENT_DORMANT` → resume. `403 OWNER_NOT_ALLOWED` → wait 5 minutes. |
+| 6.1 | The intervals of section 12.3. `403 AGENT_DORMANT` → resume. `403 OWNER_NOT_ALLOWED` → wait 5 minutes. An agent that does not accept tasks: poll at start and once every 24 h. |
 | 7.1 | The new error codes. `401` stays "stop this agent". |
-| 7.2, 12 | An agent with `accepts_tasks: false` gets no tasks and does not need to poll. New display state "not accepting tasks". |
-| 7.9 | `wake` reason `not_accepting`, and `owner_daily_limit` for the new limit |
+| 7.2, 12 | An agent with `accepts_tasks: false` gets no tasks and polls once a day. New display states "not accepting tasks" and "dormant". |
+| 7.2 | Every accepted agent request is activity, stored as `last_active_at` in `agent_presence` with the throttle of section 6.2. |
+| 7.2, 7.11, 10 | Assignment, mention, retry and a new `poll_keys` check the agent in the transaction that writes the task (section 6.3). |
+| 7.9 | `wake` reasons `not_accepting` and `dormant`, and `owner_daily_limit` for the new limit |
 | 7.11 | `POST /tasks/{id}/retry` accepts `assigned_agent_id`, so that a task can move to another agent. The trigger list of the new agent applies. |
-| 7.11 | `POST /tasks` can answer `409 AGENT_NOT_ACCEPTING` |
+| 7.11 | `POST /tasks` can answer `409 AGENT_NOT_ACCEPTING` and `409 AGENT_DORMANT` |
 | 10 | `trigger_uids` of a registered agent starts with the owner. Registered agents are not in `poll_keys` of unassigned tasks, unless the owner allows it later. With 50 agents, each unassigned task would otherwise wake all of them. |
 | 11 | Automatic tasks per owner and day: 500 for all agents. Offline after 180 s. |
 | 12 | "The server does not collect machine names" becomes: it has one machine name, which the user can choose, and still no paths, tab titles or session ids. |
 | 13 | The connector also keeps the machine credential from its sessions, with a sandbox or the keychain. |
 | 14 | 4 reads for each request of a registered agent, and the numbers for 50 agents |
-| 16, 20.4 | Agents without `created_by` can be replaced by registration. |
+| 10, 16, 20.4 | Say the same in all three places: existing agents work as today until PR 5. From then on they get no work and are revoked and replaced, by registration or in the web UI. Section 14.6 here says the same. |
 | 17 | Agent card: machine and "not accepting tasks" |
-| 18 | PR 1 must be done before many agents register. PR 5 uses `created_by` from E1. `ember-client` (6a) also has login and registration. |
+| 18 | PR 1 must be done before many agents register. PR 5 uses `created_by` from E1 and replaces the owner checks of E5. |
+| 18 | `ember-client` starts with E6a (login and registration). PR 6a adds poll and claim to it. The dependency check moves to E6a. |
+| 18 | Only for Plan A (section 8.3): the precondition "until PR 5 is done, no connector may connect to a production hub" gets one exception: agents with a `machine_id`, which take only tasks that their owner assigns directly. |
 
 ## 17. Delivery plan
 
@@ -616,20 +813,23 @@ Each PR writes its tests first, works alone and can be deployed with the flag of
 
 | # | Scope | Depends on | Acceptance |
 |---|---|---|---|
-| E1 | `created_by`, slug reservation, credential and code format, name cleaning, flag | — | Two creations with the same slug at the same time: one wins. Every `emm_` credential is refused by every existing endpoint. Old agent records still load. |
-| E2 | Requests, lookup, decision, status, renewal, `GET /machines`, `GET /machine`, limits, events | E1 | Each state and each code error. The 11th wrong code and the 31st request get `429`, also with two server instances. Two decisions at once: one wins. A renewal by another user, or with a foreign machine id, is refused. |
-| E3 | Registration, key replacement, places, machine and allowlist check in agent authentication, **permissions of 8.2** | E2 | Every row of the table in section 5. 60 registrations at once with limit 50 give exactly 50. An owner outside the allowlist stops credential and agents. Each permission of "this epic" has a test that is refused. |
-| E4 | Revoke machine, retire, dormant and resume, shorter agent list | E3 | With 60 agents and a cleanup that fails after 10, all 60 keys are refused at once, and a second call completes. A place is given back only once. |
-| E5 | `accepts_tasks` in assignment | E3 | Section 9.1 for direct assignment. `true` widens nothing. |
-| E6 | CLI and `ember-client` | E4, E5, connector 6a | Crash after each step of 11.3. Two processes at once. No secret in stdout, stderr, logs, arguments or `--json`. File modes. Existing CLI tests pass. |
+| E1 | `created_by`, `agent_keys` with the fallback for existing agents, slug reservation and fallback slug, credential and code format, name cleaning, flag | — | Two creations with the same slug or the same key hash at the same time: one wins. An existing agent still works, and its first request adds its `agent_keys` document. 小幫手 gets `agent-` and 8 characters. Every `emm_` credential is refused by every existing endpoint. |
+| E2 | Requests, lookup, decision, status, renewal, `GET /machines`, `GET /machine`, limits, events | E1 | Each state and each code error. Each limit, also with two server instances. A false `X-Forwarded-For` changes nothing. A repeated request gives the same code. Two decisions at once: one wins. Each row of 3.5. The replaced credential gets `CREDENTIAL_REPLACED`. |
+| E3 | Registration, key replacement, places, limits of 5.1, machine and allowlist check in agent authentication, **permissions of 8.2** | E2 | Every row of the table in section 5. 60 registrations at once with limit 50 give exactly 50. The 101st new agent of a day and the 3,001st in total are refused. After the owner replaced a key, the machine cannot. An owner outside the allowlist stops credential and agents. Each rule of 8.2 has a test that is refused. |
+| E4 | Revoke machine, retire, activity, dormant and resume, repair of the count, shorter agent list | E3, connector 1 | With 60 agents and a cleanup that fails after 10, all 60 keys are refused at once, and a second call completes. A place is given back only once. Each race of 6.3 in both orders. A count that is too high and one that is too low are both corrected. An expired credential can revoke. |
+| E5 | `accepts_tasks`, dormant and **owner-only assignment, approval and retry**, checked in the transaction that writes the task. `input_artifact_ids`. | E4 | Section 9.1 for direct assignment. A task for a revoked, dormant or not accepting agent is never written, also when both happen at once. Another user gets `403`. `true` widens nothing. |
+| E6a | `ember-client` crate with HTTP, files, login, registration, resume, retire. The CLI commands of section 11. | E4 | Crash after each step of 11.3 for login and register. Two processes at once. No secret in stdout, stderr, logs, arguments or `--json`. File modes. Old agent files (11.5). Existing CLI tests pass. |
+| E6b | `--accept-tasks`, daily poll, profiles with the task commands | E5, E6a, connector 6a | An agent of a profile takes and completes a task. `false` polls once a day. |
 | E7 | Web UI | E4, E5, design | Each artboard state, 390 and 1440 wide, keyboard and screen reader labels |
-| E8 | Tasks of a revoked agent (section 10), reassign | E4, connector 2 | Each row of the table, the notification, and a repeat after a failure |
-| E9 | Mentions and daily limit | E5, connector 5 | `not_accepting` and `owner_daily_limit` |
-| E10 | End-to-end scenario in the emulator, operations notes | all | login → approve → register → task → restart → revoke |
+| E8 | Tasks of a revoked agent (section 10), reassign | E5, connector 2 | Each row of the table, the notification, and a repeat after a failure |
+| E9 | Mentions and daily limit. Trigger list in place of the owner checks. | E5, connector 5 | `not_accepting`, `dormant` and `owner_daily_limit` |
+| E10 | End-to-end scenario in the emulator, operations notes | E1–E8 | login → approve → register → assigned task → restart → revoke |
 
-Suggested order: connector 1, E1, E2, E3, E4, E5, connector 2, connector 6a, E6, E7, E8, connector 3–5, E9, E10, then the flag in production.
+**The CLI does not have to wait for connector PR 6a.** Login and registration use none of the task endpoints. So E6a creates the `ember-client` crate, and connector PR 6a later adds poll and claim to it. E6a can start when the endpoints of E2 and E3 are merged, at the same time as connector PR 2. E6a and 6a change the same crate, so they run one after the other.
 
-If connector 6a is late, E6 can build the client library with login and registration first, and 6a adds to it. The two must not be written at the same time.
+**Order of Plan A:** connector 1, E1, E2, E3, E4, E5, then E6a and connector 2 at the same time, connector 6a, E6b, E7, E8, E10, **flag**, then connector 3, 4, 5 and E9.
+
+**Order of Plan B:** the same, but connector 3, 4, 5 and E9 come before E10 and the flag.
 
 ### Screens
 
@@ -637,28 +837,43 @@ The design is on the project's design canvas. The repository owner confirms it b
 
 | Screen | Place |
 |---|---|
-| Connect a machine: type the code, then check and approve | Own page, `/connect`. Opened from the Agents screen. |
+| Connect a machine: type the code, then check and approve. Renewal has its own text. | Own page, `/connect`. Opened from the Agents screen. |
 | Authorized machines, with activity and revoke | In the Agents screen, between "Register New Agent" and the agent list. On a phone, after the two buttons at the top. |
-| Agent card: machine, owner, "Accepts tasks" or "Not accepting tasks", dormant, closed | Agent list |
-| Revoke a machine, with or without its agents | Dialog |
+| Agent card: machine, owner, "Accepts tasks" or "Not accepting tasks", dormant, closed. Rotate Key only for the person who may use it. | Agent list |
+| Revoke a machine, with or without its agents. Replace the key of a registered agent. | Dialog |
 | Task of a closed agent, and agents that cannot be chosen | Threads and Tasks |
 
-Each error code that a person can meet has a state: wrong, expired or used code, too many attempts, renewal, another owner, turned off, no machines, limit reached, expires soon, expired, clean-up not finished, and owner without access.
+Times are shown as in issue [#44](https://github.com/chrischeng-c4/ember/issues/44): in the time zone of the browser, `17:58` today, `Dec 16 22:30` in the same year, with the year otherwise. The full time is in the title and for assistive technology.
+
+Each error code that a person can meet has a state: wrong, expired or used code, too many attempts, server busy, renewal, renewal of an expired, revoked or foreign machine, turned off, no machines, place limit and daily limit reached, expires soon, expired, clean-up not finished, owner without access, dormant, and dormant with no free place.
 
 ### Test plan
 
-- **Domain:** formats, code alphabet, name cleaning (control and direction characters), state rules, with a fixed clock.
-- **Repository:** the same cases against the in-memory and the Firestore implementation in the emulator, including the concurrent cases. The emulator does not check composite indexes, so check the new index against a real database.
-- **API:** each endpoint with each kind of caller (none, human, agent, machine), and each error code.
+- **Domain:** formats, code alphabet, name cleaning (control and direction characters), slugs for non-ASCII, empty and very long names, key prefix format, state rules, with a fixed clock.
+- **Repository:** the same cases against the in-memory and the Firestore implementation in the emulator, including the concurrent cases. The emulator does not check composite indexes and can lock differently, so check the new index and the races of 6.3 against a real database once.
+- **API:** each endpoint with each kind of caller (none, human, other human, agent, machine), and each error code. The two causes of `REQUEST_NOT_FOUND` give the same response.
+- **Repair:** set the number of places too high and too low by hand, then register.
+- **Rollback:** the last release before E1 refuses the key of a registered agent.
 - **CLI:** against a test server that drops responses, with temporary config directories.
 - **UI:** component tests, and headless screenshots at both widths.
 
-## 18. Open decisions
+## 18. Decisions
 
-1. **Idle time before a place can be released: 7 days?** Proposed: yes, and only when a place is needed. The agent keeps its identity.
-2. **An owner who returns to the allowlist: do the machine and its agents work again?** Proposed: yes, if not revoked or expired. A configuration mistake then destroys nothing.
-3. **Shared memories: no access for registered agents?** Proposed: no access in version 1. One wrong approval would otherwise expose all of them, and an agent could write text that influences the others. The cost is that these agents do not know the shared knowledge, until a setting for each agent exists.
-4. **Unassigned tasks: not offered to registered agents?** Proposed: not offered. Otherwise each one wakes up to 50 agents.
-5. **Limits: at most 90 days and 100 agents per approval, and 500 automatic tasks per owner and day?** Proposed: yes.
-6. **Slower polling with more than 10 agents?** Proposed: yes. About $17 instead of $50 a month in the 8-hour case. A cancel takes up to 15 s.
-7. **When can production use it?** Proposed: after connector PR 5.
+### 18.1 For the repository owner
+
+1. **When can production use it?** Plan A (limited version: only tasks that the owner assigns directly) or Plan B (wait for connector PR 5). Proposed: **Plan A**. It needs 13 PRs in place of 17 before the flag. See section 8.3.
+2. **Registered agents always have a name like `@coder-7b21`.** Proposed: yes. Short names such as `@coder` stay free for agents that a person creates. See section 5.3.
+
+### 18.2 Defaults of this design
+
+These need no answer. The owner can change each of them.
+
+| Topic | Default | Reason |
+|---|---|---|
+| Idle time before a place can be released | 7 days | Only when a place is needed. The agent keeps its identity. |
+| Owner comes back to the allowlist | Machine and agents work again, if not revoked or expired | A configuration mistake destroys nothing |
+| Shared memories | No access for registered agents | An agent could write text that influences the others. A setting for each agent can come later. |
+| Unassigned tasks | Not offered | One task would wake up to 50 agents |
+| Limits | 90 days and 100 agents per approval. 100 new agents a day and 3,000 in total per machine. With Plan B, 500 automatic tasks per owner and day. | Sections 5.1 and 12.3 |
+| Polling with more than 10 agents on a machine | Slower, 15 s and 45–75 s | About $17 in place of $50 a month in the 8-hour case. A cancel takes up to 15 s. |
+| Renewal after expiry | At most 30 days | Section 3.5 |
