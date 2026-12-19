@@ -8,7 +8,7 @@ use weave_surface::{
 };
 
 use super::confirm::{open_confirm, render_confirm};
-use super::icons;
+use super::icons::{self, outline};
 use super::shared::{
     failure_message, form_alert, form_dialog, format_timestamp, new_button, parse_csv_list,
     screen_header,
@@ -188,6 +188,7 @@ fn render_search(state: WorkspaceState) -> View {
     let field = text_field(
         TextFieldOptions::new("ember-memory-search", "q", "Search")
             .kind(TextFieldKind::Search)
+            .trailing_icon(MaterialSymbol::Search)
             .value(&value)
             .placeholder("Search memories by keyword...")
             .on_input(WeaveHandler::new(move |ev: weave::Event| {
@@ -295,7 +296,7 @@ fn render_memory_form(state: WorkspaceState) -> View {
             if saving { "Saving..." } else { "Save Memory" },
             ButtonAction::Command(WeaveHandler::new(move |_| save_memory(state))),
         )
-        .leading_icon(MaterialSymbol::Add),
+        .leading_icon(MaterialSymbol::Check),
     );
     view! {
         <h3 class="ember-form-title">"Add Shared Memory"</h3>
@@ -427,6 +428,7 @@ fn render_memory_card(state: WorkspaceState, memory: MemoryEntry) -> View {
         .on("click", move |_| {
             open_confirm(state, ConfirmKind::Delete, &id, &title);
         })
+        .child(outline(icons::TRASH))
         .child("Delete");
     let scope = match memory.scope {
         MemoryScope::Shared => view! {

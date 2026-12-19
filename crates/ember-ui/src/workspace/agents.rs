@@ -8,7 +8,7 @@ use weave_surface::{
 };
 
 use super::confirm::{open_confirm, render_confirm};
-use super::icons;
+use super::icons::{self, outline};
 use super::shared::{
     failure_message, form_alert, form_dialog, format_timestamp, new_button, parse_csv_list,
     screen_header,
@@ -208,7 +208,10 @@ fn render_issued_key(state: WorkspaceState) -> View {
     view! {
         <div class="ember-key-banner" role="alert">
             <div class="ember-key-header">
-                <strong>"One-Time API Key for " {banner.agent_name}</strong>
+                <div class="ember-key-title">
+                    {outline(icons::KEY)}
+                    <strong>"One-Time API Key for " {banner.agent_name}</strong>
+                </div>
                 <div class="ember-key-actions">{copy}{dismiss}</div>
             </div>
             <p>"Copy this key now. For security, Ember only stores a hash and will never display this key again."</p>
@@ -421,6 +424,11 @@ fn ask_button(
         .attr("class", class)
         .attr("aria-label", format!("{label}: {target}"))
         .on("click", move |_| open_confirm(state, kind, &id, &target))
+        .child(if kind == ConfirmKind::Rotate {
+            outline(icons::KEY)
+        } else {
+            View::Empty
+        })
         .child(label)
         .into()
 }

@@ -2,7 +2,7 @@
 
 use ember_domain::{AgentProfile, RotateKeyResponse};
 use weave::{View, el};
-use weave_surface::{DialogOptions, WeaveHandler, dialog};
+use weave_surface::{DialogOptions, MaterialSymbol, WeaveHandler, dialog};
 
 use super::agents::{load_agents, show_key, store_agent};
 use super::memories::{forget_memory, load_memories};
@@ -119,6 +119,7 @@ pub(super) fn render_confirm(state: WorkspaceState) -> View {
 
     let shown = confirm.clone();
     let mut options = DialogOptions::new(DIALOG_ID, &headline)
+        .icon(MaterialSymbol::Warning)
         .supporting_text(&text)
         .body(error)
         .action(cancel)

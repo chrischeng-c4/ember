@@ -57,4 +57,4 @@
 | 差異 | 原因 |
 |---|---|
 | 欄位沒有內容且未聚焦時，標籤在框內，看不到 placeholder | weave-surface text field 的預設行為 |
-| 搜尋欄的清除／放大鏡圖示用瀏覽器預設 | weave-surface search text field |
+| agent 範圍的記憶顯示 `Agent: <slug>`；建立者不顯示 | 和設計的卡片一致 |

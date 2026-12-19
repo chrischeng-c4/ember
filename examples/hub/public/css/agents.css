@@ -19,6 +19,11 @@
   line-height: 32px;
 }
 
+.ember-screen-header h2:focus-visible {
+  outline: 3px solid var(--md-sys-color-primary);
+  outline-offset: 2px;
+}
+
 .ember-screen-header p {
   margin-top: 4px;
   color: var(--md-sys-color-on-surface-variant);
@@ -163,6 +168,10 @@
 }
 
 .ember-card-button {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 8px;
   height: 40px;
   padding: 0 16px;
   border: 1px solid var(--md-sys-color-outline);
@@ -187,6 +196,13 @@
 .ember-card-button[aria-disabled="true"] {
   opacity: 0.38;
   cursor: default;
+}
+
+.ember-card-button .ember-icon,
+.ember-key-title .ember-icon {
+  flex: none;
+  width: 18px;
+  height: 18px;
 }
 
 /* Forms: in the page on wide screens. */
@@ -256,6 +272,17 @@
   gap: 20px;
 }
 
+/* A floated label sits on the outline, not under it, in the form's own colour. */
+.ember-form-body .sm-text-field__label {
+  z-index: 1;
+}
+
+@media (min-width: 861px) {
+  .ember-form-dialog:not(:modal) .sm-text-field {
+    --md-sys-color-surface: var(--md-sys-color-surface-container);
+  }
+}
+
 .ember-form-body .sm-text-field {
   width: 100%;
   --sm-text-field-default-width: 100%;
@@ -281,10 +308,23 @@
   overflow-wrap: anywhere;
 }
 
+#ember-confirm .sm-dialog__header--centered {
+  align-items: flex-start;
+  text-align: start;
+}
+
+#ember-confirm .sm-dialog__icon {
+  color: var(--md-sys-color-error);
+}
+
+#ember-confirm-cancel {
+  border-color: transparent;
+}
+
 #ember-confirm .ember-confirm-accept {
-  border-color: var(--md-sys-color-primary);
-  background: var(--md-sys-color-primary);
-  color: var(--md-sys-color-on-primary);
+  border-color: var(--md-sys-color-error);
+  background: var(--md-sys-color-error);
+  color: var(--md-sys-color-on-error);
 }
 
 /* One-time API key */
@@ -308,8 +348,15 @@
   gap: 8px 12px;
 }
 
+.ember-key-title {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+}
+
 .ember-key-banner .sm-button {
   --sm-button-color: var(--md-sys-color-on-primary-container);
+  border-color: currentColor;
 }
 
 .ember-key-value {
