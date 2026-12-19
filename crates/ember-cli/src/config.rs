@@ -1,6 +1,8 @@
 use std::fs;
+use std::io::Write;
 use std::path::{Path, PathBuf};
 
+use reqwest::Url;
 use serde::{Deserialize, Serialize};
 
 use crate::error::CliError;
@@ -38,9 +40,12 @@ pub fn load_config(path: &Path) -> Result<Option<EmberConfig>, CliError> {
     match fs::read_to_string(path) {
         Ok(raw) => {
             let cfg: EmberConfig = serde_json::from_str(&raw).map_err(|err| {
+                // The serde message can quote file content, so report the position only.
                 CliError::Config(format!(
-                    "failed to parse config file {}: {err}",
-                    path.display()
+                    "failed to parse config file {} at line {}, column {}",
+                    path.display(),
+                    err.line(),
+                    err.column()
                 ))
             })?;
             Ok(Some(cfg))
@@ -50,14 +55,12 @@ pub fn load_config(path: &Path) -> Result<Option<EmberConfig>, CliError> {
     }
 }
 
-/// Saves configuration as pretty JSON and restricts permissions to `0600` on Unix.
+/// Saves configuration as pretty JSON.
+///
+/// The file is replaced atomically by a new file that only the owner can read and write
+/// (`0600` on Unix). A symlink at `path` is replaced too: its target is not changed.
+/// Directories that this function creates get `0700`; existing ones are not changed.
 pub fn save_config(path: &Path, config: &EmberConfig) -> Result<(), CliError> {
-    if let Some(parent) = path.parent()
-        && !parent.as_os_str().is_empty()
-    {
-        fs::create_dir_all(parent)?;
-    }
-
     let normalized = EmberConfig {
         url: normalize_url(&config.url)?,
         api_key: config.api_key.trim().to_owned(),
@@ -65,17 +68,64 @@ pub fn save_config(path: &Path, config: &EmberConfig) -> Result<(), CliError> {
     if normalized.api_key.is_empty() {
         return Err(CliError::InvalidInput("api_key must not be empty".into()));
     }
-
     let json = serde_json::to_string_pretty(&normalized)?;
-    fs::write(path, format!("{json}\n"))?;
 
+    let file_name = path
+        .file_name()
+        .ok_or_else(|| CliError::InvalidInput("config path must name a file".into()))?;
+    let parent = match path.parent() {
+        Some(parent) if !parent.as_os_str().is_empty() => parent,
+        _ => Path::new("."),
+    };
+    create_private_dirs(parent)?;
+
+    let mut temp_name = std::ffi::OsString::from(".");
+    temp_name.push(file_name);
+    temp_name.push(format!(".{}.tmp", uuid::Uuid::new_v4().simple()));
+    let temp = parent.join(temp_name);
+
+    let file = create_private_file(&temp)?;
+    let result = write_all_and_sync(file, format!("{json}\n").as_bytes())
+        .and_then(|()| fs::rename(&temp, path));
+    if result.is_err() {
+        // Best effort: the write error is the one to report.
+        let _ = fs::remove_file(&temp);
+    }
+    Ok(result?)
+}
+
+fn create_private_dirs(dir: &Path) -> std::io::Result<()> {
+    let mut builder = fs::DirBuilder::new();
+    builder.recursive(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::DirBuilderExt;
+        builder.mode(0o700);
+    }
+    builder.create(dir)
+}
+
+/// Creates a new file. It fails if anything, a symlink included, already has this name.
+fn create_private_file(path: &Path) -> std::io::Result<fs::File> {
+    let mut options = fs::OpenOptions::new();
+    options.write(true).create_new(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.mode(0o600);
+    }
+    options.open(path)
+}
+
+fn write_all_and_sync(mut file: fs::File, bytes: &[u8]) -> std::io::Result<()> {
+    // The umask can remove bits from the mode at creation; set the exact mode.
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;
-        fs::set_permissions(path, fs::Permissions::from_mode(0o600))?;
+        file.set_permissions(fs::Permissions::from_mode(0o600))?;
     }
-
-    Ok(())
+    file.write_all(bytes)?;
+    file.sync_all()
 }
 
 /// Resolves credentials by preferring CLI flags/env vars and falling back to the config file.
@@ -120,18 +170,60 @@ pub fn resolve_credentials(
     Ok(EmberConfig { url, api_key })
 }
 
-/// Trims whitespace and trailing slashes from a base URL.
+/// Checks a hub base URL and returns it in canonical form without trailing slashes.
+///
+/// `https` is accepted for every host, `http` for loopback hosts only. User info, a query
+/// and a fragment are rejected. The error messages never repeat the input, because a
+/// wrong value can be a secret.
 pub fn normalize_url(raw: &str) -> Result<String, CliError> {
-    let trimmed = raw.trim().trim_end_matches('/');
+    let trimmed = raw.trim();
     if trimmed.is_empty() {
         return Err(CliError::InvalidInput("URL must not be empty".into()));
     }
-    if !trimmed.starts_with("http://") && !trimmed.starts_with("https://") {
-        return Err(CliError::InvalidInput(format!(
-            "URL must start with http:// or https://, got: {trimmed}"
-        )));
+    let url = Url::parse(trimmed).map_err(|err| {
+        CliError::InvalidInput(format!(
+            "invalid URL ({err}): use https://<host>, or http:// for this machine only"
+        ))
+    })?;
+    match url.scheme() {
+        "https" => {}
+        "http" if is_loopback(&url) => {}
+        "http" => {
+            return Err(CliError::InvalidInput(
+                "http:// is allowed only for localhost, 127.0.0.0/8 and [::1]; \
+                 use https:// for other hosts"
+                    .into(),
+            ));
+        }
+        _ => {
+            return Err(CliError::InvalidInput(
+                "URL must start with http:// or https://".into(),
+            ));
+        }
     }
-    Ok(trimmed.to_owned())
+    if !url.username().is_empty() || url.password().is_some() {
+        return Err(CliError::InvalidInput(
+            "URL must not contain a user name or password".into(),
+        ));
+    }
+    if url.query().is_some() || url.fragment().is_some() {
+        return Err(CliError::InvalidInput(
+            "URL must not contain a query or a fragment".into(),
+        ));
+    }
+    Ok(url.as_str().trim_end_matches('/').to_owned())
+}
+
+/// Whether the host of `url` is this machine: `localhost` or a loopback IP address.
+pub(crate) fn is_loopback(url: &Url) -> bool {
+    let Some(host) = url.host_str() else {
+        return false;
+    };
+    let address = host.trim_start_matches('[').trim_end_matches(']');
+    host == "localhost"
+        || address
+            .parse::<std::net::IpAddr>()
+            .is_ok_and(|ip| ip.is_loopback())
 }
 
 #[cfg(test)]
@@ -170,15 +262,15 @@ mod tests {
         save_config(
             &path,
             &EmberConfig {
-                url: "http://file.local".into(),
+                url: "https://file.local".into(),
                 api_key: "emb_file".into(),
             },
         )
         .expect("save");
 
         let resolved =
-            resolve_credentials(Some("http://flag.local/"), None, Some(&path)).expect("resolve");
-        assert_eq!(resolved.url, "http://flag.local");
+            resolve_credentials(Some("https://flag.local/"), None, Some(&path)).expect("resolve");
+        assert_eq!(resolved.url, "https://flag.local");
         assert_eq!(resolved.api_key, "emb_file");
 
         let _ = fs::remove_dir_all(&dir);
