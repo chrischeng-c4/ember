@@ -666,37 +666,65 @@ mod tests {
 
     #[test]
     fn a_shared_card_says_who_wrote_it_before_the_tags() {
-        let by = |who: &str| {
-            let mut m = memory("m1", "t");
+        let by = |id: &str, who: &str| {
+            let mut m = memory(id, "t");
             m.created_by = who.into();
             m
         };
-        let state = loaded(vec![by("user-a"), by("agent-1"), by("someone-else")]);
+        let mut own_note = by("m4", "agent-1");
+        own_note.scope = MemoryScope::Agent("agent-1".into());
+        let state = loaded(vec![
+            by("m1", "user-a"),
+            by("m2", "agent-1"),
+            by("m3", "someone-else"),
+            own_note,
+        ]);
         state.auth_user.1.set(Some(crate::bridge::AuthUser {
             uid: "user-a".into(),
-            email: String::new(),
+            email: "a@example.test".into(),
             display_name: String::new(),
             is_demo: false,
         }));
+        let labels = |out: &str| -> Vec<String> {
+            out.split("<span class=\"ember-tag\">By ")
+                .skip(1)
+                .map(|rest| rest.split('<').next().unwrap_or_default().to_owned())
+                .collect()
+        };
+        let draw = || weave::render(render_memory_cards(state)).html;
+
+        // Without the agents list, an id may be a person or an agent.
+        let out = draw();
+        assert_eq!(
+            labels(&out),
+            ["You", "another user or agent", "another user or agent"]
+        );
+
         state.agents.1.set(vec![ember_domain::AgentProfile {
             id: "agent-1".into(),
-            name: "Builder".into(),
+            name: "<b>Builder</b>".into(),
             slug: "builder".into(),
             description: String::new(),
             capabilities: Vec::new(),
-            status: ember_domain::AgentStatus::Active,
+            status: ember_domain::AgentStatus::Revoked,
             key_prefix: "emb".into(),
             last_polled_at: None,
             created_at: Utc::now(),
             updated_at: Utc::now(),
             revoked_at: None,
         }]);
-        let out = weave::render(render_memory_cards(state)).html;
-        for label in ["By You", "By Builder", "By another user"] {
-            let at = out.find(label).unwrap_or_else(|| panic!("{label}: {out}"));
-            let tag = at + out[at..].find("ops").expect("tags follow");
-            assert!(!out[at..tag].contains("</article>"), "{out}");
+        state.agents_loaded.1.set(true);
+        let out = draw();
+        assert_eq!(labels(&out).len(), 3, "not on the agent's own note: {out}");
+        assert_eq!(labels(&out)[1], "&lt;b&gt;Builder&lt;/b&gt;");
+        assert_eq!(labels(&out)[2], "another user");
+        assert!(out.contains("Agent: builder"), "{out}");
+        for hidden in ["someone-else", "user-a", "a@example.test"] {
+            assert!(!out.contains(hidden), "{hidden}: {out}");
         }
-        assert!(!out.contains("someone-else"), "no raw ids: {out}");
+        assert!(out.find("By You") < out.find(">ops<"), "before the tags");
+
+        state.agents_failed.1.set(true);
+        assert_eq!(labels(&draw())[2], "another user or agent");
     }
 }
