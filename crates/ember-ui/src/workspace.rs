@@ -143,6 +143,11 @@ fn apply_auth_user(state: WorkspaceState, user: Option<bridge::AuthUser>) {
     }
 }
 
+/// Makes `user` the signed-in user.
+fn adopt_user(state: WorkspaceState, user: bridge::AuthUser) {
+    state.auth_user.1.set(Some(user));
+}
+
 fn setup_collection_subscriptions(state: WorkspaceState) {
     #[cfg(target_arch = "wasm32")]
     {
@@ -204,5 +209,72 @@ mod tests {
         apply_auth_user(state, None);
         assert!(!state.conversation_open.0.get_untracked());
         assert!(state.composer_texts.0.get_untracked().is_empty());
+    }
+
+    #[test]
+    fn switching_accounts_without_signing_out_forgets_the_last_one() {
+        let user = |uid: &str| bridge::AuthUser {
+            uid: uid.into(),
+            email: String::new(),
+            display_name: String::new(),
+            is_demo: false,
+        };
+        for direct in [false, true] {
+            let state = WorkspaceState::new();
+            apply_auth_user(state, Some(user("a")));
+            state.issued_key.1.set(Some(state::IssuedKeyBanner {
+                agent_id: "a1".into(),
+                agent_name: "Bot".into(),
+                api_key: "emb_secret".into(),
+            }));
+            state.confirm.1.set(Some(state::Confirm {
+                kind: state::ConfirmKind::Revoke,
+                id: "a1".into(),
+                name: "Bot".into(),
+            }));
+            state.confirm_pending.1.update(|p| {
+                p.insert((state::ConfirmKind::Revoke, "a1".into()));
+            });
+            state.new_agent_name.1.set("draft".into());
+            state.new_mem_title.1.set("draft".into());
+            state
+                .composer_texts
+                .1
+                .update(|t| drop(t.insert("t1".into(), "draft".into())));
+            state.selected_thread_id.1.set(Some("t1".into()));
+            state.set_notice("about a");
+            let before = state.session.0.get_untracked();
+
+            // The auth gate sets the user itself, before the listener reports.
+            if direct {
+                adopt_user(state, user("b"));
+            }
+            apply_auth_user(state, Some(user("b")));
+
+            assert!(state.issued_key.0.get_untracked().is_none());
+            assert!(state.confirm.0.get_untracked().is_none());
+            assert!(state.confirm_pending.0.get_untracked().is_empty());
+            assert!(state.new_agent_name.0.get_untracked().is_empty());
+            assert!(state.new_mem_title.0.get_untracked().is_empty());
+            assert!(state.composer_texts.0.get_untracked().is_empty());
+            assert!(state.selected_thread_id.0.get_untracked().is_none());
+            assert!(state.notice_banner.0.get_untracked().is_none());
+            assert_ne!(state.session.0.get_untracked(), before);
+        }
+    }
+
+    #[test]
+    fn the_same_account_reported_again_keeps_its_drafts() {
+        let user = || bridge::AuthUser {
+            uid: "a".into(),
+            email: String::new(),
+            display_name: String::new(),
+            is_demo: false,
+        };
+        let state = WorkspaceState::new();
+        apply_auth_user(state, Some(user()));
+        state.new_agent_name.1.set("draft".into());
+        apply_auth_user(state, Some(user()));
+        assert_eq!(state.new_agent_name.0.get_untracked(), "draft");
     }
 }

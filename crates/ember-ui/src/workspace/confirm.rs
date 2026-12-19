@@ -46,6 +46,14 @@ fn cancel_confirm(state: WorkspaceState) {
     bridge::focus_or(&format!("{prefix}-{}", confirm.id), "ember-screen-title");
 }
 
+/// The element was closed. `true` if it has to be opened again.
+fn dialog_closed(state: WorkspaceState, shown: &Confirm) -> bool {
+    if state.confirm.0.get_untracked().as_ref() == Some(shown) {
+        cancel_confirm(state);
+    }
+    false
+}
+
 /// Forgets the dialog and the actions of a user who signs out.
 pub(super) fn reset_confirm(state: WorkspaceState) {
     state.confirm.1.set(None);
@@ -126,8 +134,9 @@ pub(super) fn render_confirm(state: WorkspaceState) -> View {
         .action(accept);
     // Escape and a click outside close the element by themselves.
     options = options.on_close(WeaveHandler::new(move |_| {
-        if state.confirm.0.get_untracked().as_ref() == Some(&shown) {
-            cancel_confirm(state);
+        if dialog_closed(state, &shown) {
+            bridge::show_modal(DIALOG_ID);
+            bridge::focus(CANCEL_ID);
         }
     }));
     let view = dialog(options).unwrap_or(View::Empty);
@@ -433,5 +442,47 @@ mod tests {
     #[test]
     fn a_memory_id_stays_one_path_segment() {
         assert_eq!(memory_path("a/b?c"), "/api/v1/memories/a%2Fb%3Fc");
+    }
+
+    #[test]
+    fn a_dialog_closed_while_sending_stays_until_the_reply() {
+        let state = on_agents();
+        open_confirm(state, ConfirmKind::Revoke, "a1", "Bot");
+        let (confirm, ticket) = begin_confirmed(state).unwrap();
+        assert!(dialog_closed(state, &confirm), "open it again");
+        assert_eq!(state.confirm.0.get_untracked().as_ref(), Some(&confirm));
+        let out = html(render_confirm(state));
+        assert!(out.contains("Sending"), "{out}");
+
+        apply_confirmed(state, &confirm, ticket, Err(busy()));
+        assert!(!dialog_closed(state, &confirm), "closable after the reply");
+        assert!(state.confirm.0.get_untracked().is_none());
+    }
+
+    #[test]
+    fn a_target_that_is_gone_closes_the_dialog_and_is_said_once() {
+        let gone = || ApiError {
+            status: 404,
+            code: "NOT_FOUND".into(),
+            message: "no such item".into(),
+        };
+        let state = on_agents();
+        state.memories.1.set(vec![memory("m1"), memory("m2")]);
+        for (kind, id) in [
+            (ConfirmKind::Delete, "m2"),
+            (ConfirmKind::Revoke, "a1"),
+            (ConfirmKind::Rotate, "a2"),
+        ] {
+            state.clear_error();
+            open_confirm(state, kind, id, id);
+            let (confirm, ticket) = begin_confirmed(state).unwrap();
+            apply_confirmed(state, &confirm, ticket, Err(gone()));
+            assert!(state.confirm.0.get_untracked().is_none(), "{kind:?}");
+            assert!(state.confirm_error.0.get_untracked().is_none(), "{kind:?}");
+            let banner = state.error_banner.0.get_untracked().unwrap_or_default();
+            assert!(banner.contains("no longer exists"), "{banner}");
+        }
+        assert_eq!(state.memories.0.get_untracked().len(), 1);
+        assert!(state.agents.0.get_untracked().is_empty());
     }
 }
