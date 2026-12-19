@@ -36,6 +36,8 @@ Start the local Firebase Auth + Firestore Emulators and run the reference hub:
 - Auth Emulator: `127.0.0.1:9099`
 - Firestore Emulator: `127.0.0.1:8080`
 
+These are the default ports. To change them, run two at the same time, or clean up, see [Local emulators](docs/development/local-emulators.md).
+
 ## End-to-End Emulator Verification
 
 Run the 10-scenario E2E suite against local Firebase Emulators:
