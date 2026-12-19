@@ -306,7 +306,7 @@ If registration opened with today's permissions, one wrong approval would give u
 
 An approved machine may register agents. That does not mean that they take work. The connector decides that, for example Hangar for each workspace, with its own limits for parallel and daily work.
 
-- `accepts_tasks` is on the agent record. The default is `false`.
+- `accepts_tasks` is on the agent record. For an agent that registers itself, the default is `false`. A record without the field (every agent that exists today, and agents created in the web UI) counts as `true`.
 - The connector sets it at registration, and later with `PUT /agent/availability` and `{"accepts_tasks": true}`, with the agent key.
 - **It can only reduce.** A task reaches an agent when the owner's rules allow it **and** the agent accepts tasks. `true` never widens `trigger_uids` or any other permission.
 
@@ -630,6 +630,20 @@ Each PR writes its tests first, works alone and can be deployed with the flag of
 Suggested order: connector 1, E1, E2, E3, E4, E5, connector 2, connector 6a, E6, E7, E8, connector 3–5, E9, E10, then the flag in production.
 
 If connector 6a is late, E6 can build the client library with login and registration first, and 6a adds to it. The two must not be written at the same time.
+
+### Screens
+
+The design is on the project's design canvas. The repository owner confirms it before E7.
+
+| Screen | Place |
+|---|---|
+| Connect a machine: type the code, then check and approve | Own page, `/connect`. Opened from the Agents screen. |
+| Authorized machines, with activity and revoke | In the Agents screen, between "Register New Agent" and the agent list. On a phone, after the two buttons at the top. |
+| Agent card: machine, owner, "Accepts tasks" or "Not accepting tasks", dormant, closed | Agent list |
+| Revoke a machine, with or without its agents | Dialog |
+| Task of a closed agent, and agents that cannot be chosen | Threads and Tasks |
+
+Each error code that a person can meet has a state: wrong, expired or used code, too many attempts, renewal, another owner, turned off, no machines, limit reached, expires soon, expired, clean-up not finished, and owner without access.
 
 ### Test plan
 
