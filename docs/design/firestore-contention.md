@@ -1,6 +1,7 @@
 # Firestore 寫入衝突的重試
 
-適用於記憶的寫入和刪除（`put_memory`、`delete_memory`）。相關 issue：#27。
+適用於記憶的寫入和刪除（`put_memory`、`delete_memory`），以及 agent 金鑰的換發和撤銷
+（`rotate_agent_key`、`revoke_agent`，見 [agent 資料更新](agent-updates.md)）。相關 issue：#27。
 
 ## 為什麼會衝突
 

@@ -5,9 +5,9 @@ use axum::extract::{Path, Query, State};
 use axum::http::StatusCode;
 use chrono::Utc;
 use ember_domain::{
-    AgentProfile, AskApprovalRequest, CheckpointTaskRequest, ClaimTaskRequest, CompleteTaskRequest,
-    DomainError, FailTaskRequest, Message, MessageRole, PollResponse, PostMessageRequest, Task,
-    clamp_lease_secs, parse_mentions,
+    AgentProfile, AskApprovalRequest, AttachmentRef, CheckpointTaskRequest, ClaimTaskRequest,
+    CompleteTaskRequest, DomainError, FailTaskRequest, Message, MessageRole, PollResponse,
+    PostMessageRequest, Task, clamp_lease_secs, parse_mentions,
 };
 use ember_infra::PushEvent;
 use serde::Deserialize;
@@ -195,6 +195,62 @@ pub async fn fail_task(
     Ok(Json(task))
 }
 
+/// An agent's message may name a task of the same thread that is not another
+/// agent's.
+async fn check_message_task(
+    state: &AppState,
+    agent_id: &str,
+    thread_id: &str,
+    task_id: &str,
+) -> Result<(), DomainError> {
+    let task = match state.repo.get_task(task_id).await {
+        Ok(task) if task.thread_id == thread_id => task,
+        Ok(_) | Err(DomainError::NotFound(_)) => {
+            return Err(DomainError::InvalidInput(
+                "task_id is not a task of this thread".into(),
+            ));
+        }
+        Err(err) => return Err(err),
+    };
+    let mut holders = [&task.assigned_agent_id, &task.claimed_by_agent_id]
+        .into_iter()
+        .flatten();
+    if holders.any(|holder| holder != agent_id) {
+        return Err(DomainError::Forbidden(
+            "the task belongs to another agent".into(),
+        ));
+    }
+    Ok(())
+}
+
+/// Each attachment must name a stored artifact, and is described by what is
+/// stored, not by what the agent sent.
+async fn stored_attachments(
+    state: &AppState,
+    requested: Vec<AttachmentRef>,
+) -> Result<Vec<AttachmentRef>, DomainError> {
+    let mut stored = Vec::with_capacity(requested.len());
+    for attachment in requested {
+        let meta = match state.artifacts.meta(&attachment.artifact_id).await {
+            Ok(meta) => meta,
+            Err(DomainError::NotFound(_)) => {
+                return Err(DomainError::InvalidInput(
+                    "attachment is not a stored artifact".into(),
+                ));
+            }
+            Err(err) => return Err(err),
+        };
+        stored.push(AttachmentRef {
+            artifact_id: meta.id,
+            filename: meta.filename,
+            content_type: meta.content_type,
+            size_bytes: meta.size_bytes,
+            gcs_uri: meta.gcs_uri,
+        });
+    }
+    Ok(stored)
+}
+
 pub async fn post_agent_message(
     AuthedAgent(agent): AuthedAgent,
     State(state): State<Arc<AppState>>,
@@ -209,10 +265,14 @@ pub async fn post_agent_message(
 
     // Ensure thread exists.
     state.repo.get_thread(&thread_id).await?;
+    if let Some(task_id) = req.task_id.as_deref() {
+        check_message_task(&state, &agent.id, &thread_id, task_id).await?;
+    }
+    let attachments = stored_attachments(&state, req.attachments).await?;
 
     let mentions = parse_mentions(&req.content);
     let (content, content_offloaded, attachments) = state
-        .maybe_offload_message(&req.content, req.attachments, &agent.id)
+        .maybe_offload_message(&req.content, attachments, &agent.id)
         .await?;
 
     let unread_uids = state.notification_uids_for_thread(&thread_id, None).await;
