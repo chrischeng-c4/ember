@@ -51,11 +51,7 @@ configuration from environment variables and from an optional JSON file at
 
 Set `EMBER_ALLOWED_UIDS` in production to the Firebase Auth UIDs that may use the hub.
 
-Do not set `FIREBASE_AUTH_EMULATOR_HOST` in production. When it is set, the server accepts unsigned
-tokens from the Auth emulator, so anybody can be any user. The server refuses to start in that
-case. The server refuses to start when the project ID does not start with `demo-`, and Weave refuses
-emulator mode on Cloud Run and App Engine. Neither guard detects other hosts (a virtual machine,
-Kubernetes and so on), so keep this variable out of every production configuration.
+Do not set `FIREBASE_AUTH_EMULATOR_HOST` in production. It turns on emulator mode, where the server accepts unsigned tokens, so anybody can sign in as any user. The server refuses to start in emulator mode when the project ID does not start with `demo-`, or when it runs on Cloud Run or App Engine. It cannot detect other hosts, such as a virtual machine or Kubernetes, so keep this variable out of every production configuration.
 
 ## License
 
