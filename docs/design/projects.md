@@ -104,12 +104,12 @@ A later version can add a move for threads without open tasks. The data does not
 
 **Each agent has exactly one project, `P`. The key decides it. An agent never names a project.**
 
-1. Authentication finds the agent, and with it `P`.
+1. Authentication finds the agent, and with it `P`. **An agent whose record has no project is refused as a whole**, before any object is read: `403 PROJECT_NOT_ALLOWED` for every request except `GET /agent/me` (with `project: null`) and, with agent enrollment, `POST /agent/retire`. Its record is damaged, and nothing that it asks for can be right.
 2. Each object that a request names is read, and its project is compared with `P` **before any other check** (status, assignee, lease, owner). In a transaction, the check is inside it.
 3. Another project, or no such object: the same status, code and message.
 4. A request of an agent that contains a `project_id` (body, query or header) other than `P` gets `400 INVALID_INPUT`. The server does not look whether that project exists.
 
-The comparison is one function in `ember-domain`, used by every endpoint. A later wider access changes that one function.
+The comparison is one function in `ember-domain`, used by every endpoint. It gets the **stored** values, before any default is filled in. A missing or empty project is equal to nothing, also not to another missing one. Section 8.3 has the one exception, which ends with P6. A later wider access changes that one function.
 
 The connector protocol and agent enrollment have more rules: trigger list, owner, only threads with an own task. **All rules must allow a request.** A project never adds a permission.
 
@@ -117,7 +117,7 @@ The connector protocol and agent enrollment have more rules: trigger list, owner
 
 | Endpoint | Check | Object of another project |
 |---|---|---|
-| `GET /agent/me` | — | The response has `project: {id, name, slug, status}` of `P` only |
+| `GET /agent/me` | — | The response has `project: {id, name, slug, status}` of `P` only. `null` for an agent without a project. |
 | `GET /agent/poll`, tasks | Only tasks of `P`, also unassigned ones | Left out |
 | `GET /agent/poll`, `unread_mentions` | Only messages in threads of `P`, see 4.3 | Left out |
 | `POST /agent/tasks/{id}/claim` | Task in `P`, in the transaction | `404 NOT_FOUND` |
@@ -225,9 +225,9 @@ The design is on the project's design canvas. The repository owner confirms it b
 | Project without content | One text for each of the four screens |
 | Links | Switched to another project, archived, no such thread |
 | Assign to | Only agents of the thread's project, no agents, an agent of another project typed by hand |
-| Machine card | Projects of the machine, and the dialog that changes them |
+| Content without a project | Tag "No project", for people only (section 8.3) |
 
-The choice of projects when approving and renewing a machine is on the screens of agent enrollment.
+The projects of a machine (approving, renewing, the machine card and "Change projects") are on the screens of agent enrollment.
 
 ## 6. Mentions and assignment
 
@@ -262,9 +262,9 @@ The price: an agent that a person creates can have the plain name `reviewer` onl
 
 ### 8.1 Everything goes to General
 
-All existing threads, tasks, memories, files **and agents with their keys** belong to the project `default`. Old agent keys keep working and see what they see now: everything, because everything is in General. They see nothing of projects that are created later.
+All existing threads, tasks, memories, files **and agents with their keys** belong to the project `default`. Old agent keys keep working and see what they see now: everything, because everything is in General. They see nothing of projects that are created later. If the operator turns off hand-made agents (agent enrollment section 8.3), these keys are refused for that reason, not because of projects.
 
-**A missing `project_id` means `default`.** The model has this as its default value. So the first release works with old data before anything is written.
+**Until P6, a missing `project_id` means `default`**, for people and for agents that a person created. So the first release works with old data before anything is written. For an agent that registered itself, a missing field never means `default`. Such agents exist only after P6, because P6 is a condition for turning enrollment on (section 13.1).
 
 ### 8.2 Backfill
 
@@ -277,11 +277,24 @@ hub projects backfill
 
 - It creates `projects/default` and its slug if they are missing.
 - It adds `project_id: default` to each thread, task, agent and memory without the field. It writes **only this field** (field mask, and the document must exist), in batches. A change at the same moment is not lost.
+- It adds `project_id: default` to the metadata of each file without the field, see below.
 - It can stop and run again. A second run changes nothing.
-- At the end it counts the documents without the field. At zero, it writes `backfilled_at` to `projects/default`.
-- It prints counts only, never content.
+- At the end it counts what is still without the field: threads, tasks, agents, memories and files. At zero, it writes `backfilled_at` to `projects/default`. Otherwise it removes `backfilled_at`, ends with an error and prints the number of each kind.
+- It prints counts only, never content. `--list` also prints the ids of what is left.
 
-It is safe while the server works, because `default` is the only value that a document without the field can have. Artifact metadata is not changed: there, a missing field always means `default`.
+It is safe while the server works, because `default` is the only value that something without the field can have.
+
+**Files.** The metadata of a file is not in Firestore. It is an object of its own, `artifacts/{id}.json`, next to the content `artifacts/{id}.bin`. The server writes it once, at the upload, and never changes it. So it can be filled in safely:
+
+1. List the `.json` objects below `artifacts/`.
+2. Read each one with its generation number. If it has a `project_id`, go on.
+3. Add the field to the JSON and keep all other fields, also unknown ones. Write it back with the condition that the generation is still the same (`ifGenerationMatch`). If it is not, read it again.
+
+The content is neither read nor written, so ids, links and downloads do not change. The local store does the same with its files: it writes a new file and renames it.
+
+- The command needs permission to list and to replace objects in the bucket. The server itself does not list, so the operator gives this permission to the identity that runs the command, not to the server.
+- **A file that cannot be changed**, for example because of a retention rule of the bucket or broken JSON, stays without the field. The command reports it. With `--accept-unreadable-files <number>`, exactly this number of files may remain, and the operator decides that. After P6 only people can open them. No agent can, also not one that could before.
+- Content without metadata, from an upload that stopped in the middle, cannot be downloaded today either. It is counted separately and is no reason to stop.
 
 Open browsers reload their lists during the backfill. With little data this is not noticeable.
 
@@ -291,7 +304,8 @@ Several writes replace the whole document. The client library then removes field
 
 | State | Rollback |
 |---|---|
-| Only General exists | To any version. A removed field means `default`, which is right. |
+| Only General exists, before P6 | To any version. A removed field means `default`, which is right. |
+| Only General exists, after P6 | To any version. Run the backfill again before P6 returns. |
 | A second project was created | **Only to P3 or newer** (section 13). P3 knows the field and checks it. |
 
 Therefore, creating a second project is possible only when all of these are true:
@@ -302,7 +316,19 @@ Therefore, creating a second project is possible only when all of these are true
 
 If an older version must run after that, it is safer to stop the hub. The deployment notes must say so.
 
-After the backfill, P6 ends the exception: a thread, task, agent or memory without the field then belongs to no project. No agent can reach it, people see it in All projects with the tag "No project", and the server logs it. A mistake then closes access and does not open it.
+**P6 ends the exception for a missing field.** From then on, a thread, task, memory **or file** without the field belongs to no project:
+
+| | Without the field, until P6 | Without the field, after P6 |
+|---|---|---|
+| Thread, task, memory, file: for people | In General | Visible in All projects, with the tag "No project". Files can be downloaded. |
+| The same, for an agent | In General, for agents that a person created | `404`, as for another project |
+| An agent | In General, if a person created it | Refused as a whole: `403 PROJECT_NOT_ALLOWED` (section 4.1) |
+
+The server logs each case, without content. A mistake then closes access and does not open it.
+
+**Effect on existing agents.** After a complete backfill there is none: the agents and everything that they can reach have `default`, files too. Only what the command reported as left over is out of reach for them.
+
+**Before P6 is deployed**, the backfill runs once more and must end with zero, or with the number of files that the operator accepted. An old instance that still ran during P1 may have written something without the field after the first run. P6 checks `backfilled_at` at its start and stops with a message if it is missing.
 
 ### 8.4 Old CLI and old browser tabs
 
@@ -324,7 +350,8 @@ A missing project means General for people only. The new UI always sends one, an
 2. P1. Check that everything works. Run the backfill (P2).
 3. P3, then P4 and P5, with the flag off.
 4. Check that no old instance is running. Set `EMBER_PROJECTS=on`.
-5. P6, after some days without a warning.
+5. After some days without a warning, run the backfill again (section 8.3). Then P6.
+6. Only then may agent enrollment be turned on.
 
 There is no stop. Each step works with the data of the step before.
 
@@ -421,7 +448,7 @@ All paths start with `/api/v1`. Errors have the current body.
 | Endpoint | Caller | Notes |
 |---|---|---|
 | `GET /projects?include=archived` | human | Active projects without the parameter. Each with `is_default`. |
-| `POST /projects` | human | `{id?, name, machine_ids?}` → `201`. The client can send a UUID as `id`. The same request again gives `200` and no second project; the same id with another name or creator gives `409 CONFLICT`. `machine_ids` comes with agent enrollment (section 12). |
+| `POST /projects` | human | `{id?, name, machine_ids?}` → `201`. The client can send a UUID as `id`. The same request again gives `200` and no second project; the same id with another name or creator gives `409 CONFLICT`. `machine_ids` comes with E2 (section 12.2). |
 | `GET /projects/{id}` | human | |
 | `PATCH /projects/{id}` | human | `{name}` |
 | `POST /projects/{id}/archive`, `…/unarchive` | human | Section 9 |
@@ -446,9 +473,10 @@ Changes in existing endpoints:
 |---|---|---|
 | 400 | `INVALID_INPUT` | Bad name, or a reference that does not fit (section 3.2) |
 | 400 | `PROJECT_FIXED` | An attempt to change the project |
-| 400 | `PROJECT_REQUIRED` | A registration without a project, or a machine approved without one |
+| 400 | `PROJECT_REQUIRED` | A registration without a project, or a machine that would have none |
 | 403 | `PROJECTS_DISABLED` | The flag is off |
-| 403 | `PROJECT_NOT_ALLOWED` | A machine may not register agents there, or there is no such project |
+| 403 | `PROJECT_NOT_ALLOWED` | A machine may not register agents there, or there is no such project. Also: the record of the agent has no project (section 4.1). |
+| 403 | `NOT_MACHINE_OWNER` | `machine_ids` names a machine of another person (defined in agent enrollment) |
 | 404 | `NOT_FOUND` | No such object. For agents also: in another project. |
 | 409 | `PROJECT_ARCHIVED` | Section 9 |
 | 409 | `PROJECT_IS_DEFAULT` | General cannot be archived |
@@ -484,10 +512,12 @@ The related work in Hangar is `chrischeng-c4/hangar#88`. These rules hold for ev
 **The owner chooses, when approving a machine, in which projects it can register agents.** At least one, at most 50. Nothing is selected at first, except when there is only one project. There is no choice "all projects", because that would also include projects that are created later.
 
 - The list `project_ids` is on the machine record. `GET /machine` returns id, name, slug and status of exactly these projects. Apart from its own state, a machine credential can read nothing else.
-- `POST /machine/agents` must have `project_id`, else `400 PROJECT_REQUIRED`. The server checks in the registration transaction that it is in the list and active. Not in the list and no such project are the same: `403 PROJECT_NOT_ALLOWED`.
+- `POST /machine/agents` must have `project_id`, else `400 PROJECT_REQUIRED`. For a new installation id, the server checks in the registration transaction that the project is in the list (`403 PROJECT_NOT_ALLOWED`, the same when there is no such project) and is active (`409 PROJECT_ARCHIVED`). An agent that is already registered can repeat its registration without this check.
 - **The registration is sent by the connector or the CLI with the machine credential.** The agent itself has only its key and cannot choose or change the project.
 - The same installation id with another project: `409 PROJECT_MISMATCH`, with the id of the present project.
-- `PATCH /machines/{id}` with `{project_ids}` changes the list. Only the owner can add. Every allowlisted user can remove. Removing a project stops new registrations there. Agents that are already registered continue, as for an expired machine. Adding needs no renewal and no new approval code, because the owner is signed in and the machine asks for nothing.
+- **Only the owner of the machine can change the list, also to remove a project.** `PATCH /machines/{id}` sends the whole list. It needs no renewal and no new code. Agent enrollment section 5.4 has the details. Somebody else who must stop a machine at once revokes it, which every allowlisted user can do.
+- Removing a project stops only new registrations there. Agents that are already registered continue.
+- `machine_ids` in `POST /projects` adds the new project to the lists in the same transaction. Every machine must belong to the caller (`403 NOT_MACHINE_OWNER`) and must not be revoked (`409 MACHINE_REVOKED`), and no list may get longer than 50 (`400 INVALID_INPUT`). Otherwise nothing is written, also no project. Each change writes the event "machine projects changed".
 - A renewal shows the list and keeps it, unless the owner changes it.
 
 ### 12.3 Who can create projects
@@ -509,12 +539,12 @@ Each PR writes its tests first, works alone and can be deployed.
 | # | Scope | Depends on | Acceptance |
 |---|---|---|---|
 | P1 | `project_id` on threads, tasks, agents, memories and artifact metadata, with the default value. Every write keeps it. Project type and name rules. | — | Old documents without the field can be read. Each kind of write keeps a `project_id` that is not `default`. Names: Chinese, joined emoji, control and direction characters, 0, 64 and 65 characters. Nothing else changes. |
-| P2 | Backfill command | P1 | A dry run writes nothing. A run during writes loses no change. Stopping after one batch and running again completes. A second run writes nothing. |
+| P2 | Backfill command, for Firestore and for the metadata of files | P1 | A dry run writes nothing. A run during writes loses no change. Stopping after one batch and running again completes. A second run writes nothing. **Files:** the content, the id and unknown fields of the metadata stay. A changed generation causes a new read and loses nothing. A file that cannot be written is reported, and then `backfilled_at` is not set unless exactly this number was accepted. Content without metadata does not stop the run. |
 | P3 | All checks of sections 3.2, 4 and 6. Project in `GET /agent/me` and in the CLI. | P1 | For **every** row of 4.2, with two projects: the response for a foreign object is equal to the one for an unknown id, except for the id itself, and nothing is written. A list test fails when a new agent route has no such test. The old CLI passes its scenarios. |
 | P4 | Projects API, limits, archive, filters, flag, rules, notification title | P2, P3 | Each code of section 11. Two creations with the same name at once give two slugs. A repeat gives one project. Archive stops in the middle and a second call completes. A claim and an archive at the same moment, in both orders: no task stays open. The rules test of 10.2. |
 | P5a | UI: switcher, All projects, project tags, forms with a project, only agents of the project, links | P4, design | Each artboard state at 390 and 1440. Switching while a reply is on its way does not show content of the wrong project. Every create request has a project. |
 | P5b | UI: create, rename, archive, manage | P5a | Each dialog state, keyboard and focus |
-| P6 | A missing field belongs to no project | Backfill done in production, P5b | A document without the field: `404` for every agent, visible for people |
+| P6 | A missing field belongs to no project | Backfill run again in production and complete, P5b | A thread, task, memory and file without the field: `404` for every agent, visible for people with "No project". An agent without the field: `403 PROJECT_NOT_ALLOWED` for every endpoint of 4.2 except `/agent/me`. Two missing values are not equal. An old file works for an existing agent after the backfill. Without `backfilled_at`, the server does not start. |
 
 There is no separate PR for machines: `project_ids` is part of E2, and the check is part of E3.
 
@@ -529,13 +559,14 @@ C is a PR of the connector protocol, E one of agent enrollment.
 | 3 | **C1** | New run records with `project_id`; no migration of them later |
 | 4 | **P4** and **E1** | E1 changes agent creation; P4 is mostly new files. E1 uses the name cleaning that P1 added. |
 | 5 | **E2**, **E3**, **E4**, **E5** on the server, and at the same time **P5a**, **P5b** in the UI | Different crates. Approving needs a list of projects from P4, not the switcher. |
-| 6 | **Projects flag on**, then **P6** | Projects are useful without enrollment |
+| 6 | **Projects flag on**, then the second run of the backfill and **P6** | Projects are useful without enrollment. From here on, nothing without a project can be reached by an agent. |
 | 7 | **E6a** and **C2**, then **C6a**, **E6b**, **E7**, **E8**, **E10** | As in agent enrollment, Plan A |
-| 8 | **Enrollment flag on** | Agents register themselves in their project |
+| 8 | **Enrollment flag on**, only after P6 and the complete backfill | Agents register themselves in their project |
 | 9 | **C3**, **C4**, **C5**, **E9**, **C6b**, **C7**, **C8** | Mentions and handoff, inside a project |
 
-- Agent enrollment has a separate PR E11 for projects, after E8. With this order, E11 is not needed: its parts go into E1 to E3, E6a and E7. No agent is ever registered without a project, and the permissions of section 8.2 there are tested once and not twice.
-- Before the enrollment flag there are then 13 PRs of the other two drafts (Plan A). From this plan, P1 to P4 must come first. P5a, P5b and P6 do not block E1 to E8 technically, but P5a must be done before the flag, because without it people cannot tell the projects apart.
+- **All 7 PRs of this plan and the complete backfill are conditions for turning enrollment on**, in Plan A and in Plan B. Without P6, a missing field would still mean General, and a registered agent could meet content or a record without a project. Without P5a and P5b, people could not tell the projects apart or create one for a workspace.
+- The code of E1 to E8 can be merged before P6, because the enrollment flag is off. E1 needs P1, E2 needs P4, E3 needs P3 and E7 needs P5a.
+- In Plan A, 20 PRs come before the enrollment flag: 7 of this plan, 3 of the connector protocol and 10 of agent enrollment. In Plan B, 24.
 - The result of steps 1 to 3 is useful alone. Changes that are in production now or on their way do not wait for this plan.
 - If the owner chooses Plan B of agent enrollment, C3, C4, C5 and E9 move before step 8. The rest stays.
 
@@ -544,6 +575,7 @@ C is a PR of the connector protocol, E one of agent enrollment.
 - **Domain:** names, slugs, the one comparison function, default value, archive rules.
 - **Repository:** the same cases against the in-memory and the Firestore implementation in the emulator. Concurrent: archive with claim, with task creation, with registration.
 - **API:** a table with all agent routes and two projects. The bodies for "foreign" and "absent" are compared. All human endpoints with and without a project.
+- **Files in the migration:** an object store in the test that refuses a write with an old generation. Files with, without and with a broken metadata object. After P6, an agent gets a file that was filled in and `404` for one that was not.
 - **Migration:** start with data written by the last release before P1. Run P1, backfill, P3. Check each list, an old key, an old link. Then go back to the last release, write, and go forward again, with only General.
 - **Rollback floor:** with two projects, P3 reads and writes everything and the fields stay.
 - **End to end:** `scripts/e2e-emulator.sh` gets a second project with an agent of its own. Neither agent sees the other's task, thread, file or memory.
@@ -551,7 +583,7 @@ C is a PR of the connector protocol, E one of agent enrollment.
 
 ## 14. Changes that the connector protocol needs
 
-For PR #24. This document does not change it.
+For PR #24. This document does not change it. That draft does not mention projects yet, so every row is still open.
 
 | Section there | Change |
 |---|---|
@@ -575,39 +607,14 @@ For PR #24. This document does not change it.
 
 ## 15. Changes that agent enrollment needs
 
-For PR #45. This document does not change it. That draft already has the project at registration and at approval (its section 5.4), and the same project in every row of its permissions (8.2). The two drafts agree on this.
+For PR #45. This document does not change it. The two drafts agree on everything in section 12, on the permissions inside a project, on the refusal of an agent without a project, and on the common order with P6 before the enrollment flag.
 
-**Answers to the open points of section 5.4 there:**
-
-| Point | Answer |
-|---|---|
-| 1. Type of the id | UUID, or `default`. Never used again: projects are not deleted. |
-| 2. Project of a new workspace | A person creates it in the web UI and selects the machine in the same dialog (12.3). The connector then finds it in `GET /machine`. |
-| 3. States that refuse new agents | `archived`: `409 PROJECT_ARCHIVED`. Existing agents keep their keys and get no work (section 9). |
-| 4. Agents from before | `default` (section 8.1) |
-| 5. Field and code | `project_id`. For agents, `404 NOT_FOUND`, the same as for an object that does not exist (section 4). |
-
-**What is still different and must change there:**
+**What is left is only text there that describes an earlier version of this document:**
 
 | Section there | Change |
 |---|---|
-| 1 | The projects of a machine can be read with its credential: id, name, slug and status. Section 4 says that it can read nothing else. |
-| 5 | New row: the project is archived → `409 PROJECT_ARCHIVED`. "Unknown" and "not allowed" are the same: `403 PROJECT_NOT_ALLOWED`. |
-| 5.4 | The list of projects can be changed without a renewal, with `PATCH /machines/{id}` (12.2) or when creating a project. A renewal still shows it. At most 50 projects. |
-| 5.4 | "Until projects exist, the field is reserved" is not needed with the order of section 13.1 here. |
-| 5.4, error text | "Renew the machine and select this project" becomes "Add this project to the machine in Ember." |
-| 6.1 | The registration transaction also reads the project |
-| 6.4 | A resume in an archived project gets `409 PROJECT_ARCHIVED` |
-| 8.2 | Files uploaded by a person have the project of the header `x-ember-project`. `input_artifact_ids` must be in the project of the task. |
-| 8.3, 17 | The order of section 13.1 here replaces "Order of Plan A" and "Order of Plan B". E11 goes into E1, E2, E3, E6a and E7. E2 depends on P4, and E3 on P3. |
-| 9.2 | The connector stores workspace id → project id. A workspace without a project does not register. |
-| 10 | Closing a workspace does not archive the project. Reassign only to an agent of the same project. |
-| 11.1, 11.3 | `--project` takes the id or the slug. The agent file gets the project id. The default profile gets the project slug too when the same name is used in two projects. |
-| 13 | New `PATCH /machines/{id}`, and the code `PROJECT_ARCHIVED` |
-| 14.1 | `project_id` of `agents` comes from P1 and is not reserved. `audit_events` gets `project_id` and the event "machine projects changed". |
-| 14.6 | Rollback also has the floor of section 8.3 here |
-| 17.1 | The card of a machine shows its projects and "Change projects" |
-| 18.1, question 3 | The price named there, a renewal for each new project, goes away |
+| 5.4 | The list "Where projects.md still says something else" can go. All four points are done here: the order (13.1), old files (8.2 and 8.3), only the owner changes the projects of a machine (12.2), and an agent without a project is refused as a whole (4.1). |
+| 17, "Order" | "With one difference" can go. P6 comes before the enrollment flag here too. |
 
 ## 16. Security model
 
@@ -620,7 +627,8 @@ For PR #45. This document does not change it. That draft already has the project
 | Text steers an agent to reach other projects | It has no permission there | What the agent can do on its machine |
 | Leaked agent key | One project | That project's content that the other rules allow, until the revoke |
 | Leaked machine credential | Only the chosen projects. It cannot create projects. | New agents there, with the small permissions of agent enrollment 8.2 |
-| An older server removes or ignores the field | Flag, floor, and after P6 a missing field closes access | An operator who goes below the floor |
+| An older server removes or ignores the field | Flag, floor, and after P6 a missing field closes access, for files too. An agent without a project can do nothing. Enrollment is turned on only after P6. | An operator who goes below the floor |
+| Another person widens the projects of a machine | Only its owner can change the list | Every allowlisted user can revoke the machine |
 | Misleading project names | Cleaned, shown as text. Slug for equal names. Only people create projects. | Names that look alike |
 | A person wants to hide a project from another person | Not supported. Everyone on the allowlist sees everything. | By decision |
 | Two projects on one computer | Not covered by Ember | Programs of the same OS user can read each other's files. Use separate OS users or a sandbox. |
@@ -641,7 +649,8 @@ These need no answer. The owner can change each of them.
 | Topic | Default | Reason |
 |---|---|---|
 | Projects for one agent | Exactly one. No exception in version 1. | Follows from the decision in section 1. Section 4.4 keeps the way open. |
-| Projects of a machine | Chosen by the owner when approving, and changed later without a renewal | An agent must not choose. Agent enrollment asks the owner about this (18.1, question 3). |
+| Projects of a machine | Chosen by the owner when approving. Only the owner changes them later, without a renewal. | An agent must not choose |
+| Files from before projects | The backfill adds General to their metadata. What cannot be changed is for people only after P6. | A file without a project must not be open to every agent |
 | Slugs of agents | Unique in the hub | Section 6 |
 | Memories for the whole hub | None | Section 7 |
 | Open tasks when archiving | Cancelled, with the number in the confirmation | Section 9 |
