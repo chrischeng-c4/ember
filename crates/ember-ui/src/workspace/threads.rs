@@ -46,8 +46,14 @@ fn apply_threads(state: WorkspaceState, reply: Result<Vec<Thread>, bridge::ApiEr
                 load_messages(state, first_id);
             }
             state.threads.1.set(list);
+            if state.threads_failed.0.get_untracked() {
+                state.threads_failed.1.set(false);
+            }
         }
-        Err(err) => state.set_error(format!("Failed to load threads: {err}")),
+        Err(err) => {
+            state.threads_failed.1.set(true);
+            state.set_error(format!("Failed to load threads: {err}"));
+        }
     }
     if !state.threads_loaded.0.get_untracked() {
         state.threads_loaded.1.set(true);
@@ -73,11 +79,17 @@ fn apply_messages(
     }
     let shown = state.messages_for.0.get_untracked().as_ref() == Some(&thread_id);
     match reply {
-        Ok(list) => state.messages.1.set(list),
+        Ok(list) => {
+            if state.messages_failed.0.get_untracked().is_some() {
+                state.messages_failed.1.set(None);
+            }
+            state.messages.1.set(list);
+        }
         Err(err) => {
             if !shown {
                 state.messages.1.set(Vec::new());
             }
+            state.messages_failed.1.set(Some(thread_id.clone()));
             state.set_error(format!("Failed to load messages: {err}"));
         }
     }
@@ -196,6 +208,8 @@ pub(super) fn reset_composer(state: WorkspaceState) {
     state.sending.1.update(|threads| threads.clear());
     state.conversation_open.1.set(false);
     state.messages_for.1.set(None);
+    state.messages_failed.1.set(None);
+    state.threads_failed.1.set(false);
     state.threads_loaded.1.set(false);
 }
 
@@ -325,8 +339,22 @@ fn render_thread_list(state: WorkspaceState) -> View {
     }
     let threads = state.threads.0.get();
     let uid = current_uid(state);
+    let failure = if state.threads_failed.0.get() {
+        load_failure(
+            "ember-threads-retry",
+            "Could not load threads.",
+            move || {
+                retry_threads(state);
+            },
+        )
+    } else {
+        View::Empty
+    };
 
     if threads.is_empty() {
+        if state.threads_failed.0.get() {
+            return failure;
+        }
         return empty_state(
             icons::THREADS,
             None,
@@ -382,7 +410,47 @@ fn render_thread_list(state: WorkspaceState) -> View {
         })
         .collect();
 
-    View::Fragment(items)
+    view! { <>{failure}{items}</> }
+}
+
+fn retry_threads(state: WorkspaceState) {
+    state.clear_error();
+    state.threads_failed.1.set(false);
+    if state.threads.0.with(Vec::is_empty) {
+        state.threads_loaded.1.set(false);
+    }
+    load_threads(state);
+}
+
+fn retry_messages(state: WorkspaceState) {
+    state.clear_error();
+    let Some(thread_id) = state.selected_thread_id.0.get_untracked() else {
+        return;
+    };
+    state.messages_failed.1.set(None);
+    if state.messages.0.with(Vec::is_empty) {
+        state.messages_for.1.set(None);
+    }
+    load_messages(state, thread_id);
+}
+
+/// Says that a list did not load, with a way to try again.
+fn load_failure(id: &'static str, text: &'static str, retry: impl Fn() + 'static) -> View {
+    let button = button(
+        ButtonOptions::new(
+            id,
+            "Retry",
+            ButtonAction::Command(WeaveHandler::new(move |_| retry())),
+        )
+        .appearance(ButtonAppearance::Tonal),
+    )
+    .unwrap_or(View::Empty);
+    view! {
+        <div class="ember-load-failure" role="alert">
+            <span>{text}</span>
+            {button}
+        </div>
+    }
 }
 
 fn current_uid(state: WorkspaceState) -> String {
@@ -424,10 +492,7 @@ fn render_active_thread(state: WorkspaceState) -> View {
                 type="button"
                 class="ember-reload"
                 aria-label="Reload messages"
-                on:click=move |_| {
-                    state.messages_for.1.set(None);
-                    load_messages(state, reload_id.clone());
-                }
+                on:click=move |_| load_messages(state, reload_id.clone())
             >
                 {outline(icons::REFRESH)}
                 <span>"Reload Messages"</span>
@@ -448,7 +513,22 @@ fn render_message_stream(state: WorkspaceState) -> View {
         return skeleton("Loading messages");
     }
     let messages = state.messages.0.get();
+    let failed = state.messages_failed.0.get() == selected;
+    let failure = if failed {
+        load_failure(
+            "ember-messages-retry",
+            "Could not load messages.",
+            move || {
+                retry_messages(state);
+            },
+        )
+    } else {
+        View::Empty
+    };
     if messages.is_empty() {
+        if failed {
+            return failure;
+        }
         return empty_state(
             icons::THREADS,
             None,
@@ -460,7 +540,8 @@ fn render_message_stream(state: WorkspaceState) -> View {
         .into_iter()
         .map(|msg| render_message(state, msg, &uid))
         .collect();
-    View::Fragment(items)
+    // Under the newest message, where the view is.
+    view! { <>{items}{failure}</> }
 }
 
 fn render_message(state: WorkspaceState, msg: Message, uid: &str) -> View {

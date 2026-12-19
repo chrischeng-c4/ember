@@ -87,6 +87,10 @@ pub(super) struct WorkspaceState {
     /// Phones show either the list or the conversation.
     pub(super) conversation_open: SignalPair<bool>,
     pub(super) threads_loaded: SignalPair<bool>,
+    /// The last load of the list failed.
+    pub(super) threads_failed: SignalPair<bool>,
+    /// The thread whose messages did not load the last time.
+    pub(super) messages_failed: SignalPair<Option<String>>,
     /// The thread whose messages are in `messages`.
     pub(super) messages_for: SignalPair<Option<String>>,
     /// Threads with a message on its way.
@@ -149,6 +153,8 @@ impl WorkspaceState {
 
             conversation_open: signal(false),
             threads_loaded: signal(false),
+            threads_failed: signal(false),
+            messages_failed: signal(None),
             messages_for: signal(None),
             sending: signal(BTreeSet::new()),
             staged: signal(Vec::new()),
