@@ -6,9 +6,9 @@ use chrono::{DateTime, Duration, Utc};
 use ember_domain::{
     AgentProfile, AgentSecret, AgentStatus, ApprovalDecision, ApprovalRequest, AskApprovalRequest,
     CheckpointTaskRequest, CompleteTaskRequest, DecideApprovalRequest, DeviceRegistration,
-    DomainError, FailTaskRequest, MemoryEntry, MemoryQuery, Message, Task, TaskStatus, Thread,
-    UpdateThreadRequest, can_claim_task, clamp_lease_secs, ensure_running_by, truncate_fcm_text,
-    validate_next_step, verify_hash_ct,
+    DomainError, FailTaskRequest, MemoryActor, MemoryEntry, MemoryQuery, Message, Task, TaskStatus,
+    Thread, UpdateThreadRequest, authorize_memory_delete, authorize_memory_put, can_claim_task,
+    clamp_lease_secs, ensure_running_by, truncate_fcm_text, validate_next_step, verify_hash_ct,
 };
 use tokio::sync::RwLock;
 
@@ -513,33 +513,39 @@ impl Repository for InMemoryRepository {
         Ok(task.clone())
     }
 
-    async fn put_memory(&self, entry: MemoryEntry) -> Result<MemoryEntry, DomainError> {
+    async fn put_memory(
+        &self,
+        actor: &MemoryActor,
+        entry: MemoryEntry,
+    ) -> Result<MemoryEntry, DomainError> {
         let mut state = self.state.write().await;
+        let entry = authorize_memory_put(actor, state.memories.get(&entry.id), entry)?;
         state.memories.insert(entry.id.clone(), entry.clone());
         Ok(entry)
     }
 
-    async fn get_memory(&self, memory_id: &str) -> Result<MemoryEntry, DomainError> {
+    async fn query_memories(
+        &self,
+        actor: &MemoryActor,
+        query: &MemoryQuery,
+    ) -> Result<Vec<MemoryEntry>, DomainError> {
         let state = self.state.read().await;
-        state
+        Ok(filter_memories(
+            state.memories.values().cloned(),
+            actor,
+            query,
+        ))
+    }
+
+    async fn delete_memory(&self, actor: &MemoryActor, memory_id: &str) -> Result<(), DomainError> {
+        let mut state = self.state.write().await;
+        let existing = state
             .memories
             .get(memory_id)
-            .cloned()
-            .ok_or_else(|| DomainError::NotFound(format!("memory {memory_id}")))
-    }
-
-    async fn query_memories(&self, query: &MemoryQuery) -> Result<Vec<MemoryEntry>, DomainError> {
-        let state = self.state.read().await;
-        Ok(filter_memories(state.memories.values().cloned(), query))
-    }
-
-    async fn delete_memory(&self, memory_id: &str) -> Result<(), DomainError> {
-        let mut state = self.state.write().await;
-        state
-            .memories
-            .remove(memory_id)
-            .map(|_| ())
-            .ok_or_else(|| DomainError::NotFound(format!("memory {memory_id}")))
+            .ok_or_else(|| DomainError::NotFound(format!("memory {memory_id}")))?;
+        authorize_memory_delete(actor, existing)?;
+        state.memories.remove(memory_id);
+        Ok(())
     }
 
     async fn upsert_device(
@@ -586,7 +592,7 @@ impl Repository for InMemoryRepository {
 mod tests {
     use std::collections::BTreeMap;
 
-    use ember_domain::{MemoryScope, MessageRole, ThreadStatus, generate_api_key};
+    use ember_domain::{MemoryActor, MemoryScope, MessageRole, ThreadStatus, generate_api_key};
     use serde_json::json;
 
     use super::*;
@@ -894,14 +900,17 @@ mod tests {
             created_at: now,
             updated_at: now,
         };
-        repo.put_memory(mem).await.unwrap();
+        repo.put_memory(&MemoryActor::Human, mem).await.unwrap();
         let hits = repo
-            .query_memories(&MemoryQuery {
-                scope: Some(MemoryScope::Shared),
-                q: Some("CLIPPY".into()),
-                tag: Some("RUST".into()),
-                limit: Some(5),
-            })
+            .query_memories(
+                &MemoryActor::Human,
+                &MemoryQuery {
+                    scope: Some(MemoryScope::Shared),
+                    q: Some("CLIPPY".into()),
+                    tag: Some("RUST".into()),
+                    limit: Some(5),
+                },
+            )
             .await
             .unwrap();
         assert_eq!(hits.len(), 1);

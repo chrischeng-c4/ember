@@ -13,8 +13,8 @@ use ember_domain::{
     Task, TaskStatus, Thread,
 };
 use ember_infra::{
-    AgentAuth, ArtifactStore, EmberInfra, EmberRuntimeConfig, HumanAuth, InMemoryRepository,
-    LocalArtifactStore, RecordingNotifier,
+    AgentAuth, ArtifactStore, EmberInfra, EmberRuntimeConfig, FirestoreRepository, HumanAuth,
+    InMemoryRepository, LocalArtifactStore, RecordingNotifier, Repository,
 };
 use serde::de::DeserializeOwned;
 use serde_json::{Value, json};
@@ -74,7 +74,10 @@ fn unsigned_emulator_jwt(project_id: &str, uid: &str) -> String {
 }
 
 fn build_harness() -> TestHarness {
-    let project_id = "demo-ember";
+    build_harness_with("demo-ember", Arc::new(InMemoryRepository::new()))
+}
+
+fn build_harness_with(project_id: &str, repo: Arc<dyn Repository>) -> TestHarness {
     let allowed_uids = vec!["demo-user-a".to_owned(), "demo-user-b".to_owned()];
     let data_dir = std::env::temp_dir().join(format!("ember-api-test-{}", Uuid::new_v4()));
 
@@ -101,7 +104,6 @@ fn build_harness() -> TestHarness {
     };
 
     let client_config = config.client_config();
-    let repo = Arc::new(InMemoryRepository::new());
     let artifacts = Arc::new(LocalArtifactStore::new(&data_dir));
     let notifier = Arc::new(RecordingNotifier::new());
     let human_auth = HumanAuth::new(project_id, &allowed_uids, true).expect("human auth");
@@ -381,18 +383,6 @@ async fn thread_message_offload_and_artifact_download_flow() {
     .await;
     assert_eq!(status, StatusCode::OK);
     assert_eq!(downloaded, huge_content.as_bytes());
-
-    // Query ?token= fallback also works for browser <a href> downloads.
-    let (status, downloaded_q) = send_json(
-        &h.app,
-        Method::GET,
-        &format!("/api/v1/artifacts/{artifact_id}?token={}", h.allowed_token),
-        None,
-        None,
-    )
-    .await;
-    assert_eq!(status, StatusCode::OK);
-    assert_eq!(downloaded_q, huge_content.as_bytes());
 
     // Raw binary upload via POST /api/v1/artifacts.
     let upload_req = Request::builder()
@@ -700,45 +690,35 @@ async fn upload(h: &TestHarness, filename: &str, content_type: &str, body: &[u8]
     parse_json(&bytes)
 }
 
-/// Downloads with the `Authorization` header and with `?token=`, asserting both
-/// responses are inert attachments with identical bytes. Returns `Content-Disposition`.
+/// Downloads with the `Authorization` header, asserting the response is an inert
+/// attachment with the expected bytes. Returns `Content-Disposition`.
 async fn assert_safe_download(h: &TestHarness, id: &str, expected: &[u8]) -> String {
-    let mut dispositions = Vec::new();
-    for (uri, bearer) in [
-        (format!("/api/v1/artifacts/{id}"), Some(&h.allowed_token)),
-        (
-            format!("/api/v1/artifacts/{id}?token={}", h.allowed_token),
-            None,
-        ),
-    ] {
-        let mut builder = Request::builder().method(Method::GET).uri(uri);
-        if let Some(tok) = bearer {
-            builder = builder.header(AUTHORIZATION, format!("Bearer {tok}"));
-        }
-        let req = builder.body(Body::empty()).expect("download request");
-        let resp = h.app.clone().oneshot(req).await.expect("download");
-        assert_eq!(resp.status(), StatusCode::OK);
-        let header = |name: &str| {
-            resp.headers()
-                .get(name)
-                .and_then(|v| v.to_str().ok())
-                .unwrap_or_default()
-                .to_owned()
-        };
-        assert_eq!(header("content-type"), "application/octet-stream");
-        assert_eq!(header("x-content-type-options"), "nosniff");
-        assert_eq!(
-            header("content-security-policy"),
-            "default-src 'none'; sandbox"
-        );
-        let disposition = header("content-disposition");
-        assert!(disposition.starts_with("attachment; "), "{disposition}");
-        dispositions.push(disposition);
-        let body = to_bytes(resp.into_body(), 1024 * 1024).await.unwrap();
-        assert_eq!(&body[..], expected);
-    }
-    assert_eq!(dispositions[0], dispositions[1]);
-    dispositions.swap_remove(0)
+    let req = Request::builder()
+        .method(Method::GET)
+        .uri(format!("/api/v1/artifacts/{id}"))
+        .header(AUTHORIZATION, format!("Bearer {}", h.allowed_token))
+        .body(Body::empty())
+        .expect("download request");
+    let resp = h.app.clone().oneshot(req).await.expect("download");
+    assert_eq!(resp.status(), StatusCode::OK);
+    let header = |name: &str| {
+        resp.headers()
+            .get(name)
+            .and_then(|v| v.to_str().ok())
+            .unwrap_or_default()
+            .to_owned()
+    };
+    assert_eq!(header("content-type"), "application/octet-stream");
+    assert_eq!(header("x-content-type-options"), "nosniff");
+    assert_eq!(
+        header("content-security-policy"),
+        "default-src 'none'; sandbox"
+    );
+    let disposition = header("content-disposition");
+    assert!(disposition.starts_with("attachment; "), "{disposition}");
+    let body = to_bytes(resp.into_body(), 1024 * 1024).await.unwrap();
+    assert_eq!(&body[..], expected);
+    disposition
 }
 
 #[tokio::test]
@@ -816,8 +796,392 @@ async fn artifact_download_rejects_missing_or_disallowed_callers() {
     let token = Some(h.disallowed_token.as_str());
     let (status, _) = send_json(&h.app, Method::GET, &uri, token, None).await;
     assert_eq!(status, StatusCode::FORBIDDEN);
+}
 
-    let uri = format!("{uri}?token={}", h.disallowed_token);
-    let (status, _) = send_json(&h.app, Method::GET, &uri, None, None).await;
+#[tokio::test]
+async fn artifact_download_ignores_query_string_credentials() {
+    let h = build_harness();
+    let meta = upload(&h, "a.txt", "text/plain", b"a").await;
+    let (_, body) = send_json(
+        &h.app,
+        Method::POST,
+        "/api/v1/agents",
+        Some(&h.allowed_token),
+        Some(json!({ "name": "Downloader" })),
+    )
+    .await;
+    let agent: CreateAgentResponse = parse_json(&body);
+
+    for path in ["/api/v1/artifacts", "/api/artifacts"] {
+        for token in [&h.allowed_token, &h.disallowed_token, &agent.api_key] {
+            let uri = format!("{path}/{}?token={token}", meta.id);
+            let (status, _) = send_json(&h.app, Method::GET, &uri, None, None).await;
+            assert_eq!(status, StatusCode::UNAUTHORIZED, "{path}");
+        }
+        // The header still works, with or without a stray query string.
+        for uri in [
+            format!("{path}/{}", meta.id),
+            format!("{path}/{}?token=ignored", meta.id),
+        ] {
+            let (status, body) =
+                send_json(&h.app, Method::GET, &uri, Some(&agent.api_key), None).await;
+            assert_eq!(status, StatusCode::OK);
+            assert_eq!(body, b"a");
+        }
+    }
+}
+
+// -----------------------------------------------------------------------------
+// Memory access rules, run against both repositories.
+//
+// The Firestore variants are ignored by default. Run them with the emulator:
+// `FIRESTORE_EMULATOR_HOST=127.0.0.1:8080 cargo test -p ember-api -- --ignored`
+// -----------------------------------------------------------------------------
+
+/// A Firestore-backed harness in its own emulator project, so tests do not share data.
+async fn firestore_harness() -> (TestHarness, FirestoreRepository) {
+    let host = std::env::var("FIRESTORE_EMULATOR_HOST").expect("FIRESTORE_EMULATOR_HOST");
+    let project_id = format!("demo-mem-{}", &Uuid::new_v4().simple().to_string()[..12]);
+    let repo = FirestoreRepository::connect(project_id.clone(), Some(&host))
+        .await
+        .expect("connect to the Firestore emulator");
+    (
+        build_harness_with(&project_id, Arc::new(repo.clone())),
+        repo,
+    )
+}
+
+async fn new_agent(h: &TestHarness, name: &str) -> CreateAgentResponse {
+    let (status, body) = send_json(
+        &h.app,
+        Method::POST,
+        "/api/v1/agents",
+        Some(&h.allowed_token),
+        Some(json!({ "name": name })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED);
+    parse_json(&body)
+}
+
+fn own_scope(agent: &CreateAgentResponse) -> Value {
+    json!({ "agent": agent.agent.id })
+}
+
+async fn put(
+    h: &TestHarness,
+    bearer: &str,
+    id: Option<&str>,
+    scope: Value,
+    title: &str,
+) -> (StatusCode, Vec<u8>) {
+    let body = json!({ "id": id, "scope": scope, "title": title, "summary": "s" });
+    send_json(
+        &h.app,
+        Method::POST,
+        "/api/v1/memories",
+        Some(bearer),
+        Some(body),
+    )
+    .await
+}
+
+async fn put_ok(
+    h: &TestHarness,
+    bearer: &str,
+    id: Option<&str>,
+    scope: Value,
+    title: &str,
+) -> MemoryEntry {
+    let (status, body) = put(h, bearer, id, scope, title).await;
+    assert_eq!(status, StatusCode::CREATED, "put {title}");
+    parse_json(&body)
+}
+
+async fn delete(h: &TestHarness, bearer: &str, id: &str) -> (StatusCode, Vec<u8>) {
+    let uri = format!("/api/v1/memories/{id}");
+    send_json(&h.app, Method::DELETE, &uri, Some(bearer), None).await
+}
+
+/// Titles of the listed entries, sorted.
+async fn titles(h: &TestHarness, bearer: &str, query: &str) -> Vec<String> {
+    let uri = format!("/api/v1/memories{query}");
+    let (status, body) = send_json(&h.app, Method::GET, &uri, Some(bearer), None).await;
+    assert_eq!(status, StatusCode::OK, "list {query}");
+    let entries: Vec<MemoryEntry> = parse_json(&body);
+    let mut titles: Vec<String> = entries.into_iter().map(|e| e.title).collect();
+    titles.sort();
+    titles
+}
+
+async fn memory_visibility(h: TestHarness) {
+    let a = new_agent(&h, "Alpha").await;
+    let b = new_agent(&h, "Beta").await;
+    let (ka, kb, human) = (&a.api_key, &b.api_key, &h.allowed_token);
+    put_ok(&h, ka, None, json!("shared"), "shared-a").await;
+    put_ok(&h, human, None, json!("shared"), "shared-human").await;
+    put_ok(&h, ka, None, own_scope(&a), "own-a").await;
+    put_ok(&h, kb, None, own_scope(&b), "own-b").await;
+
+    assert_eq!(
+        titles(&h, ka, "").await,
+        ["own-a", "shared-a", "shared-human"]
+    );
+    let mine = format!("?scope=agent:{}", a.agent.id);
+    assert_eq!(titles(&h, ka, &mine).await, ["own-a"]);
+    let theirs = format!("?scope=agent:{}", b.agent.id);
+    assert!(titles(&h, ka, &theirs).await.is_empty());
+    assert!(titles(&h, ka, "?scope=agent:nobody").await.is_empty());
+    assert!(titles(&h, ka, "?q=own-b").await.is_empty());
+    assert_eq!(
+        titles(&h, ka, "?scope=shared").await,
+        ["shared-a", "shared-human"]
+    );
+
+    assert_eq!(
+        titles(&h, human, "").await,
+        ["own-a", "own-b", "shared-a", "shared-human"]
+    );
+    assert_eq!(titles(&h, human, &theirs).await, ["own-b"]);
+}
+
+async fn memory_limit_applies_after_filtering(h: TestHarness) {
+    let a = new_agent(&h, "Alpha").await;
+    let b = new_agent(&h, "Beta").await;
+    put_ok(&h, &a.api_key, None, own_scope(&a), "own-a").await;
+    for title in ["b1", "b2", "b3"] {
+        put_ok(&h, &b.api_key, None, own_scope(&b), title).await;
+    }
+    assert_eq!(titles(&h, &a.api_key, "?limit=1").await, ["own-a"]);
+}
+
+async fn memory_agent_write_rules(h: TestHarness) {
+    let a = new_agent(&h, "Alpha").await;
+    let b = new_agent(&h, "Beta").await;
+    let (ka, kb, human) = (&a.api_key, &b.api_key, &h.allowed_token);
+
+    // Own entries: create, update, delete.
+    let own = put_ok(&h, ka, None, own_scope(&a), "own-a").await;
+    let updated = put_ok(&h, ka, Some(&own.id), own_scope(&a), "own-a2").await;
+    assert_eq!(updated.created_by, a.agent.id);
+    assert_eq!(updated.created_at, own.created_at);
+    let shared = put_ok(&h, ka, None, json!("shared"), "shared-a").await;
+    put_ok(&h, ka, Some(&shared.id), json!("shared"), "shared-a2").await;
+
+    // Never into another agent's scope, whether or not the id exists.
+    for id in [None, Some(own.id.as_str()), Some("unused-id")] {
+        let (status, _) = put(&h, kb, id, own_scope(&a), "intrude").await;
+        assert_eq!(status, StatusCode::FORBIDDEN, "{id:?}");
+    }
+    let (status, _) = put(&h, ka, Some(&own.id), own_scope(&b), "give-away").await;
     assert_eq!(status, StatusCode::FORBIDDEN);
+
+    // Someone else's private entry cannot be taken over by changing its scope,
+    // and the answer does not describe it.
+    for scope in [own_scope(&b), json!("shared")] {
+        let (status, body) = put(&h, kb, Some(&own.id), scope, "takeover").await;
+        assert_eq!(status, StatusCode::CONFLICT);
+        let text = String::from_utf8_lossy(&body);
+        assert!(
+            !text.contains(&a.agent.id) && !text.contains("own-a"),
+            "{text}"
+        );
+    }
+    // Deleting it looks exactly like deleting an id that does not exist.
+    let (status, hidden) = delete(&h, kb, &own.id).await;
+    assert_eq!(status, StatusCode::NOT_FOUND);
+    let (status, missing) = delete(&h, kb, "unused-id").await;
+    assert_eq!(status, StatusCode::NOT_FOUND);
+    assert_eq!(
+        String::from_utf8_lossy(&hidden).replace(&own.id, "ID"),
+        String::from_utf8_lossy(&missing).replace("unused-id", "ID")
+    );
+
+    // Shared entries of others are readable but not writable.
+    let by_human = put_ok(&h, human, None, json!("shared"), "shared-human").await;
+    for (key, scope, id) in [
+        (kb, json!("shared"), &shared.id),
+        (kb, own_scope(&b), &shared.id),
+        (ka, json!("shared"), &by_human.id),
+        (ka, own_scope(&a), &by_human.id),
+    ] {
+        let (status, _) = put(&h, key, Some(id), scope, "hijack").await;
+        assert_eq!(status, StatusCode::FORBIDDEN);
+    }
+    for (key, id) in [(kb, &shared.id), (ka, &by_human.id)] {
+        let (status, _) = delete(&h, key, id).await;
+        assert_eq!(status, StatusCode::FORBIDDEN);
+    }
+    assert_eq!(
+        titles(&h, human, "").await,
+        ["own-a2", "shared-a2", "shared-human"]
+    );
+
+    // An entry in the agent's own scope is theirs, even if a human wrote it.
+    let note = put_ok(&h, human, None, own_scope(&a), "note").await;
+    put_ok(&h, ka, Some(&note.id), own_scope(&a), "note2").await;
+    assert_eq!(delete(&h, ka, &note.id).await.0, StatusCode::NO_CONTENT);
+
+    // The creator may move an entry between their own scope and shared.
+    put_ok(&h, ka, Some(&shared.id), own_scope(&a), "now-private").await;
+    put_ok(&h, ka, Some(&shared.id), json!("shared"), "shared-again").await;
+    for id in [&own.id, &shared.id] {
+        assert_eq!(delete(&h, ka, id).await.0, StatusCode::NO_CONTENT);
+    }
+    assert_eq!(titles(&h, human, "").await, ["shared-human"]);
+}
+
+async fn memory_human_access(h: TestHarness) {
+    let a = new_agent(&h, "Alpha").await;
+    let human = &h.allowed_token;
+    let own = put_ok(&h, &a.api_key, None, own_scope(&a), "own-a").await;
+    let shared = put_ok(&h, &a.api_key, None, json!("shared"), "shared-a").await;
+    assert_eq!(titles(&h, human, "").await, ["own-a", "shared-a"]);
+
+    // Creating and updating work as before.
+    let edited = put_ok(&h, human, Some(&own.id), own_scope(&a), "edited").await;
+    assert_eq!(edited.created_by, a.agent.id);
+    put_ok(&h, human, Some("chosen-id"), json!("shared"), "new").await;
+
+    for id in [own.id.as_str(), shared.id.as_str(), "chosen-id"] {
+        assert_eq!(delete(&h, human, id).await.0, StatusCode::NO_CONTENT);
+    }
+    assert_eq!(
+        delete(&h, human, "chosen-id").await.0,
+        StatusCode::NOT_FOUND
+    );
+    assert!(titles(&h, human, "").await.is_empty());
+}
+
+async fn memory_same_id_race(h: TestHarness) {
+    let a = new_agent(&h, "Alpha").await;
+    let b = new_agent(&h, "Beta").await;
+    for round in 0..20 {
+        let shared = round % 2 == 1;
+        let id = format!("race-{round}");
+        let request = |agent: &CreateAgentResponse| {
+            let scope = if shared {
+                json!("shared")
+            } else {
+                own_scope(agent)
+            };
+            let body = json!({ "id": id, "scope": scope, "title": agent.agent.id, "summary": "s" });
+            let (app, key) = (h.app.clone(), agent.api_key.clone());
+            tokio::spawn(async move {
+                send_json(
+                    &app,
+                    Method::POST,
+                    "/api/v1/memories",
+                    Some(&key),
+                    Some(body),
+                )
+                .await
+                .0
+            })
+        };
+        let (first, second) = (request(&a), request(&b));
+        let (first, second) = (first.await.unwrap(), second.await.unwrap());
+
+        let lost = if shared {
+            StatusCode::FORBIDDEN
+        } else {
+            StatusCode::CONFLICT
+        };
+        let winner = match (first, second) {
+            (StatusCode::CREATED, other) if other == lost => &a,
+            (other, StatusCode::CREATED) if other == lost => &b,
+            outcome => panic!("round {round}: {outcome:?}"),
+        };
+        let uri = "/api/v1/memories";
+        let (_, body) = send_json(&h.app, Method::GET, uri, Some(&h.allowed_token), None).await;
+        let entries: Vec<MemoryEntry> = parse_json(&body);
+        let stored = entries.iter().find(|e| e.id == id).expect("stored entry");
+        assert_eq!(stored.created_by, winner.agent.id);
+        assert_eq!(stored.title, winner.agent.id);
+    }
+}
+
+async fn memory_revoked_agent(h: TestHarness) {
+    let a = new_agent(&h, "Alpha").await;
+    let own = put_ok(&h, &a.api_key, None, own_scope(&a), "own-a").await;
+    let uri = format!("/api/v1/agents/{}/revoke", a.agent.id);
+    let (status, _) = send_json(&h.app, Method::POST, &uri, Some(&h.allowed_token), None).await;
+    assert_eq!(status, StatusCode::OK);
+
+    let key = &a.api_key;
+    let (status, _) = send_json(&h.app, Method::GET, "/api/v1/memories", Some(key), None).await;
+    assert_eq!(status, StatusCode::UNAUTHORIZED);
+    let (status, _) = put(&h, key, Some(&own.id), own_scope(&a), "late").await;
+    assert_eq!(status, StatusCode::UNAUTHORIZED);
+    assert_eq!(delete(&h, key, &own.id).await.0, StatusCode::UNAUTHORIZED);
+}
+
+macro_rules! on_both_repositories {
+    ($($scenario:ident),+ $(,)?) => {
+        mod in_memory {
+            $(
+                #[tokio::test(flavor = "multi_thread")]
+                async fn $scenario() {
+                    super::$scenario(super::build_harness()).await;
+                }
+            )+
+        }
+
+        mod firestore {
+            $(
+                #[tokio::test(flavor = "multi_thread")]
+                #[ignore = "needs the Firestore emulator"]
+                async fn $scenario() {
+                    let (harness, _repo) = super::firestore_harness().await;
+                    super::$scenario(harness).await;
+                }
+            )+
+        }
+    };
+}
+
+on_both_repositories!(
+    memory_visibility,
+    memory_limit_applies_after_filtering,
+    memory_agent_write_rules,
+    memory_human_access,
+    memory_same_id_race,
+    memory_revoked_agent,
+);
+
+/// A stored document that cannot be read is not "new": nothing may overwrite it.
+/// Only Firestore can fail this way; the in-memory repository has no read errors.
+#[tokio::test]
+#[ignore = "needs the Firestore emulator"]
+async fn firestore_unreadable_memory_is_never_overwritten_or_deleted() {
+    let (h, repo) = firestore_harness().await;
+    let a = new_agent(&h, "Alpha").await;
+    repo.db()
+        .fluent()
+        .update()
+        .in_col("memories")
+        .document_id("broken")
+        .object(&json!({ "title": 1 }))
+        .execute::<Value>()
+        .await
+        .expect("write broken document");
+
+    for key in [&a.api_key, &h.allowed_token] {
+        let (status, _) = put(&h, key, Some("broken"), json!("shared"), "overwrite").await;
+        assert!(!status.is_success(), "put: {status}");
+        let (status, _) = delete(&h, key, "broken").await;
+        assert!(!status.is_success(), "delete: {status}");
+    }
+
+    let stored = repo
+        .db()
+        .fluent()
+        .select()
+        .by_id_in("memories")
+        .obj::<Value>()
+        .one("broken")
+        .await
+        .expect("read broken document")
+        .expect("document still there");
+    assert_eq!(stored["title"], 1);
 }

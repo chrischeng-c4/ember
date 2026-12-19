@@ -10,12 +10,12 @@ use axum::http::{HeaderMap, HeaderValue, StatusCode};
 use axum::response::{IntoResponse, Response};
 use chrono::Utc;
 use ember_domain::{
-    ArtifactMeta, DomainError, MemoryEntry, MemoryQuery, MemoryScope, PutMemoryRequest,
+    ArtifactMeta, DomainError, MemoryActor, MemoryEntry, MemoryQuery, MemoryScope, PutMemoryRequest,
 };
 use serde::Deserialize;
 use uuid::Uuid;
 
-use crate::auth::{Caller, verify_artifact_caller};
+use crate::auth::Caller;
 use crate::error::ApiError;
 use crate::state::AppState;
 
@@ -50,8 +50,16 @@ fn parse_scope_query(raw: &str) -> Result<MemoryScope, DomainError> {
     MemoryScope::from_scope_key(trimmed)
 }
 
+/// The identity the memory access rules see.
+fn memory_actor(caller: &Caller) -> MemoryActor {
+    match caller {
+        Caller::Human(_) => MemoryActor::Human,
+        Caller::Agent(agent) => MemoryActor::Agent(agent.id.clone()),
+    }
+}
+
 pub async fn list_memories(
-    _caller: Caller,
+    caller: Caller,
     State(state): State<Arc<AppState>>,
     Query(raw): Query<RawMemoryQuery>,
 ) -> Result<Json<Vec<MemoryEntry>>, ApiError> {
@@ -71,7 +79,10 @@ pub async fn list_memories(
         tag: raw.tag,
         limit: raw.limit,
     };
-    let entries = state.repo.query_memories(&query).await?;
+    let entries = state
+        .repo
+        .query_memories(&memory_actor(&caller), &query)
+        .await?;
     Ok(Json(entries))
 }
 
@@ -95,11 +106,6 @@ pub async fn put_memory(
         .filter(|s| !s.is_empty())
         .unwrap_or_else(|| Uuid::new_v4().to_string());
 
-    let (created_by, created_at) = match state.repo.get_memory(&id).await {
-        Ok(existing) => (existing.created_by, existing.created_at),
-        Err(_) => (caller.id().to_owned(), now),
-    };
-
     let entry = MemoryEntry {
         id,
         scope: req.scope,
@@ -108,21 +114,24 @@ pub async fn put_memory(
         tags: req.tags,
         source_thread_id: req.source_thread_id,
         embedding: req.embedding,
-        created_by,
-        created_at,
+        created_by: caller.id().to_owned(),
+        created_at: now,
         updated_at: now,
     };
 
-    let saved = state.repo.put_memory(entry).await?;
+    let saved = state.repo.put_memory(&memory_actor(&caller), entry).await?;
     Ok((StatusCode::CREATED, Json(saved)))
 }
 
 pub async fn delete_memory(
-    _caller: Caller,
+    caller: Caller,
     State(state): State<Arc<AppState>>,
     Path(memory_id): Path<String>,
 ) -> Result<StatusCode, ApiError> {
-    state.repo.delete_memory(&memory_id).await?;
+    state
+        .repo
+        .delete_memory(&memory_actor(&caller), &memory_id)
+        .await?;
     Ok(StatusCode::NO_CONTENT)
 }
 
@@ -158,12 +167,6 @@ pub async fn upload_artifact(
     Ok((StatusCode::CREATED, Json(meta)))
 }
 
-#[derive(Debug, Default, Deserialize)]
-pub struct ArtifactDownloadQuery {
-    #[serde(default)]
-    pub token: Option<String>,
-}
-
 /// `Content-Disposition` with an ASCII `filename` and the exact name as RFC 5987 `filename*`.
 fn attachment_disposition(filename: &str) -> String {
     let mut name: String = filename.chars().filter(|c| !c.is_control()).collect();
@@ -190,12 +193,10 @@ fn attachment_disposition(filename: &str) -> String {
 }
 
 pub async fn download_artifact(
+    _caller: Caller,
     State(state): State<Arc<AppState>>,
     Path(artifact_id): Path<String>,
-    Query(query): Query<ArtifactDownloadQuery>,
-    headers: HeaderMap,
 ) -> Result<Response, ApiError> {
-    let _caller = verify_artifact_caller(&state, &headers, query.token.as_deref()).await?;
     let (meta, bytes) = state.artifacts.get(&artifact_id).await?;
 
     // The uploader controls the stored type and name. Never let a browser render the bytes

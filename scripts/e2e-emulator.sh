@@ -16,7 +16,8 @@ export PATH="$HOME/.cargo/bin:$PATH"
 #   7. Task checkpointing & `max_steps` circuit breaker (HTTP 409)
 #   8. Human-in-the-loop approval request (`ember ask-approval`) & human `decide`
 #   9. `ember reply`, >200 KiB auto-offload, `ember upload`/`ember download` (`cmp -s`),
-#      and `ember memory put` / `ember memory search --json` (lowercase `"shared"` scope)
+#      and `ember memory put` / `ember memory search --json` (lowercase `"shared"` scope),
+#      plus the memory access tests against the Firestore emulator
 #  10. Task completion (`ember complete`) & key revocation -> 401 on `ember whoami`
 #
 # Usage:
@@ -440,6 +441,21 @@ curl -fsS -X POST "${HUB_URL}/api/v1/memories" \
 MEM_SEARCH_JSON="$("${EMBER_CLI}" --config "${AGENT1_CONFIG}" --json memory search "Revenue" --scope shared)"
 echo "${MEM_SEARCH_JSON}" | jq -e 'length >= 1' >/dev/null
 echo "PASS [Memories]: stored and searched shared memories via ember CLI and API"
+
+# The CLI reads back the agent's own memory; the other agent does not get it.
+"${EMBER_CLI}" --config "${AGENT1_CONFIG}" --json memory put \
+  --scope "agent:${AGENT1_ID}" \
+  --title "Private Note" \
+  --summary "Draft kept by the first agent" >/dev/null
+"${EMBER_CLI}" --config "${AGENT1_CONFIG}" --json memory list |
+  jq -e 'any(.title == "Private Note") and any(.title == "Q4 Key Metric")' >/dev/null
+"${EMBER_CLI}" --url "${HUB_URL}" --api-key "${AGENT2_KEY}" --json memory list |
+  jq -e 'all(.title != "Private Note") and any(.title == "Q4 Key Metric")' >/dev/null
+echo "PASS [Memories]: own and shared memories via ember CLI"
+
+# Memory access rules against the Firestore repository, including concurrent writes.
+(cd "${ROOT_DIR}" && cargo test -p ember-api --test api_contract --locked -- --ignored)
+echo "PASS [Memories]: access rules on Firestore"
 
 # -----------------------------------------------------------------------------
 # Scenario 10: Task completion & key revocation

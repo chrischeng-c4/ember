@@ -8,7 +8,7 @@ pub use error::{ApiErrorBody, DomainError};
 pub use model::*;
 pub use rules::{
     DEFAULT_LEASE_SECS, DEFAULT_MAX_STEPS, FCM_PAYLOAD_LIMIT_BYTES, INLINE_CONTENT_LIMIT_BYTES,
-    MAX_ALLOWED_STEPS, MAX_LEASE_SECS, can_claim_task, clamp_lease_secs, clamp_max_steps,
-    ensure_running_by, parse_mentions, should_offload_content, slugify_agent_name,
-    truncate_fcm_text, validate_next_step,
+    MAX_ALLOWED_STEPS, MAX_LEASE_SECS, MemoryActor, authorize_memory_delete, authorize_memory_put,
+    can_claim_task, clamp_lease_secs, clamp_max_steps, ensure_running_by, parse_mentions,
+    should_offload_content, slugify_agent_name, truncate_fcm_text, validate_next_step,
 };
