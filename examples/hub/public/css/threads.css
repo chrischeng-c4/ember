@@ -904,6 +904,16 @@
     height: 48px;
   }
 
+  /* A reason for holding the message back takes a whole line, above Send. */
+  .ember-send:has(.ember-send-status:not(:empty)) {
+    flex-basis: 100%;
+    flex-wrap: wrap;
+  }
+
+  .ember-send-status:not(:empty) {
+    flex-basis: 100%;
+  }
+
   /* Assign to and Max steps take their own row, under Send. */
   .ember-dispatch-options {
     order: 1;
