@@ -218,6 +218,11 @@ fn render_cards(state: WorkspaceState, tasks: Vec<Task>) -> View {
     )
 }
 
+// Stub for the tests.
+fn accepts_click(_detail: i32, _now: f64, _moved_at: f64) -> bool {
+    true
+}
+
 /// The task's title with its id, for names that must tell tasks apart.
 fn task_name(task: &Task) -> String {
     format!("{} ({})", task.title, task.id)
@@ -923,5 +928,54 @@ mod tests {
             revoked_at: None,
         }]);
         assert!(list(state).contains("Claimed by deploy-helper"));
+    }
+
+    #[test]
+    fn waiting_tasks_are_oldest_first_so_new_ones_go_to_the_bottom() {
+        let at = |id: &str, seconds: i64| {
+            let mut t = task(id, id, TaskStatus::WaitingApproval);
+            t.approval_request.as_mut().unwrap().requested_at =
+                chrono::DateTime::from_timestamp(seconds, 0).unwrap();
+            t
+        };
+        let state = loaded(vec![at("new", 30), at("b", 10), at("a", 10), at("mid", 20)]);
+        let ids: Vec<String> = visible(state, true).into_iter().map(|t| t.id).collect();
+        assert_eq!(ids, ["a", "b", "mid", "new"]);
+    }
+
+    #[test]
+    fn pointer_clicks_wait_for_cards_that_just_moved_but_keys_do_not() {
+        assert!(!accepts_click(1, 10_500.0, 10_000.0));
+        assert!(!accepts_click(2, 10_000.0, 10_000.0));
+        assert!(accepts_click(1, 11_000.0, 10_000.0));
+        // Enter, Space and assistive technology have no click count.
+        assert!(accepts_click(0, 10_000.0, 10_000.0));
+    }
+
+    #[test]
+    fn cards_that_change_places_are_noted_and_progress_is_not() {
+        let one = task("t1", "One", TaskStatus::WaitingApproval);
+        let mut two = task("t2", "Two", TaskStatus::Running);
+        let state = loaded(vec![one.clone(), two.clone()]);
+        let moved = || state.tasks_moved_at.0.get_untracked();
+        let apply = |list: Vec<Task>| {
+            state.tasks_moved_at.1.set(0.0);
+            let seq = begin_load(state);
+            apply_tasks(state, seq, Ok(list));
+        };
+
+        two.step_count += 1;
+        apply(vec![one.clone(), two.clone()]);
+        assert!(moved() == 0.0, "progress moves nothing");
+        apply(vec![two.clone()]);
+        assert!(moved() > 0.0, "a card left");
+        apply(vec![two.clone(), one]);
+        assert!(moved() > 0.0, "a card arrived");
+
+        state.tasks_moved_at.1.set(0.0);
+        assert!(begin_action(state, "t2", TaskAction::Cancel));
+        two.status = TaskStatus::Cancelled;
+        apply_action(state, "t2", TaskAction::Cancel, Ok(two));
+        assert!(moved() > 0.0, "a decision");
     }
 }

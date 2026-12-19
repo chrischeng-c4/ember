@@ -122,6 +122,8 @@ pub(super) struct WorkspaceState {
     pub(super) tasks_requested: SignalPair<u64>,
     /// Replies to this load and older ones are out of date.
     pub(super) tasks_applied: SignalPair<u64>,
+    /// When the task cards last changed places, in ms since the epoch.
+    pub(super) tasks_moved_at: SignalPair<f64>,
     /// Tasks with a decision or cancellation on its way.
     pub(super) task_pending: SignalPair<BTreeMap<String, TaskAction>>,
 
@@ -187,6 +189,7 @@ impl WorkspaceState {
             tasks_failed: signal(false),
             tasks_requested: signal(0),
             tasks_applied: signal(0),
+            tasks_moved_at: signal(0.0),
             task_pending: signal(BTreeMap::new()),
 
             agents: signal(Vec::new()),
