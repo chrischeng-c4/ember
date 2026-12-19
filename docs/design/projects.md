@@ -52,7 +52,9 @@ Not in version 1:
 | Atlas website (a second one) | `atlas-website-3f9a` |
 | 行銷網站 🚀 | `project-9c04d1ee` |
 
-**Limits.** 100 active projects and 500 in total. The creation transaction counts them. Over the limit: `409 PROJECT_LIMIT`.
+**Ids.** A client may send the `id` of a new project. It must be a UUID in the usual lower-case form with hyphens, else `400 INVALID_INPUT`. So it can never be `default`.
+
+**Limits.** 100 active projects and 500 in total. Over the limit: `409 PROJECT_LIMIT`. The numbers are in one document, `project_counters/hub`, with `active` and `total`. Create, archive and unarchive read and write it in their transaction. So two creations at the same moment meet in one document, and one of them is repeated with the new number. A count by query would depend on how the store treats new documents during a transaction. The backfill creates the document from a count (section 8.2). Without it, the answer is `409 BACKFILL_REQUIRED`.
 
 **The default project** has the id `default`, the name "General" and the slug `general`. It always exists. People can rename it. They cannot archive it, because older clients put new content there (section 8.4). Until its document exists, the server behaves as if it did, with these values.
 
@@ -69,10 +71,14 @@ Not in version 1:
 | Agent | `project_id` | Chosen at creation or registration |
 | Shared memory | `project_id` | Agent: its own project. Person: chosen. |
 | An agent's own memory | `project_id` | The project of that agent |
-| Artifact | `project_id` in its metadata | Agent upload: the agent's project. Upload by a person: the header `x-ember-project`. Long messages stored as artifacts: the thread. |
+| Artifact | `project_id` in its metadata | Agent upload: the agent's project. Upload by a person: the header `x-ember-project`. The UI puts there the project of the thread that the draft belongs to, not the one in the switcher. Long messages stored as artifacts: the thread. |
 | Devices, machines, presence, agent keys | No | They belong to a person, a machine or an agent |
 
 Tasks, memories and artifacts keep a copy, because they are checked or listed without reading a thread first. A copy cannot become wrong, because a project never changes after creation.
+
+**New content always names its project.** The code that creates a thread, task, agent, memory or file must pass a project. It has no default, so forgetting it does not compile. The default value exists only for reading what was stored before. A test for each kind, and for each way to create it, looks at the stored document and finds the field.
+
+**A long message stored as a file** gets the project of its thread on every path: a message of a person, a message of an agent, and a completed task that posts its result. `maybe_offload_message` therefore takes the project as a required argument.
 
 ### 3.2 Rules that keep it consistent
 
@@ -84,13 +90,17 @@ The server checks these for people and for agents:
 | Thread → `active_agent_id` | Same project | `409 AGENT_NOT_IN_PROJECT` |
 | Message → attachment | Stored, and same project as the thread | `400 INVALID_INPUT` |
 | Completed task → `artifact_ids` | Stored, and same project as the task | `400 INVALID_INPUT` |
-| Memory → `source_thread_id` | A thread of the same project | `400 INVALID_INPUT` |
+| Memory → `source_thread_id` | A thread of the same project. The UI leaves it empty when the person chooses another project than that of the open thread. | `400 INVALID_INPUT` |
 
-For the `400` cases, "does not exist" and "is in another project" have the same response.
+For the `400` cases, "does not exist" and "is in another project" have the same response. The attachment rule is for messages of people and of agents. P3 brings both.
+
+**When a person names a project that does not exist**, in a path, a body, a header or a filter, the answer is `404 NOT_FOUND`. For new content in an archived project it is `409 PROJECT_ARCHIVED`.
 
 ### 3.3 No moving in version 1
 
 `project_id` is set once. A `PATCH` that contains it gets `400 PROJECT_FIXED`.
+
+`POST /memories` with the `id` of an existing memory is a change, not a creation. For a person: another project than the stored one gets `400 PROJECT_FIXED`; without a project, the memory keeps its own. The server decides this in the transaction that reads the memory. For an agent, section 4.2 applies.
 
 - **Threads.** A move shows the whole history, with its files, to other agents and takes it away from the present ones, perhaps in the middle of a task. It must change the thread, its tasks, run records, files and memories together, which does not fit in one transaction. To continue elsewhere, a person starts a thread in the other project and pastes what is needed.
 - **Agents.** Its own memories and its running session would carry content into the other project. Register a new agent there and revoke the old one.
@@ -105,9 +115,11 @@ A later version can add a move for threads without open tasks. The data does not
 **Each agent has exactly one project, `P`. The key decides it. An agent never names a project.**
 
 1. Authentication finds the agent, and with it `P`. **An agent whose record has no project is refused as a whole**, before any object is read: `403 PROJECT_NOT_ALLOWED` for every request except `GET /agent/me` (with `project: null`) and, with agent enrollment, `POST /agent/retire`. Its record is damaged, and nothing that it asks for can be right.
-2. Each object that a request names is read, and its project is compared with `P` **before any other check** (status, assignee, lease, owner). In a transaction, the check is inside it.
+2. Each object that a request names is read, and its project is compared with `P` **before any other check**. Then comes the status of the project (section 9), and only then everything else (status of the task, assignee, lease, owner). In a transaction, the checks are inside it.
 3. Another project, or no such object: the same status, code and message.
 4. A request of an agent that contains a `project_id` (body, query or header) other than `P` gets `400 INVALID_INPUT`. The server does not look whether that project exists.
+
+**How rule 4 is done.** The JSON types ignore fields that they do not know, so a wrong `project_id` would pass without a word. Therefore all agent routes read their input through one shared step: it parses the body as plain JSON, looks for `project_id` at the top level, in the query and in the header `x-ember-project`, compares each value with `P`, and only then builds the request type. `null` or a value that is not text counts as "other than `P`". Fields inside a checkpoint or an approval payload are the agent's own content and are not looked at. Other unknown fields are still ignored, so old and new CLIs keep working.
 
 The comparison is one function in `ember-domain`, used by every endpoint. It gets the **stored** values, before any default is filled in. A missing or empty project is equal to nothing, also not to another missing one. Section 8.3 has the one exception, which ends with P6. A later wider access changes that one function.
 
@@ -123,21 +135,24 @@ The connector protocol and agent enrollment have more rules: trigger list, owner
 | `POST /agent/tasks/{id}/claim` | Task in `P`, in the transaction | `404 NOT_FOUND` |
 | `…/checkpoint`, `…/ask-approval`, `…/complete`, `…/fail` | Task in `P`, in the transaction | `404 NOT_FOUND` |
 | `…/complete` with `artifact_ids` | Each file in `P` | `400 INVALID_INPUT` |
+| `…/complete` with `post_to_thread=true` | This also posts a message: the thread is the one of the task, `mentions` follows section 4.3, and a long text is stored as a file of the thread's project | The client names no thread, so there is no such case |
 | `POST /agent/threads/{id}/messages` | Thread in `P` | `404 NOT_FOUND` |
 | The same, `task_id` | A task of this thread | `400 INVALID_INPUT` |
 | The same, `attachments` | Each file in `P` | `400 INVALID_INPUT` |
 | The same, mentions in the text | Section 6 | No effect |
 | `POST /artifacts` | — | The server writes `P` |
-| `GET /artifacts/{id}` | File in `P` | `404 NOT_FOUND` |
-| `GET /memories` | Shared memories of `P`, and its own | Left out. `scope=agent:<other id>` gives an empty list. |
+| `GET /artifacts/{id}` | File in `P`. The server reads the metadata and compares first. It reads the content only after that. | `404 NOT_FOUND` |
+| `GET /memories` | Shared memories of `P` together with its own. `limit` counts after both are filtered, put together and sorted. | Left out. `scope=agent:<other id>` gives an empty list. |
 | `POST /memories` without `id` | — | The server writes `P` |
 | `POST /memories` with `id` | Updates a memory that the agent can see. It no longer creates one. | `404 NOT_FOUND` |
 | `DELETE /memories/{id}` | Memory in `P`, then today's rules | `404 NOT_FOUND` |
 
-The second paths of the same actions (`/agents/me…`, `/tasks/{id}/claim` and so on) use the same handlers.
+The second paths of the same actions (`/agents/me…`, `/tasks/{id}/claim` and so on) use the same handlers. Every path exists below `/api/v1` and below `/api`. The route tests run with both.
 `GET /projects`, `/threads`, `/tasks`, `/agents` stay closed to agents.
 
 **Why an agent cannot choose the id of a new memory any more.** If it could, the answer for a used id would tell that something exists in another project. The CLI never sends an id. People can still choose one, because they see every project.
+
+**This is an incompatible change**: an agent that creates a memory with an id of its own gets `404` in place of `201`. Section 8.4 lists all such changes.
 
 Endpoints that come later follow the same rule:
 
@@ -155,6 +170,8 @@ Endpoints that come later follow the same rule:
 Slugs are unique in the hub (section 6), but an old message can contain a slug that a later agent of another project gets. So there are two measures:
 
 - A message stores in `mentions` only slugs of agents in the thread's project. Other `@words` stay in the text and have no effect. The server looks up at most 20 different slugs for each message.
+  - It uses **one query** for all of them (`slug in […]`), and compares the project of each result itself. The cost is one read for each agent found, at least one. Reserved words such as `@here` and `@all` are taken out first, so a message with only those costs nothing. `dispatch_task` uses the same result.
+  - We considered one read of all agents of the project for each message. It costs a read for every agent, also revoked and dormant ones, and is more expensive as soon as a project has more agents than the message has mentions.
 - The poll reads the threads of the messages that it found and drops those outside `P`.
 
 The query, its index and `messages` do not change. If dropped messages leave fewer than the limit, the server does not search further. With the first measure, this concerns only messages from before this change. The connector protocol removes `unread_mentions` later.
@@ -178,7 +195,7 @@ A workspace without a project registers no agent and takes no task.
 ### 5.1 Switching
 
 - The switcher is in the header of every screen. It lists **All projects**, then the active projects by name, then **New project** and **Manage projects**.
-- It filters all four screens. The browser remembers the last choice for each account. Without one, it is All projects.
+- It filters all four screens. The browser remembers the last choice for each account. Without one, or when that project is archived or does not exist any more, it is All projects.
 - A project shows the number of threads that are unread for this person plus tasks that wait for approval. The badges at Threads and Tasks count the chosen project. A dot on the switcher says that another project needs attention.
 - With more than 8 projects, the list has a field that filters it by name or slug.
 
@@ -187,7 +204,7 @@ A workspace without a project registers no agent and takes no task.
 ### 5.2 All projects
 
 - Threads, task cards, agent cards and memories show the project name. With one chosen project they do not.
-- New thread, Register New Agent and Add Shared Memory need a project. The field is empty at first. The person must choose, so that nothing goes to the wrong project by accident.
+- New thread, Register New Agent and Add Shared Memory need a project. With one chosen project, the field has it. In All projects, the field is empty at first. The person must choose, so that nothing goes to the wrong project by accident.
 - The approval card shows the project before the approve button.
 
 ### 5.3 Search
@@ -220,10 +237,11 @@ The design is on the project's design canvas. The repository owner confirms it b
 | Switcher in the header. On a phone it takes the place of the app name and opens a sheet. | Closed, open, another project needs attention, long and Chinese names, equal names, many projects, loading, failed |
 | All projects | Project tag on threads, agents, tasks and memories. On a phone the tag is above the approval. |
 | New project, rename | Empty, name missing, name exists already, sending, limit reached |
-| Archive | Confirmation with the number of open tasks, failed, not finished, done, unarchive |
+| Archive | Confirmation with the number of open tasks and what is lost, in progress, failed, not finished (no Unarchive until it is), done, unarchive, unarchive refused, a task that was cancelled by the archive |
 | Manage projects | Active, archived, only General ("No projects yet"), could not load |
 | Project without content | One text for each of the four screens |
 | Links | Switched to another project, archived, no such thread |
+| Old page | The server asks for a project and the page does not know projects: reload, the text stays |
 | Assign to | Only agents of the thread's project, no agents, an agent of another project typed by hand |
 | Content without a project | Tag "No project", for people only (section 8.3) |
 
@@ -250,10 +268,12 @@ The projects of a machine (approving, renewing, the machine card and "Change pro
 
 The price: an agent that a person creates can have the plain name `reviewer` only once in the hub. That person sees `409` and chooses another name, for example "Atlas Reviewer". An agent never sees this conflict.
 
+**This depends on E1 of agent enrollment.** Today's check for a free slug is a query before the write, so two creations at the same moment could both pass. E1 adds a reservation document for each slug, in the same transaction. Until then, the rules here do not need unique slugs to be safe: each lookup compares the project of every agent that it finds, so a slug can at most mean an agent of the own project. E1 comes before the projects flag (section 13.1).
+
 ## 7. Shared memories
 
 - `scope: shared` now means shared **in its project**. The value in the API does not change.
-- An agent reads the shared memories of its project and its own. Today's rules about who can change them stay.
+- An agent reads the shared memories of its project **and** its own, as one list. The limit of the request is applied to that list, not to each half. Today's rules about who can change them stay.
 - Agent enrollment section 8.2 gives registered agents no access to shared memories. That rule stays. If a later setting opens them, it opens only those of the agent's project.
 - **There are no memories for the whole hub in version 1.** A text that an agent writes there would reach the agents of every project. If it is needed, a later version can add notes that only people write.
 - Existing shared memories go to General. People can copy what other projects need.
@@ -275,14 +295,16 @@ hub projects backfill --dry-run
 hub projects backfill
 ```
 
-- It creates `projects/default` and its slug if they are missing.
+- It creates `projects/default` and its slug if they are missing, and `project_counters/hub` from a count.
 - It adds `project_id: default` to each thread, task, agent and memory without the field. It writes **only this field** (field mask, and the document must exist), in batches. A change at the same moment is not lost.
 - It adds `project_id: default` to the metadata of each file without the field, see below.
 - It can stop and run again. A second run changes nothing.
 - At the end it counts what is still without the field: threads, tasks, agents, memories and files. At zero, it writes `backfilled_at` to `projects/default`. Otherwise it removes `backfilled_at`, ends with an error and prints the number of each kind.
 - It prints counts only, never content. `--list` also prints the ids of what is left.
 
-It is safe while the server works, because `default` is the only value that something without the field can have.
+**It may run only when no instance older than P1 gets requests any more.** It is safe next to P1 and newer, because these keep the field, always write it on new content, and `default` is the only value that something without it can have. Next to an older instance it is not: that one replaces whole documents in many places, for example the thread each time somebody opens it and the read mark is written. It would remove the field again just after the count said zero.
+
+`backfilled_at` says that a run was complete **at that time**. It does not prove that this is still so. Section 8.3 says when to run it again.
 
 **Files.** The metadata of a file is not in Firestore. It is an object of its own, `artifacts/{id}.json`, next to the content `artifacts/{id}.bin`. The server writes it once, at the upload, and never changes it. So it can be filled in safely:
 
@@ -300,21 +322,25 @@ Open browsers reload their lists during the backfill. With little data this is n
 
 ### 8.3 Why a rollback needs a floor
 
-Several writes replace the whole document. The client library then removes fields that the program does not know. **An older server that adds a message would remove `project_id` from the thread**, and it would not check projects at all. So:
+Many writes replace the whole document. The client library then removes fields that the program does not know. **An older server removes `project_id` from a thread when it adds a message, changes the title or only marks it as read**, and it would not check projects at all. So each step that people have used sets the oldest version that may still run:
 
-| State | Rollback |
-|---|---|
-| Only General exists, before P6 | To any version. A removed field means `default`, which is right. |
-| Only General exists, after P6 | To any version. Run the backfill again before P6 returns. |
-| A second project was created | **Only to P3 or newer** (section 13). P3 knows the field and checks it. |
+| What has happened | Oldest version | Why |
+|---|---|---|
+| Only General ever existed | Any | A removed field means `default`, which is right |
+| A second project was created | **P3** | It knows the field and checks it |
+| A project was archived, also if it is active again now | **P4** | P3 does not know the status. It would start work in an archived project and lose the reason of a cancelled task. |
+| A machine has a list of projects | **E2** | Older ones do not know machines and their list |
+| An agent has registered itself | **E3** | Older ones do not know the rules for such an agent |
 
-Therefore, creating a second project is possible only when all of these are true:
+The newest one that applies counts. If an older version must run in spite of that, it is safer to stop the hub. The operator's notes must say so.
+
+**Going back from P6 and forward again** is possible within these limits. P6 may return only after the backfill has run again and scanned everything.
+
+Creating a second project is possible only when all of these are true:
 
 1. `EMBER_PROJECTS` is `on`. The default is `off`. With `off`, `POST /projects` gets `403 PROJECTS_DISABLED`. Every other rule works with `off` too.
 2. `backfilled_at` is set, else `409 BACKFILL_REQUIRED`.
-3. No instance older than P3 is running. The operator checks this before setting the flag.
-
-If an older version must run after that, it is safer to stop the hub. The deployment notes must say so.
+3. No instance older than P4 is running. The operator checks this before setting the flag.
 
 **P6 ends the exception for a missing field.** From then on, a thread, task, memory **or file** without the field belongs to no project:
 
@@ -328,7 +354,7 @@ The server logs each case, without content. A mistake then closes access and doe
 
 **Effect on existing agents.** After a complete backfill there is none: the agents and everything that they can reach have `default`, files too. Only what the command reported as left over is out of reach for them.
 
-**Before P6 is deployed**, the backfill runs once more and must end with zero, or with the number of files that the operator accepted. An old instance that still ran during P1 may have written something without the field after the first run. P6 checks `backfilled_at` at its start and stops with a message if it is missing.
+**Before P6 gets requests, each time, the backfill runs again**, after the last instance older than P1 is gone. It scans everything from the start, whatever `backfilled_at` says, and must end with zero, or with the number of files that the operator accepted. This holds for the first deployment of P6 and for every return to it after a rollback. P6 also checks `backfilled_at` at its start and stops with a message if it is missing. That check finds a forgotten step, but it does not replace the scan: an older instance can remove a field and leave `backfilled_at` as it is.
 
 ### 8.4 Old CLI and old browser tabs
 
@@ -337,23 +363,52 @@ The server logs each case, without content. A mistake then closes access and doe
 | Old CLI | Works. It never names a project, and the key decides. It ignores new fields. |
 | New CLI with an older server | Works. `project` is missing, so it is not shown. |
 | Old browser tab, reading | Shows the content of all projects together, as today |
-| Old tab, new thread, agent or memory | No project in the request: General |
+| Old tab, new thread, agent or memory, **one active project** | No project in the request: General. It is the only active one, because it cannot be archived. |
+| Old tab, the same, **two or more active projects** | `409 PROJECT_NOT_CHOSEN`: "Reload this page to choose a project." Nothing is written. The text stays in the field. |
+| Old tab, changes an existing memory | Works. The memory keeps its project. |
 | Old tab, message in a thread of another project | Works. The thread decides. |
-| Old tab, with an attachment there | The upload goes to General, so the message gets `400`: "Reload this page, then attach the file again." The text stays in the field. |
+| Old tab, with an attachment | With one active project: General, as today. With two or more, the upload gets the same `409`. The file is marked as failed with the message, and the text stays in the field. |
 | Old tab, assigns an agent of another project | `409`. Nothing is written. |
 
-A missing project means General for people only. The new UI always sends one, and a test checks that.
+So a missing project means General only for people, and only while there is nothing to choose from. **The server does not guess where new content belongs.** The new UI always sends a project, and a test checks that. The number of active projects comes from `project_counters/hub`.
+
+**Incompatible changes for agents and scripts**, all from P3 on:
+
+| Request | Before | After |
+|---|---|---|
+| Agent: `POST /memories` with an `id` that does not exist | `201`, a new memory with this id | `404 NOT_FOUND`. Leave the `id` out to create one. |
+| Agent: any request with a `project_id` other than its own | The field was ignored | `400 INVALID_INPUT` |
+
+From P4 on, a script that acts as a person and creates content must send a project as soon as there are two active ones. The release notes of P3 and P4 list these points.
 
 ### 8.5 Order of deployment
 
-1. Rules with `projects` and `project_slugs`. No index is needed (section 10.3).
-2. P1. Check that everything works. Run the backfill (P2).
-3. P3, then P4 and P5, with the flag off.
-4. Check that no old instance is running. Set `EMBER_PROJECTS=on`.
+This is the same order as in section 13.1, seen from production:
+
+1. Rules for the new collections (section 10.2). No index is needed (section 10.3).
+2. P1. Check that everything works and that no older instance gets requests. Then run the backfill (P2).
+3. P3, P4, E1, P5a and P5b, with the projects flag off.
+4. Check that no instance older than P4 is running. Set `EMBER_PROJECTS=on`.
 5. After some days without a warning, run the backfill again (section 8.3). Then P6.
 6. Only then may agent enrollment be turned on.
 
 There is no stop. Each step works with the data of the step before.
+
+### 8.6 What the operator gets
+
+Running the backfill, the rules and the flags in production belongs to whoever deploys the hub, not to the PRs of this plan. This is the list to hand over. How it is done there is not part of this document.
+
+| Kind | What | With |
+|---|---|---|
+| New collections | `projects`, `project_slugs`, `project_counters` | P2, P4 |
+| Firestore rules | `projects`: allowlisted people read, nobody writes. `project_slugs` and `project_counters`: no access for clients. | Before P2 |
+| Indexes | None. One check against a real database that the `in` query on `agents.slug` and the archive query work without a new index. | Before P3 and P4 |
+| Environment variable | `EMBER_PROJECTS` = `off` (default) or `on` | P4. On in step 4 above. |
+| One-time command | `hub projects backfill --dry-run`, then `hub projects backfill` | After P1, when no older instance gets requests |
+| The same command again | Must end with zero or the accepted number | Before P6 gets requests, each time |
+| Permission for the command | List, read and replace objects below `artifacts/` in the file bucket, and read and write Firestore. Not for the server. | Before the first backfill |
+| To check | Does the bucket have a retention rule or a hold that forbids replacing metadata objects? | Before the first backfill |
+| Rollback | The table of oldest versions in section 8.3 | From step 4 on |
 
 ## 9. Archive
 
@@ -363,10 +418,23 @@ Every allowlisted user can create, rename, archive and unarchive, as for agents 
 
 `POST /projects/{id}/archive`:
 
-1. One transaction sets `archived` and `cleanup_pending`. From then on, no new work can start.
-2. The server cancels the open tasks (queued, running, waiting for approval, and `needs_human` later), one transaction for each, with the same code as a normal cancel. Then it clears `cleanup_pending`. If it stops in the middle, the same request or the next load of the project list continues.
+1. One transaction sets `archived` and `cleanup_pending`, and changes the counter. From then on, no task can become open.
+2. In the same request, the server looks for open tasks (queued, running, waiting for approval, and `needs_human` later) and cancels them, one transaction for each. It stops after 50 tasks or 10 seconds.
+3. It repeats the search, for all of these states, until one whole round finds nothing. Only then one more transaction clears `cleanup_pending`, if the project is still archived.
+4. The answer has the project with `cleanup_pending`, and `cancelled_tasks`, the number of this request. While it is `true`, the UI sends the same request again and shows the progress.
 
-The confirmation shows the number of open tasks. A repeated request succeeds and changes nothing.
+Rules for this:
+
+- **No work after the answer, and no change by a `GET`.** If the browser closes in the middle, the project stays archived with `cleanup_pending: true`. No agent can work on the tasks that are left. Manage projects shows it with "Continue archiving", for every person.
+- **A task that ended in the meantime counts as done.** The cancel code answers `Conflict` for it. The same kind of error can also mean that two transactions met, so the server reads the task again: closed means done, open means try again.
+- If one task cannot be cancelled, the others still are. If a request makes no progress, the UI stops and shows the error with "Continue archiving".
+- A repeated request for an archived project without `cleanup_pending` succeeds and changes nothing.
+
+**No task can slip through.** Every transaction that leaves a task in `queued`, `running` or `waiting_approval` (and `needs_human` later) reads the project in the same transaction and refuses if it is archived. These are: create, also by `dispatch_task`; claim; checkpoint; ask for approval; approve; and later renew, release, retry, handoff and tasks from mentions. If it was first, the archive waits for it or comes after it, and the search finds the task. If the archive was first, it is refused. So an approval cannot move a task from "waiting" to "queued" between two searches and leave it there for the next unarchive.
+
+**Running work is lost, and the confirmation says so.** The result that an agent has not sent yet cannot be saved. The dialog shows the number of open tasks and the sentence "Running work stops. Results that were not sent yet are not saved." A task cancelled this way stores `cancel_reason: "project_archived"`, and its card shows "Cancelled because the project was archived".
+
+**The agent always gets `409 PROJECT_ARCHIVED`**, also when its task is cancelled already, its lease has ended or the step limit is reached. The project check comes before those (section 4.1). So the agent does not take it for a lost lease and try again. Complete and fail therefore also read the project in their transaction.
 
 **Why cancel and not pause:** a paused task would start weeks later, when somebody unarchives, with a context that is out of date.
 
@@ -376,17 +444,19 @@ The confirmation shows the number of open tasks. A repeated request succeeds and
 | People create or change content | `409 PROJECT_ARCHIVED` |
 | People take something away: cancel a task, revoke an agent, delete a memory | Yes |
 | Agent `GET /agent/me`, own and shared memories, files | Yes |
-| Agent poll | Empty, with `project.status: "archived"`. The client asks once every 24 hours. |
-| Any other agent write, also on a running task | `409 PROJECT_ARCHIVED`. The client stops the work. |
+| Agent poll | Empty, with `project.status: "archived"`. The client asks once every 15 minutes, so that an unarchive reaches it soon. A client that polls less often for another reason keeps that. |
+| Any other agent write, also on a running or cancelled task | `409 PROJECT_ARCHIVED`. The client stops the work. |
 | A new agent, or a resume from dormant | `409 PROJECT_ARCHIVED` |
 | Agent keys | Stay valid. They work again after unarchive. |
 | Notifications | None |
 
 An agent learns this only about its own project. For another project it gets `404`, archived or not.
 
-Unarchive checks the limit of 100 active projects. Cancelled tasks stay cancelled.
+**Unarchive** gets `409 PROJECT_CLEANUP_PENDING` while `cleanup_pending` is true. Otherwise a task that is still open would come back to life. The UI disables the button until then and says why. Unarchive also checks the limit of 100 active projects. Cancelled tasks stay cancelled.
 
-**Where the status is read.** Creating a task, claiming a task and registering an agent read the project in their transaction: one read more. Other requests may use a copy in memory that is at most 60 seconds old. Archive is for order, not for an emergency. To stop an agent at once, revoke it.
+**A completed task with `post_to_thread`:** if the archive comes between the two writes, the task stays completed with its result, and the message is left out. The server logs it.
+
+**Where the status is read.** Every write to a task except cancel, and registering an agent, read the project in their transaction: one read more. Other requests, for example messages and memories, may use a copy in memory that is at most 60 seconds old. Archive is for order, not for an emergency. To stop an agent at once, revoke it.
 
 ## 10. Firestore
 
@@ -409,35 +479,42 @@ The strongest reason for subcollections would be rules for each project. There a
 | Collection | Client |
 |---|---|
 | `projects/{id}` (new) | Read: `isAllowedHuman()`. Write: no. |
-| `project_slugs/{slug}` (new) | No access, written explicitly |
+| `project_slugs/{slug}`, `project_counters/{id}` (new) | No access, written explicitly |
 | All others | No change |
 
 The allowlist stays in the rules as it is. Every list in the UI is for people who can see every project, so no rule reads `project_id`. A rules test checks that a person outside the list cannot read `projects`, and that nobody can write it.
 
 ### 10.3 Queries and indexes
 
-**Version 1 needs no new index.** Firestore serves queries that only have equality conditions from the automatic single-field indexes.
+**Version 1 needs no new index.** Firestore serves queries that only have equality conditions, or one `in`, from the automatic single-field indexes.
 
-| Query | Index |
+**A query with `project_id ==` finds only documents that have the field.** It would silently leave out old content before the backfill, and content with "No project" after P6. So version 1 uses it in one place only. All other paths read what they read today, and the server compares the project in memory with the function of section 4.1:
+
+| Path in version 1 | How |
 |---|---|
-| Threads, agents, memories with `project_id ==` | Automatic. The server sorts, as today. |
-| Tasks with `project_id ==`, optional `status ==` or `thread_id ==` | Automatic, merged |
-| Open tasks of a project (archive): `project_id ==`, once for each open `status ==` | Automatic, merged |
-| Shared memories for an agent: `project_id ==` and `scope ==` | Automatic, merged |
-| Projects with `status ==` | Automatic |
-| Mentions in the poll | Existing index, no change |
-| Poll of the connector protocol: `task_runs` with `poll_keys`, `claimable_at` | The index of that draft, no change. `poll_keys` only contains agents of the project. |
+| `GET /threads`, `/tasks`, `/agents`, `/memories` for people, with and without `?project_id=` | Reads the collection as today, filters in memory |
+| `GET /agent/poll`, tasks | Reads the tasks as today, filters in memory |
+| `GET /agent/poll`, mentions | Existing query and index. The threads of the results are read and compared. |
+| `GET /memories` for agents | Reads the memories as today. Filters by project and owner, sorts, then applies `limit`. |
+| Slugs in a message | `agents` with `slug in […]`, at most 20 values. The project is compared in memory. |
+| Open tasks when archiving | **Query**: `project_id ==` and `status ==`, once for each open status. Safe, because General cannot be archived, and tasks of every other project were created with the field. |
+| List of projects | Reads the collection, at most 500 |
 
-Queries with `project_id ==` find only documents that have the field. Until `backfilled_at` is set, the server reads the list as today and filters it itself.
+**Later**, when the collections are too large for this, queries with `project_id ==` replace the filters, for agents and for one chosen project. They need P6 and a complete backfill. "No project" then needs its own list. For the memories of an agent these are two queries (`project_id ==` with `scope ==`, and its own), which are merged and sorted **before** the limit. How `scope` is stored decides whether `scope ==` finds anything. P3 has a test in the emulator for the stored form, so that this way stays open.
 
-Pages sorted by time would need `threads (project_id ASC, updated_at DESC)` and `tasks (project_id ASC, created_at DESC)`. Add them with that feature, not now. The emulator does not check composite indexes, so each query runs once against a real database before P3 is deployed.
+The poll of the connector protocol reads `task_runs` with `poll_keys` and `claimable_at`. The index of that draft does not change, because `poll_keys` only contains agents of the project.
+
+Pages sorted by time would need `threads (project_id ASC, updated_at DESC)` and `tasks (project_id ASC, created_at DESC)`. Add them with that feature, not now. The emulator does not check composite indexes, so each new query runs once against a real database before its PR is deployed.
 
 ### 10.4 Cost
 
 | | Extra |
 |---|---|
-| Poll | 0 reads for the project check (the agent record is read anyway). At most one read a minute for each project and instance for the status. Mentions: one read for each different thread that was found, normally 0. |
-| Claim, task creation, registration | 1 read |
+| Poll | 0 reads for the project check (the agent record is read anyway). At most one read a minute for each project and instance for the status. Mentions: one read for each different thread that was found, normally 0. Reading all tasks is today's cost, and the connector protocol removes it. |
+| Each agent write to a task, task creation, approve, registration | 1 read |
+| Message with mentions | One read for each agent found by its slug, at least 1, at most 20. Without mentions 0. |
+| New content without a project in the request (old tabs) | 1 read of the counter |
+| Download by an agent | 0. The metadata is read already. |
 | Agent message with attachments | 0. The metadata is read already. |
 | Browser | One more subscription with one document for each project |
 
@@ -448,42 +525,50 @@ All paths start with `/api/v1`. Errors have the current body.
 | Endpoint | Caller | Notes |
 |---|---|---|
 | `GET /projects?include=archived` | human | Active projects without the parameter. Each with `is_default`. |
-| `POST /projects` | human | `{id?, name, machine_ids?}` → `201`. The client can send a UUID as `id`. The same request again gives `200` and no second project; the same id with another name or creator gives `409 CONFLICT`. `machine_ids` comes with E2 (section 12.2). |
+| `POST /projects` | human | `{id?, name, machine_ids?}` → `201`. The client can send a UUID as `id` (section 2). The same request again gives `200` and no second project; the same id with another name or creator gives `409 CONFLICT`. `machine_ids` comes with E2 (section 12.2). |
 | `GET /projects/{id}` | human | |
 | `PATCH /projects/{id}` | human | `{name}` |
-| `POST /projects/{id}/archive`, `…/unarchive` | human | Section 9 |
+| `POST /projects/{id}/archive` | human | Answers with the project, `cleanup_pending` and `cancelled_tasks`. Repeat it while `cleanup_pending` is true. Section 9. |
+| `POST /projects/{id}/unarchive` | human | Section 9 |
+
+No `GET` changes data.
 
 Changes in existing endpoints:
 
-| Endpoint | Change |
-|---|---|
-| `GET /threads`, `/tasks`, `/agents`, `/memories` | `?project_id=`. Without it, people get all active projects and `?project_id=<archived>` gives an archived one. Each entry has `project_id`. |
-| `GET /threads/{id}`, `/tasks/{id}`, messages | Response has `project_id`. Works for archived projects. |
-| `POST /threads`, `/agents`, `/memories` (people) | `project_id`. Missing: `default`. |
-| `PATCH /threads/{id}` | `project_id` gets `400 PROJECT_FIXED` |
-| `POST /artifacts` (people) | Header `x-ember-project`. Missing: `default`. |
-| `POST /threads/{id}/messages`, `POST /tasks` | No project field. The thread decides. Section 3.2. |
-| `POST /tasks/{id}/decide`, `approve`, `reject` | `409 PROJECT_ARCHIVED` in an archived project |
-| `POST /tasks/{id}/cancel`, `/agents/{id}/revoke` | No change |
-| `POST /agents/{id}/rotate-key` | No change. The agent keeps its project. |
-| `/me`, `/config`, `/devices`, `POST /threads/{id}/read` | No change. Read marks also work in an archived project. |
-| Agent endpoints | Section 4.2 |
-
-| HTTP | Code | Meaning |
+| Endpoint | Change | PR |
 |---|---|---|
-| 400 | `INVALID_INPUT` | Bad name, or a reference that does not fit (section 3.2) |
-| 400 | `PROJECT_FIXED` | An attempt to change the project |
-| 400 | `PROJECT_REQUIRED` | A registration without a project, or a machine that would have none |
-| 403 | `PROJECTS_DISABLED` | The flag is off |
-| 403 | `PROJECT_NOT_ALLOWED` | A machine may not register agents there, or there is no such project. Also: the record of the agent has no project (section 4.1). |
-| 403 | `NOT_MACHINE_OWNER` | `machine_ids` names a machine of another person (defined in agent enrollment) |
-| 404 | `NOT_FOUND` | No such object. For agents also: in another project. |
-| 409 | `PROJECT_ARCHIVED` | Section 9 |
-| 409 | `PROJECT_IS_DEFAULT` | General cannot be archived |
-| 409 | `PROJECT_LIMIT` | Section 2 |
-| 409 | `AGENT_NOT_IN_PROJECT` | For people only |
-| 409 | `PROJECT_MISMATCH` | A registered installation asks for another project (section 12.2) |
-| 409 | `BACKFILL_REQUIRED` | Section 8.3 |
+| `GET /threads`, `/tasks`, `/agents`, `/memories` | `?project_id=`. Without it, people get all active projects and `?project_id=<archived>` gives an archived one. Each entry has `project_id`. | P4 |
+| `GET /threads/{id}`, `/tasks/{id}`, messages | Response has `project_id`. Works for archived projects. | P1 |
+| `POST /threads`, `/agents`, `/memories` (people) | `project_id`. Missing: `default` with one active project, else `409 PROJECT_NOT_CHOSEN`. An existing memory keeps its project (section 3.3). | P4 |
+| `PATCH /threads/{id}` | `project_id` gets `400 PROJECT_FIXED` | P4 |
+| `POST /artifacts` (people) | Header `x-ember-project`. Missing: as above. | P4 |
+| `POST /threads/{id}/messages`, `POST /tasks` | No project field. The thread decides, and the task copies it. Attachments and assignment: section 3.2. | P1 the copy, P3 the checks |
+| `POST /tasks/{id}/decide`, `approve`, `reject` | `409 PROJECT_ARCHIVED` in an archived project | P4 |
+| `POST /tasks/{id}/cancel`, `/agents/{id}/revoke` | No change | — |
+| `POST /agents/{id}/rotate-key` | No change. The agent keeps its project. | — |
+| `/me`, `/config`, `/devices`, `POST /threads/{id}/read` | No change. Read marks also work in an archived project. | — |
+| Agent endpoints | Section 4.2 | P3 |
+
+| HTTP | Code | Meaning | PR |
+|---|---|---|---|
+| 400 | `INVALID_INPUT` | A reference that does not fit (section 3.2), or a foreign `project_id` from an agent | P3 |
+| 400 | `INVALID_INPUT` | Bad name, or an `id` that is not a UUID | P4 |
+| 400 | `PROJECT_FIXED` | An attempt to change the project | P4 |
+| 400 | `PROJECT_REQUIRED` | A registration without a project, or a machine that would have none | E2, E3 |
+| 403 | `PROJECTS_DISABLED` | The flag is off | P4 |
+| 403 | `PROJECT_NOT_ALLOWED` | The record of the agent has no project (section 4.1) | P6 |
+| 403 | `PROJECT_NOT_ALLOWED` | A machine may not register agents there, or there is no such project | E3 |
+| 403 | `NOT_MACHINE_OWNER` | `machine_ids` names a machine of another person (defined in agent enrollment) | E2 |
+| 404 | `NOT_FOUND` | For agents: no such object, or in another project | P3 |
+| 404 | `NOT_FOUND` | For people: no such project | P4 |
+| 409 | `PROJECT_NOT_CHOSEN` | A person creates something without a project, and there are two or more active ones (section 8.4) | P4 |
+| 409 | `PROJECT_ARCHIVED` | Section 9 | P4; E3 for registration |
+| 409 | `PROJECT_CLEANUP_PENDING` | Unarchive while tasks are still being cancelled | P4 |
+| 409 | `PROJECT_IS_DEFAULT` | General cannot be archived | P4 |
+| 409 | `PROJECT_LIMIT` | Section 2 | P4 |
+| 409 | `AGENT_NOT_IN_PROJECT` | For people only | P3 |
+| 409 | `PROJECT_MISMATCH` | A registered installation asks for another project (section 12.2) | E3 |
+| 409 | `BACKFILL_REQUIRED` | Section 8.3 | P4 |
 
 ## 12. Machines, connectors and workspaces
 
@@ -505,7 +590,7 @@ The related work in Hangar is `chrischeng-c4/hangar#88`. These rules hold for ev
 | Mapping lost | The person chooses again. |
 | Workspace without a project | It registers no agent and takes no task. |
 | Workspace gets another project | New installation ids, so new agents in the new project. The connector retires the old ones. |
-| Project archived | The connector shows it and stops taking work. |
+| Project archived | The connector shows it and stops taking work. It asks again every 15 minutes. |
 
 ### 12.2 Registration
 
@@ -538,15 +623,15 @@ Each PR writes its tests first, works alone and can be deployed.
 
 | # | Scope | Depends on | Acceptance |
 |---|---|---|---|
-| P1 | `project_id` on threads, tasks, agents, memories and artifact metadata, with the default value. Every write keeps it. Project type and name rules. | — | Old documents without the field can be read. Each kind of write keeps a `project_id` that is not `default`. Names: Chinese, joined emoji, control and direction characters, 0, 64 and 65 characters. Nothing else changes. |
-| P2 | Backfill command, for Firestore and for the metadata of files | P1 | A dry run writes nothing. A run during writes loses no change. Stopping after one batch and running again completes. A second run writes nothing. **Files:** the content, the id and unknown fields of the metadata stay. A changed generation causes a new read and loses nothing. A file that cannot be written is reported, and then `backfilled_at` is not set unless exactly this number was accepted. Content without metadata does not stop the run. |
-| P3 | All checks of sections 3.2, 4 and 6. Project in `GET /agent/me` and in the CLI. | P1 | For **every** row of 4.2, with two projects: the response for a foreign object is equal to the one for an unknown id, except for the id itself, and nothing is written. A list test fails when a new agent route has no such test. The old CLI passes its scenarios. |
-| P4 | Projects API, limits, archive, filters, flag, rules, notification title | P2, P3 | Each code of section 11. Two creations with the same name at once give two slugs. A repeat gives one project. Archive stops in the middle and a second call completes. A claim and an archive at the same moment, in both orders: no task stays open. The rules test of 10.2. |
-| P5a | UI: switcher, All projects, project tags, forms with a project, only agents of the project, links | P4, design | Each artboard state at 390 and 1440. Switching while a reply is on its way does not show content of the wrong project. Every create request has a project. |
-| P5b | UI: create, rename, archive, manage | P5a | Each dialog state, keyboard and focus |
-| P6 | A missing field belongs to no project | Backfill run again in production and complete, P5b | A thread, task, memory and file without the field: `404` for every agent, visible for people with "No project". An agent without the field: `403 PROJECT_NOT_ALLOWED` for every endpoint of 4.2 except `/agent/me`. Two missing values are not equal. An old file works for an existing agent after the backfill. Without `backfilled_at`, the server does not start. |
+| P1 | `project_id` on threads, tasks, agents, memories and artifact metadata, with the default value for reading. Every write keeps it, and everything new is stored with it: General, or the project of the thread for tasks and for long messages, or of the agent for its uploads. Project type and name rules. | — | Old documents without the field can be read. Each kind of write keeps a `project_id` that is not `default`, also the read mark. **Each way to create something stores the field** (section 3.1). Long messages from a person, from an agent and from a completed task get the project of the thread. Names: Chinese, joined emoji, control and direction characters, 0, 64 and 65 characters. Nothing else changes. |
+| P2 | Backfill command, for Firestore and for the metadata of files. Counter document. | P1 | A dry run writes nothing. A run during writes of P1 loses no change. Stopping after one batch and running again completes. A second run writes nothing. A field that was removed after a complete run is found by the next one, although `backfilled_at` is set. **Files:** the content, the id and unknown fields of the metadata stay. A changed generation causes a new read and loses nothing. A file that cannot be written is reported, and then `backfilled_at` is not set unless exactly this number was accepted. Content without metadata does not stop the run. |
+| P3 | All checks of sections 3.2, 4 and 6, for people and for agents. This includes the attachments on messages of people, mentions, `complete` with `post_to_thread`, and the shared input step for `project_id`. Creating a task becomes a transaction. Project in `GET /agent/me` and in the CLI. | P1 | For **every** row of 4.2, with two projects and **below both `/api` and `/api/v1`**: the response for a foreign object is equal to the one for an unknown id, except for the id itself, and nothing is written. A list test fails when a new agent route has no such test. A foreign `project_id` in body, query and header gets `400` on every agent route; its own is accepted. A person's message with an unknown attachment, or one of another project, gets `400`, and no message and no task is written. A foreign file: its content is never read. A memory limit of 5 with 5 newer foreign memories still gives 5. The stored form of `scope` is found by an equality query. 21 slugs, only `@here`, and the same slug in two projects. The old CLI passes its scenarios. |
+| P4 | Projects API, limits with the counter, archive, `project_id` and header when people create something, filters, flag, rules, notification title | P2, P3 | Each code of section 11 that has P4. Two creations with the same name at once give two slugs. Two creations at once with 99 active projects: one succeeds. A repeat gives one project. Without a project: General with one active project, `409` with two. A memory keeps its project. **Archive:** it stops in the middle and a second call completes. More than 50 open tasks. A task that ends during the cleanup. Archive at the same moment as create, claim, checkpoint, ask for approval and approve, in both orders: no task stays open, and none is open after the unarchive. Unarchive during the cleanup gets `409`. Every agent write gets `PROJECT_ARCHIVED` on a cancelled task, with an ended lease and at the step limit. No `GET` writes. The rules test of 10.2. |
+| P5a | UI: switcher, All projects, project tags, forms with a project, only agents of the project, links | P4, design | Each artboard state at 390 and 1440. Switching while a reply is on its way does not show content of the wrong project. Every create request has a project. An upload in a draft uses the project of its thread, also after switching. A memory for another project has no source thread. A last choice that is archived or gone opens All projects. |
+| P5b | UI: create, rename, archive, manage | P5a | Each dialog state, keyboard and focus. The UI repeats the archive request until it is complete, and stops when there is no progress. |
+| P6 | A missing field belongs to no project | Backfill run again in production and complete (done by the operator), P5b | A thread, task, memory and file without the field: `404` for every agent, visible for people with "No project". An agent without the field: `403 PROJECT_NOT_ALLOWED` for every endpoint of 4.2 except `/agent/me`. Two missing values are not equal. An old file works for an existing agent after the backfill. Without `backfilled_at`, the server does not start. |
 
-There is no separate PR for machines: `project_ids` is part of E2, and the check is part of E3.
+There is no separate PR for machines: `project_ids` is part of E2, and the check is part of E3. The number of PRs is 7. Running the backfill, the rules and the flag in production is the operator's part (section 8.6).
 
 ### 13.1 Common order with the other two drafts
 
@@ -557,9 +642,9 @@ C is a PR of the connector protocol, E one of agent enrollment.
 | 1 | **P1**, **P2** | The data structure first. Everything later writes the field from the start. |
 | 2 | **P3** | The rule exists before there are more agents, and C1 and E3 are tested against it |
 | 3 | **C1** | New run records with `project_id`; no migration of them later |
-| 4 | **P4** and **E1** | E1 changes agent creation; P4 is mostly new files. E1 uses the name cleaning that P1 added. |
+| 4 | **P4** and **E1** | E1 changes agent creation; P4 is mostly new files. E1 uses the name cleaning that P1 added, and makes agent slugs unique under concurrent creation (section 6). |
 | 5 | **E2**, **E3**, **E4**, **E5** on the server, and at the same time **P5a**, **P5b** in the UI | Different crates. Approving needs a list of projects from P4, not the switcher. |
-| 6 | **Projects flag on**, then the second run of the backfill and **P6** | Projects are useful without enrollment. From here on, nothing without a project can be reached by an agent. |
+| 6 | **Projects flag on**, after P5b and E1. Then the second run of the backfill and **P6** | Projects are useful without enrollment. From here on, nothing without a project can be reached by an agent. |
 | 7 | **E6a** and **C2**, then **C6a**, **E6b**, **E7**, **E8**, **E10** | As in agent enrollment, Plan A |
 | 8 | **Enrollment flag on**, only after P6 and the complete backfill | Agents register themselves in their project |
 | 9 | **C3**, **C4**, **C5**, **E9**, **C6b**, **C7**, **C8** | Mentions and handoff, inside a project |
@@ -573,11 +658,11 @@ C is a PR of the connector protocol, E one of agent enrollment.
 ### 13.2 Test plan
 
 - **Domain:** names, slugs, the one comparison function, default value, archive rules.
-- **Repository:** the same cases against the in-memory and the Firestore implementation in the emulator. Concurrent: archive with claim, with task creation, with registration.
-- **API:** a table with all agent routes and two projects. The bodies for "foreign" and "absent" are compared. All human endpoints with and without a project.
+- **Repository:** the same cases against the in-memory and the Firestore implementation in the emulator. Concurrent: archive with each transaction of section 9 that leaves a task open, and with registration; two creations at the limit.
+- **API:** a table with all agent routes, both prefixes and two projects. The bodies for "foreign" and "absent" are compared. All human endpoints with and without a project.
 - **Files in the migration:** an object store in the test that refuses a write with an old generation. Files with, without and with a broken metadata object. After P6, an agent gets a file that was filled in and `404` for one that was not.
-- **Migration:** start with data written by the last release before P1. Run P1, backfill, P3. Check each list, an old key, an old link. Then go back to the last release, write, and go forward again, with only General.
-- **Rollback floor:** with two projects, P3 reads and writes everything and the fields stay.
+- **Migration:** start with data written by the last release before P1. Run P1, backfill, P3. Check each list, an old key, an old link. Then go back to the last release, open a thread, write, and go forward again with a new backfill, with only General. The same from P6.
+- **Rollback floor:** with two projects, P3 reads and writes everything and the fields stay. After an archive, P4 does, and the status and the cancel reason stay.
 - **End to end:** `scripts/e2e-emulator.sh` gets a second project with an agent of its own. Neither agent sees the other's task, thread, file or memory.
 - **UI:** component tests, and headless screenshots at both widths.
 
@@ -590,31 +675,37 @@ For PR #24. This document does not change it. That draft does not mention projec
 | 2, 4 | An agent has one project for its whole life. A run belongs to the project of its task. |
 | 3 | `GET /agent/me` shows the project |
 | 5.1 | `task_runs` gets `project_id`. `poll_keys` of an unassigned task: active agents **of the same project** that the other rules allow. |
-| 6.1 | `project.status: "archived"` in the poll: stop work, poll once every 24 hours |
-| 7.1 | New codes `PROJECT_ARCHIVED` and, for people, `AGENT_NOT_IN_PROJECT` |
+| 6.1 | `project.status: "archived"` in the poll: stop work, poll once every 15 minutes |
+| 7.1 | New codes `PROJECT_ARCHIVED` and, for people, `AGENT_NOT_IN_PROJECT`. After `PROJECT_ARCHIVED` the connector stops and does not retry. |
 | 7.2 | The poll has `project`. A held task of another project is `unavailable`. |
-| 7.3–7.8 | The project check comes first, in the transaction, and answers `404`. It is before the trigger list check, which answers `403`. |
-| 7.4 | Archiving cancels the task, so renew answers `cancelled` |
-| 7.8 | `artifact_ids` must be files of the project |
+| 7.3–7.8 | The project check comes first, in the transaction, and answers `404`. It is before the trigger list check, which answers `403`. Then the status of the project: `409 PROJECT_ARCHIVED`, before `claim_id`, lease, step limit and repeated requests are looked at. Each of these transactions reads the project, also release. |
+| 7.4 | Renew in an archived project answers `409 PROJECT_ARCHIVED`, not `cancelled`. The cancelled task has `cancel_reason: "project_archived"`. |
+| 7.8 | `artifact_ids` must be files of the project. A result posted to the thread: section 4.2 here. |
 | 7.9 | Mentions reach only agents of the thread's project. `wake` has one new reason, `unknown_agent`, for an unknown slug **and** for a slug in another project. |
 | 7.10 | Both reads are limited to the project, in addition to their rules |
 | 7.11 | Assignment, retry with another agent: same project, else `409 AGENT_NOT_IN_PROJECT`. Approve and retry in an archived project: `409 PROJECT_ARCHIVED`. |
 | 9, 10 | Handoff works only inside a project. For a person, the system message says that the agent is in another project. For an agent it says only "not found". |
 | 11 | No new limit. The limits count in the hub, not for each project. |
 | 13 | Access to files and memories is limited to the project. The draft says now that it does not change it. Add: a project is no isolation on the machine. |
-| 14 | Claim: one read more. Poll: no change. |
+| 14 | Claim, renew, checkpoint, release, complete, fail and ask for approval: one read more each. Poll: no change. |
 | 18 | PR 1 depends on P1 and P3. PR 5 uses the project check for mentions. |
 
 ## 15. Changes that agent enrollment needs
 
 For PR #45. This document does not change it. The two drafts agree on everything in section 12, on the permissions inside a project, on the refusal of an agent without a project, and on the common order with P6 before the enrollment flag.
 
-**What is left is only text there that describes an earlier version of this document:**
+**What is left.** The first two rows are only text there that describes an earlier version of this document:
 
 | Section there | Change |
 |---|---|
 | 5.4 | The list "Where projects.md still says something else" can go. All four points are done here: the order (13.1), old files (8.2 and 8.3), only the owner changes the projects of a machine (12.2), and an agent without a project is refused as a whole (4.1). |
 | 17, "Order" | "With one difference" can go. P6 comes before the enrollment flag here too. |
+| 14.6, "Rollback" | Add the oldest version: E2 when a machine has a list of projects, E3 when an agent has registered (section 8.3 here). The table there then describes what happens if somebody goes below it. |
+| 5.4, "The server never guesses" | "As it does for people" is true only with one active project (section 8.4 here) |
+| 6.2 | An agent that polls once every 24 hours keeps that in an archived project. All others poll every 15 minutes there. |
+| E1 | The projects flag also waits for the slug reservation (section 6 here). The order does not change. |
+
+The numbers that both documents quote do not change: 7 PRs here, 20 before the enrollment flag in Plan A and 24 in Plan B.
 
 ## 16. Security model
 
@@ -627,9 +718,11 @@ For PR #45. This document does not change it. The two drafts agree on everything
 | Text steers an agent to reach other projects | It has no permission there | What the agent can do on its machine |
 | Leaked agent key | One project | That project's content that the other rules allow, until the revoke |
 | Leaked machine credential | Only the chosen projects. It cannot create projects. | New agents there, with the small permissions of agent enrollment 8.2 |
-| An older server removes or ignores the field | Flag, floor, and after P6 a missing field closes access, for files too. An agent without a project can do nothing. Enrollment is turned on only after P6. | An operator who goes below the floor |
+| An older server removes or ignores the field | Flag, the oldest version allowed, a new scan before P6, and after P6 a missing field closes access, for files too. An agent without a project can do nothing. Enrollment is turned on only after P6. | An operator who goes below the floor |
 | Another person widens the projects of a machine | Only its owner can change the list | Every allowlisted user can revoke the machine |
 | Misleading project names | Cleaned, shown as text. Slug for equal names. Only people create projects. | Names that look alike |
+| Work goes on in an archived project | Every transaction that leaves a task open reads the project. No unarchive before the cleanup is complete. | Messages and memories for at most 60 seconds |
+| A person's old page puts content into the wrong project | The server refuses to guess with two or more projects | |
 | A person wants to hide a project from another person | Not supported. Everyone on the allowlist sees everything. | By decision |
 | Two projects on one computer | Not covered by Ember | Programs of the same OS user can read each other's files. Use separate OS users or a sandbox. |
 
@@ -644,7 +737,7 @@ For PR #45. This document does not change it. The two drafts agree on everything
 
 ### 17.2 Defaults of this design
 
-These need no answer. The owner can change each of them.
+These are proposals. They need no answer, and the owner can change each of them.
 
 | Topic | Default | Reason |
 |---|---|---|
@@ -653,6 +746,9 @@ These need no answer. The owner can change each of them.
 | Files from before projects | The backfill adds General to their metadata. What cannot be changed is for people only after P6. | A file without a project must not be open to every agent |
 | Slugs of agents | Unique in the hub | Section 6 |
 | Memories for the whole hub | None | Section 7 |
-| Open tasks when archiving | Cancelled, with the number in the confirmation | Section 9 |
+| Open tasks when archiving | Cancelled, with the number in the confirmation. Results that were not sent yet are lost, and the dialog says so. | A paused task would start later with an old context |
+| Archive with many tasks | In batches inside the request, repeated by the UI | No work after the answer, no change by a `GET` |
+| A request of a person without a project | Refused as soon as there are two active projects | A wrong project cannot be corrected, because nothing moves in version 1 |
+| Poll in an archived project | Every 15 minutes | An unarchive works soon, at little cost |
 | Same project name twice | Allowed, with a warning and the slug | Nothing finds a project by name |
 | Project name in notifications | Only with more than one active project | No noise for a hub with one |
