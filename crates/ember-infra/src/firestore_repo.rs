@@ -1322,6 +1322,27 @@ mod tests {
 
     use super::*;
 
+    #[test]
+    fn storage_error_text_stays_out_of_the_error() {
+        for code in [
+            "NotFound",
+            "Aborted",
+            "PERMISSION_DENIED",
+            "UNAUTHENTICATED",
+            "INVALID_ARGUMENT",
+            "Unavailable",
+        ] {
+            let raw =
+                FirestoreError::DatabaseError(firestore::errors::FirestoreDatabaseError::new(
+                    firestore::errors::FirestoreErrorPublicGenericDetails::new(code.to_owned()),
+                    "projects/some-project/databases/x".to_owned(),
+                    false,
+                ));
+            let shown = map_fs_err(raw).to_api_body().message;
+            assert!(!shown.contains("some-project"), "{code}: {shown}");
+        }
+    }
+
     fn lost() -> DomainError {
         DomainError::Conflict("Aborted: Transaction lock timeout.".into())
     }

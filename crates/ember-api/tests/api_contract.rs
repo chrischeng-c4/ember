@@ -8,9 +8,9 @@ use axum::http::{Method, Request, StatusCode};
 use chrono::Utc;
 use ember_api::{AppState, router};
 use ember_domain::{
-    AgentProfile, AgentStatus, ArtifactMeta, ClientConfig, CreateAgentResponse,
-    INLINE_CONTENT_LIMIT_BYTES, MemoryEntry, MemoryScope, Message, PollResponse, RotateKeyResponse,
-    Task, TaskStatus, Thread,
+    AgentProfile, AgentSecret, AgentStatus, ArtifactMeta, ClientConfig, CreateAgentResponse,
+    DomainError, INLINE_CONTENT_LIMIT_BYTES, MemoryEntry, MemoryScope, Message, PollResponse,
+    RotateKeyResponse, Task, TaskStatus, Thread,
 };
 use ember_infra::{
     AgentAuth, ArtifactStore, EmberInfra, EmberRuntimeConfig, FirestoreRepository, HumanAuth,
@@ -1221,4 +1221,316 @@ async fn firestore_failed_memory_write_releases_its_lock() {
     tokio::time::timeout(std::time::Duration::from_secs(5), repair)
         .await
         .expect("the document is still locked");
+}
+
+// -----------------------------------------------------------------------------
+// Agent updates, errors and agent messages. See `docs/design/agent-updates.md`.
+// -----------------------------------------------------------------------------
+
+async fn memory_backed() -> (TestHarness, Arc<dyn Repository>) {
+    let repo: Arc<dyn Repository> = Arc::new(InMemoryRepository::new());
+    (build_harness_with("demo-ember", Arc::clone(&repo)), repo)
+}
+
+async fn firestore_backed() -> (TestHarness, Arc<dyn Repository>) {
+    let (h, repo) = firestore_harness().await;
+    (h, Arc::new(repo))
+}
+
+async fn human_post(h: &TestHarness, uri: &str, body: Option<Value>) -> (StatusCode, Vec<u8>) {
+    send_json(&h.app, Method::POST, uri, Some(&h.allowed_token), body).await
+}
+
+fn error_message(body: &[u8]) -> String {
+    parse_json::<Value>(body)["message"]
+        .as_str()
+        .expect("error message")
+        .to_owned()
+}
+
+fn stored_agent(id: &str, revoked: bool) -> (AgentProfile, AgentSecret) {
+    let now = Utc::now();
+    let revoked_at = revoked.then_some(now);
+    let profile = AgentProfile {
+        id: id.to_owned(),
+        name: id.to_owned(),
+        slug: id.to_owned(),
+        description: String::new(),
+        capabilities: Vec::new(),
+        status: AgentStatus::Active,
+        key_prefix: "emb_0000".to_owned(),
+        last_polled_at: None,
+        created_at: now,
+        updated_at: now,
+        revoked_at: None,
+    };
+    let secret = AgentSecret {
+        agent_id: id.to_owned(),
+        key_hash: format!("hash-{id}"),
+        key_prefix: "emb_0000".to_owned(),
+        created_at: now,
+        revoked_at,
+    };
+    (profile, secret)
+}
+
+async fn rotate_refuses_a_revoked_secret(h: TestHarness, repo: Arc<dyn Repository>) {
+    let (profile, secret) = stored_agent("half-revoked", true);
+    repo.create_agent(profile, secret).await.expect("create");
+    let (status, _) = human_post(&h, "/api/v1/agents/half-revoked/rotate-key", None).await;
+    assert_eq!(status, StatusCode::CONFLICT);
+}
+
+async fn create_never_replaces_an_agent(_h: TestHarness, repo: Arc<dyn Repository>) {
+    let (profile, secret) = stored_agent("taken", false);
+    repo.create_agent(profile.clone(), secret.clone())
+        .await
+        .expect("create");
+    repo.revoke_agent("taken", Utc::now())
+        .await
+        .expect("revoke");
+
+    let mut again = profile;
+    again.slug = "taken-again".to_owned();
+    let result = repo.create_agent(again, secret).await;
+    assert!(
+        matches!(result, Err(DomainError::Conflict(_))),
+        "{result:?}"
+    );
+    let stored = repo.get_agent("taken").await.expect("get");
+    assert_eq!(stored.status, AgentStatus::Revoked);
+}
+
+async fn poll_keeps_a_concurrent_revoke(_h: TestHarness, repo: Arc<dyn Repository>) {
+    for round in 0..15_u64 {
+        let id = format!("polled-{round}");
+        let (profile, secret) = stored_agent(&id, false);
+        repo.create_agent(profile, secret).await.expect("create");
+
+        let pollers: Vec<_> = (0..3)
+            .map(|_| {
+                let (repo, id) = (Arc::clone(&repo), id.clone());
+                tokio::spawn(async move {
+                    for _ in 0..8 {
+                        // A poll may lose to the revoke; only the stored state matters.
+                        let _ = repo.touch_agent_poll(&id, Utc::now()).await;
+                    }
+                })
+            })
+            .collect();
+        tokio::time::sleep(std::time::Duration::from_millis(round * 2)).await;
+        repo.revoke_agent(&id, Utc::now()).await.expect("revoke");
+        for poller in pollers {
+            poller.await.expect("poller");
+        }
+
+        let stored = repo.get_agent(&id).await.expect("get");
+        assert_eq!(stored.status, AgentStatus::Revoked, "round {round}");
+        assert!(stored.revoked_at.is_some(), "round {round}");
+    }
+}
+
+async fn rotate_cannot_outlive_a_concurrent_revoke(h: TestHarness, _repo: Arc<dyn Repository>) {
+    for round in 0..15 {
+        let agent = new_agent(&h, &format!("Rotating {round}")).await;
+        let call = |action: &str| {
+            let uri = format!("/api/v1/agents/{}/{action}", agent.agent.id);
+            let (app, token) = (h.app.clone(), h.allowed_token.clone());
+            tokio::spawn(
+                async move { send_json(&app, Method::POST, &uri, Some(&token), None).await },
+            )
+        };
+        let (rotate, revoke) = (call("rotate-key"), call("revoke"));
+        let (rotate, revoke) = (rotate.await.unwrap(), revoke.await.unwrap());
+
+        assert_eq!(revoke.0, StatusCode::OK, "round {round}");
+        let mut keys = vec![agent.api_key.clone()];
+        if rotate.0 == StatusCode::OK {
+            keys.push(parse_json::<RotateKeyResponse>(&rotate.1).api_key);
+        } else {
+            assert_eq!(rotate.0, StatusCode::CONFLICT, "round {round}");
+        }
+        for key in keys {
+            let (status, _) =
+                send_json(&h.app, Method::GET, "/api/v1/agent/me", Some(&key), None).await;
+            assert_eq!(status, StatusCode::UNAUTHORIZED, "round {round}");
+        }
+    }
+}
+
+async fn thread_id(h: &TestHarness) -> String {
+    let (status, body) = human_post(h, "/api/v1/threads", Some(json!({ "title": "T" }))).await;
+    assert_eq!(status, StatusCode::CREATED);
+    parse_json::<Thread>(&body).id
+}
+
+async fn task_id(h: &TestHarness, thread: &str, assigned: Option<&str>) -> String {
+    let body = json!({ "thread_id": thread, "title": "T", "assigned_agent_id": assigned });
+    let (status, body) = human_post(h, "/api/v1/tasks", Some(body)).await;
+    assert_eq!(status, StatusCode::CREATED);
+    parse_json::<Task>(&body).id
+}
+
+async fn claim_refusal_does_not_name_the_other_agent(h: TestHarness, _r: Arc<dyn Repository>) {
+    let owner = new_agent(&h, "Owner").await;
+    let other = new_agent(&h, "Other").await;
+    let thread = thread_id(&h).await;
+    let task = task_id(&h, &thread, Some(&owner.agent.id)).await;
+
+    let uri = format!("/api/v1/agent/tasks/{task}/claim");
+    let (status, body) = send_json(&h.app, Method::POST, &uri, Some(&other.api_key), None).await;
+    assert_eq!(status, StatusCode::FORBIDDEN);
+    let message = error_message(&body);
+    assert!(!message.contains(&owner.agent.id), "{message}");
+}
+
+async fn agent_say(
+    h: &TestHarness,
+    agent: &CreateAgentResponse,
+    thread: &str,
+    extra: Value,
+) -> (StatusCode, Vec<u8>) {
+    let mut body = json!({ "content": "hello" });
+    for (key, value) in extra.as_object().expect("object") {
+        body[key] = value.clone();
+    }
+    let uri = format!("/api/v1/agent/threads/{thread}/messages");
+    send_json(&h.app, Method::POST, &uri, Some(&agent.api_key), Some(body)).await
+}
+
+async fn agent_message_task_must_fit(h: TestHarness, _r: Arc<dyn Repository>) {
+    let me = new_agent(&h, "Speaker").await;
+    let other = new_agent(&h, "Bystander").await;
+    let thread = thread_id(&h).await;
+    let elsewhere = thread_id(&h).await;
+
+    let foreign = task_id(&h, &elsewhere, None).await;
+    for id in [foreign.as_str(), "no-such-task"] {
+        let (status, _) = agent_say(&h, &me, &thread, json!({ "task_id": id })).await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{id}");
+    }
+
+    let theirs = task_id(&h, &thread, Some(&other.agent.id)).await;
+    let (status, body) = agent_say(&h, &me, &thread, json!({ "task_id": theirs })).await;
+    assert_eq!(status, StatusCode::FORBIDDEN);
+    assert!(!error_message(&body).contains(&other.agent.id));
+
+    // Claimed by someone else, though never assigned.
+    let claimed = task_id(&h, &thread, None).await;
+    let uri = format!("/api/v1/agent/tasks/{claimed}/claim");
+    let (status, _) = send_json(&h.app, Method::POST, &uri, Some(&other.api_key), None).await;
+    assert_eq!(status, StatusCode::OK);
+    let (status, _) = agent_say(&h, &me, &thread, json!({ "task_id": claimed })).await;
+    assert_eq!(status, StatusCode::FORBIDDEN);
+
+    for id in [
+        task_id(&h, &thread, None).await,
+        task_id(&h, &thread, Some(&me.agent.id)).await,
+    ] {
+        let (status, _) = agent_say(&h, &me, &thread, json!({ "task_id": id })).await;
+        assert_eq!(status, StatusCode::CREATED);
+    }
+}
+
+async fn agent_message_attachments_are_stored_artifacts(h: TestHarness, _r: Arc<dyn Repository>) {
+    let me = new_agent(&h, "Attacher").await;
+    let thread = thread_id(&h).await;
+    let claimed = |id: &str| {
+        json!({ "attachments": [{
+            "artifact_id": id, "filename": "other.pdf", "content_type": "application/pdf",
+            "size_bytes": 1, "gcs_uri": "gs://elsewhere/object",
+        }] })
+    };
+
+    for (id, expected) in [
+        ("no-such-artifact", StatusCode::BAD_REQUEST),
+        ("../agents", StatusCode::BAD_REQUEST),
+    ] {
+        let (status, _) = agent_say(&h, &me, &thread, claimed(id)).await;
+        assert_eq!(status, expected, "{id}");
+    }
+
+    let meta = upload(&h, "real.txt", "text/plain", b"real").await;
+    let (status, body) = agent_say(&h, &me, &thread, claimed(&meta.id)).await;
+    assert_eq!(status, StatusCode::CREATED);
+    let attachment = parse_json::<Message>(&body).attachments.remove(0);
+    assert_eq!(attachment.artifact_id, meta.id);
+    assert_eq!(attachment.filename, "real.txt");
+    assert_eq!(attachment.content_type, "text/plain");
+    assert_eq!(attachment.size_bytes, 4);
+    assert_eq!(attachment.gcs_uri, None);
+}
+
+macro_rules! on_both_repositories {
+    ($($scenario:ident),+ $(,)?) => {
+        mod agent_updates_in_memory {
+            $(
+                #[tokio::test(flavor = "multi_thread")]
+                async fn $scenario() {
+                    let (h, repo) = super::memory_backed().await;
+                    super::$scenario(h, repo).await;
+                }
+            )+
+        }
+        mod agent_updates_on_firestore {
+            $(
+                #[tokio::test(flavor = "multi_thread")]
+                #[ignore = "needs the Firestore emulator"]
+                async fn $scenario() {
+                    let (h, repo) = super::firestore_backed().await;
+                    super::$scenario(h, repo).await;
+                }
+            )+
+        }
+    };
+}
+
+on_both_repositories!(
+    rotate_refuses_a_revoked_secret,
+    create_never_replaces_an_agent,
+    poll_keeps_a_concurrent_revoke,
+    rotate_cannot_outlive_a_concurrent_revoke,
+    claim_refusal_does_not_name_the_other_agent,
+    agent_message_task_must_fit,
+    agent_message_attachments_are_stored_artifacts,
+);
+
+#[tokio::test]
+#[ignore = "needs the Firestore emulator"]
+async fn firestore_poll_does_not_recreate_a_deleted_agent() {
+    let (_h, repo) = firestore_harness().await;
+    let (profile, secret) = stored_agent("gone", false);
+    repo.create_agent(profile, secret).await.expect("create");
+    repo.db()
+        .fluent()
+        .delete()
+        .from("agents")
+        .document_id("gone")
+        .execute()
+        .await
+        .expect("delete");
+
+    let result = repo.touch_agent_poll("gone", Utc::now()).await;
+    assert!(
+        matches!(result, Err(DomainError::NotFound(_))),
+        "{result:?}"
+    );
+    let result = repo.get_agent("gone").await;
+    assert!(
+        matches!(result, Err(DomainError::NotFound(_))),
+        "{result:?}"
+    );
+}
+
+#[tokio::test]
+async fn server_errors_do_not_describe_the_storage() {
+    let h = build_harness();
+    // A file where the artifact directory belongs makes every upload fail.
+    std::fs::create_dir_all(&h.data_dir).expect("data dir");
+    std::fs::write(h.data_dir.join("artifacts"), b"").expect("block the directory");
+
+    let (status, body) = human_post(&h, "/api/v1/artifacts", None).await;
+    assert_eq!(status, StatusCode::INTERNAL_SERVER_ERROR);
+    assert_eq!(parse_json::<Value>(&body)["code"], "INTERNAL_ERROR");
+    assert_eq!(error_message(&body), "internal error");
 }
