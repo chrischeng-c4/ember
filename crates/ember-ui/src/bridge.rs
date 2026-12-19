@@ -423,6 +423,75 @@ pub fn focus(id: &str) {
     let _ = id;
 }
 
+/// Opens the `<dialog>` with this id as a modal, once it is on the page.
+pub fn show_modal(id: &str) {
+    #[cfg(target_arch = "wasm32")]
+    {
+        let open = move |id: &str| {
+            use wasm_bindgen::JsCast;
+            if let Some(dialog) =
+                element(id).and_then(|el| el.dyn_into::<web_sys::HtmlDialogElement>().ok())
+                && !dialog.open()
+            {
+                let _ = dialog.show_modal();
+            }
+        };
+        open(id);
+        // A dialog that is being drawn now is not on the page until later.
+        let id = id.to_owned();
+        spawn_local(async move { open(&id) });
+    }
+    #[cfg(not(target_arch = "wasm32"))]
+    let _ = id;
+}
+
+/// Closes the `<dialog>` with this id, if it is open.
+pub fn close_modal(id: &str) {
+    #[cfg(target_arch = "wasm32")]
+    {
+        use wasm_bindgen::JsCast;
+        if let Some(dialog) =
+            element(id).and_then(|el| el.dyn_into::<web_sys::HtmlDialogElement>().ok())
+            && dialog.open()
+        {
+            dialog.close();
+        }
+    }
+    #[cfg(not(target_arch = "wasm32"))]
+    let _ = id;
+}
+
+/// Focuses `id` after the page is drawn again, or `fallback` if it is gone.
+pub fn focus_or(id: &str, fallback: &'static str) {
+    #[cfg(target_arch = "wasm32")]
+    {
+        let id = id.to_owned();
+        spawn_local(async move {
+            if element(&id).is_some() {
+                focus(&id);
+            } else {
+                focus(fallback);
+            }
+        });
+    }
+    #[cfg(not(target_arch = "wasm32"))]
+    let _ = (id, fallback);
+}
+
+/// Writes text to the clipboard.
+#[allow(clippy::unused_async)]
+pub async fn copy_text(text: &str) -> Result<(), String> {
+    #[cfg(target_arch = "wasm32")]
+    {
+        js::copy_text(text).await
+    }
+    #[cfg(not(target_arch = "wasm32"))]
+    {
+        let _ = text;
+        Err("browser only".to_owned())
+    }
+}
+
 /// Clicks the element with this id.
 pub fn click(id: &str) {
     #[cfg(target_arch = "wasm32")]
@@ -1037,6 +1106,18 @@ mod js {
     async fn response_text(response: &JsValue) -> Result<String, ApiError> {
         let text = resolve(invoke(response, "text", &[])?).await?;
         Ok(text.as_string().unwrap_or_default())
+    }
+
+    pub(super) async fn copy_text(text: &str) -> Result<(), String> {
+        let window = web_sys::window().ok_or("no window")?;
+        // Missing on a page that is not served securely.
+        let clipboard = Reflect::get(window.navigator().as_ref(), &"clipboard".into())
+            .ok()
+            .filter(|c| !c.is_undefined() && !c.is_null())
+            .ok_or("no clipboard")?;
+        let written = invoke(&clipboard, "writeText", &[&JsValue::from_str(text)])
+            .map_err(|err| err.message)?;
+        resolve(written).await.map(drop).map_err(|err| err.message)
     }
 
     pub(super) async fn fetch_json(

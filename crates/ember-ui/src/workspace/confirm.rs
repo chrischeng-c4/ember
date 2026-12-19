@@ -1,39 +1,259 @@
 //! The confirmation before an agent or a memory is changed for good.
 
 use ember_domain::{AgentProfile, RotateKeyResponse};
-use weave::View;
+use weave::{View, el};
+use weave_surface::{DialogOptions, WeaveHandler, dialog};
 
-use super::state::{Confirm, ConfirmKind, Tab, Ticket, WorkspaceState};
-use crate::bridge::ApiError;
+use super::agents::{load_agents, show_key, store_agent};
+use super::memories::{forget_memory, load_memories};
+use super::shared::{failure_message, form_alert};
+use super::state::{Confirm, ConfirmKind, Ticket, WorkspaceState};
+use crate::bridge::{self, ApiError, encode_uri_component};
+use crate::reactive::reactive_slot;
 
-// Signatures for the tests; the behaviour follows.
+const DIALOG_ID: &str = "ember-confirm";
+const CANCEL_ID: &str = "ember-confirm-cancel";
+
+/// What the server did.
 pub(super) enum Outcome {
     Revoked(AgentProfile),
     Rotated(RotateKeyResponse),
     Deleted,
 }
-pub(super) fn open_confirm(_state: WorkspaceState, _kind: ConfirmKind, _id: &str, _name: &str) {}
-fn cancel_confirm(_state: WorkspaceState) {}
-pub(super) fn reset_confirm(_state: WorkspaceState) {}
-pub(super) fn render_confirm(_state: WorkspaceState) -> View {
-    View::Empty
+
+pub(super) fn open_confirm(state: WorkspaceState, kind: ConfirmKind, id: &str, name: &str) {
+    state.confirm_error.1.set(None);
+    state.confirm.1.set(Some(Confirm {
+        kind,
+        id: id.to_owned(),
+        name: name.to_owned(),
+    }));
 }
-fn begin_confirmed(_state: WorkspaceState) -> Option<(Confirm, Ticket)> {
-    None
+
+/// Closes the dialog and gives the focus back to the button that opened it.
+fn cancel_confirm(state: WorkspaceState) {
+    let Some(confirm) = state.confirm.0.get_untracked() else {
+        return;
+    };
+    state.confirm_error.1.set(None);
+    state.confirm.1.set(None);
+    let prefix = match confirm.kind {
+        ConfirmKind::Revoke => "agent-revoke",
+        ConfirmKind::Rotate => "agent-rotate",
+        ConfirmKind::Delete => "memory-delete",
+    };
+    // The button is gone when its item was revoked or deleted.
+    bridge::focus_or(&format!("{prefix}-{}", confirm.id), "ember-screen-title");
 }
+
+/// Forgets the dialog and the actions of a user who signs out.
+pub(super) fn reset_confirm(state: WorkspaceState) {
+    state.confirm.1.set(None);
+    state.confirm_error.1.set(None);
+    state.confirm_pending.1.update(|pending| pending.clear());
+}
+
+fn is_pending(state: WorkspaceState, confirm: &Confirm) -> bool {
+    let key = (confirm.kind, confirm.id.clone());
+    state.confirm_pending.0.with(|p| p.contains(&key))
+}
+
+pub(super) fn render_confirm(state: WorkspaceState) -> View {
+    let Some(confirm) = state.confirm.0.get() else {
+        return View::Empty;
+    };
+    let name = &confirm.name;
+    let (headline, text, verb) = match confirm.kind {
+        ConfirmKind::Revoke => (
+            format!("Revoke {name}?"),
+            "Its API key stops working immediately. This cannot be undone.".to_owned(),
+            "Revoke",
+        ),
+        ConfirmKind::Rotate => (
+            format!("Rotate the API key for {name}?"),
+            "The current key stops working immediately. The new key is shown only once.".to_owned(),
+            "Rotate",
+        ),
+        ConfirmKind::Delete => (
+            "Delete this memory?".to_owned(),
+            format!("\u{201c}{name}\u{201d} will be removed for everyone, including agents."),
+            "Delete",
+        ),
+    };
+
+    let action =
+        |id: &'static str, class: &'static str, label: &'static str, run: fn(WorkspaceState)| {
+            let target = confirm.clone();
+            let busy = confirm.clone();
+            View::from(
+                el("button")
+                    .attr("type", "button")
+                    .attr("id", id)
+                    .attr("class", class)
+                    .attr("aria-disabled", move || {
+                        if is_pending(state, &busy) {
+                            "true"
+                        } else {
+                            "false"
+                        }
+                    })
+                    .on("click", move |_| {
+                        let current = state.confirm.0.get_untracked();
+                        if current.as_ref() == Some(&target) && !is_pending(state, &target) {
+                            run(state);
+                        }
+                    })
+                    .child(label),
+            )
+        };
+    let cancel = action(CANCEL_ID, "ember-card-button", "Cancel", cancel_confirm);
+    let accept = action(
+        "ember-confirm-accept",
+        "ember-card-button ember-confirm-accept",
+        verb,
+        run_confirmed,
+    );
+    let error = reactive_slot("div", "ember-confirm-error", move || {
+        form_alert(state.confirm_error.0.get())
+    });
+
+    let shown = confirm.clone();
+    let mut options = DialogOptions::new(DIALOG_ID, &headline)
+        .supporting_text(&text)
+        .body(error)
+        .action(cancel)
+        .action(accept);
+    // Escape and a click outside close the element by themselves.
+    options = options.on_close(WeaveHandler::new(move |_| {
+        if state.confirm.0.get_untracked().as_ref() == Some(&shown) {
+            cancel_confirm(state);
+        }
+    }));
+    let view = dialog(options).unwrap_or(View::Empty);
+    bridge::show_modal(DIALOG_ID);
+    bridge::focus(CANCEL_ID);
+    view
+}
+
+/// Marks the confirmed action as being sent. `None` if nothing is to be sent.
+fn begin_confirmed(state: WorkspaceState) -> Option<(Confirm, Ticket)> {
+    let confirm = state.confirm.0.get_untracked()?;
+    let key = (confirm.kind, confirm.id.clone());
+    if state.confirm_pending.0.with_untracked(|p| p.contains(&key)) {
+        return None;
+    }
+    state.clear_error();
+    state.confirm_error.1.set(None);
+    state.confirm_pending.1.update(|p| {
+        p.insert(key);
+    });
+    let ticket = Ticket {
+        session: state.session.0.get_untracked(),
+        visit: state.agent_visit.0.get_untracked(),
+    };
+    Some((confirm, ticket))
+}
+
+fn memory_path(id: &str) -> String {
+    format!("/api/v1/memories/{}", encode_uri_component(id))
+}
+
+fn run_confirmed(state: WorkspaceState) {
+    let Some((confirm, ticket)) = begin_confirmed(state) else {
+        return;
+    };
+    bridge::spawn_local(async move {
+        let agent = encode_uri_component(&confirm.id);
+        let reply = match confirm.kind {
+            ConfirmKind::Revoke => {
+                let path = format!("/api/v1/agents/{agent}/revoke");
+                bridge::api_post_no_body(&path).await.map(Outcome::Revoked)
+            }
+            ConfirmKind::Rotate => {
+                let path = format!("/api/v1/agents/{agent}/rotate-key");
+                bridge::api_post_no_body(&path).await.map(Outcome::Rotated)
+            }
+            ConfirmKind::Delete => bridge::api_delete(&memory_path(&confirm.id))
+                .await
+                .map(|()| Outcome::Deleted),
+        };
+        apply_confirmed(state, &confirm, ticket, reply);
+    });
+}
+
 fn apply_confirmed(
-    _state: WorkspaceState,
-    _confirm: &Confirm,
-    _ticket: Ticket,
-    _reply: Result<Outcome, ApiError>,
+    state: WorkspaceState,
+    confirm: &Confirm,
+    ticket: Ticket,
+    reply: Result<Outcome, ApiError>,
 ) {
-}
-fn memory_path(_id: &str) -> String {
-    String::new()
+    let key = (confirm.kind, confirm.id.clone());
+    // Signing out clears the pending actions, and their replies with them.
+    if ticket.session != state.session.0.get_untracked()
+        || !state.confirm_pending.0.with_untracked(|p| p.contains(&key))
+    {
+        return;
+    }
+    state.confirm_pending.1.update(|p| {
+        p.remove(&key);
+    });
+    // Another dialog may be open by now; this reply is not about that one.
+    let current = state.confirm.0.get_untracked().as_ref() == Some(confirm);
+    match reply {
+        Ok(outcome) => {
+            if current {
+                cancel_confirm(state);
+            }
+            match outcome {
+                Outcome::Revoked(agent) => {
+                    let shown = state
+                        .issued_key
+                        .0
+                        .with_untracked(|b| b.as_ref().is_some_and(|b| b.agent_id == agent.id));
+                    if shown {
+                        state.issued_key.1.set(None);
+                    }
+                    store_agent(state, agent);
+                    load_agents(state);
+                    state.set_notice("Agent revoked.");
+                }
+                Outcome::Rotated(response) => {
+                    show_key(state, ticket, &response.agent, response.api_key);
+                    store_agent(state, response.agent);
+                    load_agents(state);
+                }
+                Outcome::Deleted => {
+                    forget_memory(state, &confirm.id);
+                    load_memories(state);
+                    state.set_notice("Memory deleted.");
+                }
+            }
+        }
+        Err(err) => {
+            let what = match confirm.kind {
+                ConfirmKind::Revoke => "Agent revocation",
+                ConfirmKind::Rotate => "Key rotation",
+                ConfirmKind::Delete => "Delete memory",
+            };
+            let message = failure_message(what, &err);
+            if err.status == 404 {
+                match confirm.kind {
+                    ConfirmKind::Delete => load_memories(state),
+                    ConfirmKind::Revoke | ConfirmKind::Rotate => load_agents(state),
+                }
+            }
+            if current {
+                state.confirm_error.1.set(Some(message));
+            } else {
+                state.set_error(message);
+            }
+        }
+    }
 }
 
 #[cfg(test)]
 mod tests {
+    use super::super::state::Tab;
     use super::*;
     use chrono::Utc;
     use ember_domain::{AgentProfile, AgentStatus, MemoryEntry, MemoryScope};

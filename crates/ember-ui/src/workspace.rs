@@ -25,9 +25,10 @@ pub use shared::{format_bytes, parse_csv_list};
 pub use shell::{count_pending_approvals, count_unread_threads};
 pub use state::{MemoryScopeFilter, Tab, TaskFilter};
 
-use agents::load_agents;
+use agents::{load_agents, reset_agents};
 use auth::render_auth_gate;
-use memories::load_memories;
+use confirm::reset_confirm;
+use memories::{load_memories, reset_memories};
 use shell::{render_authenticated_layout, render_banners, render_header, render_loading};
 use state::WorkspaceState;
 use tasks::{load_tasks, reset_tasks};
@@ -135,7 +136,10 @@ fn apply_auth_user(state: WorkspaceState, user: Option<bridge::AuthUser>) {
         state.tasks.1.set(Vec::new());
         reset_tasks(state);
         state.agents.1.set(Vec::new());
+        reset_agents(state);
         state.memories.1.set(Vec::new());
+        reset_memories(state);
+        reset_confirm(state);
     }
 }
 

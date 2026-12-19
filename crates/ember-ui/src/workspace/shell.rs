@@ -251,7 +251,7 @@ fn render_nav(state: WorkspaceState) -> View {
                 type="button"
                 class="ember-nav-item"
                 aria-current=current
-                on:click=move |_| state.active_tab.1.set(tab)
+                on:click=move |_| state.show_tab(tab)
             >
                 <span class="ember-nav-indicator">
                     {outline(icon)}

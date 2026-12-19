@@ -296,6 +296,21 @@ impl WorkspaceState {
 
     /// Switches screens and forgets what must not outlive the one left.
     pub(super) fn show_tab(self, tab: Tab) {
+        let old = self.active_tab.0.get_untracked();
+        if old != tab {
+            match old {
+                Tab::Agents => {
+                    self.issued_key.1.set(None);
+                    self.copy_result.1.set(None);
+                    self.agent_errors.1.set(AgentErrors::default());
+                    self.agent_visit.1.update(|n| *n += 1);
+                }
+                Tab::Memories => self.memory_errors.1.set(MemoryErrors::default()),
+                Tab::Threads | Tab::Tasks => {}
+            }
+            self.confirm_error.1.set(None);
+            self.confirm.1.set(None);
+        }
         self.active_tab.1.set(tab);
     }
 

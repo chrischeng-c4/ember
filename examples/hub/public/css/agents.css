@@ -1,31 +1,351 @@
-/* One-Time API Key Banner */
-.ember-secret-banner {
-  background: rgba(249, 115, 22, 0.14);
-  border: 1px solid var(--ember-500);
-  border-radius: var(--radius-md);
-  padding: 16px;
+/* What Agents and Memories share, then the Agents screen. */
+.ember-screen {
   display: flex;
   flex-direction: column;
-  gap: 10px;
+  gap: 20px;
+  padding: 4px 12px 20px;
 }
 
-.ember-secret-header {
+.ember-screen-header {
   display: flex;
+  align-items: flex-start;
+  justify-content: space-between;
+  gap: 12px;
+}
+
+.ember-screen-header h2 {
+  font-size: 24px;
+  font-weight: 400;
+  line-height: 32px;
+}
+
+.ember-screen-header p {
+  margin-top: 4px;
+  color: var(--md-sys-color-on-surface-variant);
+  font-size: 14px;
+  line-height: 20px;
+}
+
+.ember-screen-icon {
+  display: inline-flex;
+  flex: none;
+  align-items: center;
+  justify-content: center;
+  width: 48px;
+  height: 48px;
+  padding: 0;
+  border: 0;
+  border-radius: 999px;
+  background: transparent;
+  color: var(--md-sys-color-on-surface-variant);
+  cursor: pointer;
+}
+
+.ember-screen-icon:hover {
+  background: var(--md-sys-color-surface-container-high);
+}
+
+.ember-screen-new,
+.ember-form-bar {
+  display: none;
+}
+
+/* Empty slots take no room in the column. */
+.ember-screen > :empty,
+.ember-key-slot:empty,
+.ember-confirm-error:empty,
+.ember-tags:empty,
+.ember-key-copied:empty {
+  display: none;
+}
+
+.ember-screen-grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(min(380px, 100%), 1fr));
+  gap: 16px;
+}
+
+/* Cards */
+.ember-item {
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+  min-width: 0;
+  padding: 16px;
+  border-radius: 12px;
+  background: var(--md-sys-color-surface-container);
+  overflow-wrap: anywhere;
+}
+
+.ember-item-top {
+  display: flex;
+  align-items: flex-start;
+  justify-content: space-between;
+  gap: 12px;
+}
+
+.ember-item-top > div {
+  min-width: 0;
+}
+
+.ember-item h3 {
+  font-size: 16px;
+  font-weight: 500;
+  line-height: 24px;
+}
+
+.ember-item-slug {
+  color: var(--md-sys-color-tertiary);
+  font-family: var(--font-mono);
+  font-size: 12px;
+}
+
+.ember-item-text {
+  color: var(--md-sys-color-on-surface-variant);
+  font-size: 14px;
+  line-height: 20px;
+  white-space: pre-wrap;
+}
+
+.ember-tags {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+}
+
+.ember-tag {
+  display: inline-flex;
+  flex: none;
+  align-items: center;
+  max-width: 100%;
+  min-height: 24px;
+  padding: 0 8px;
+  border-radius: 8px;
+  background: var(--md-sys-color-surface-container-highest);
+  color: var(--md-sys-color-on-surface-variant);
+  font-size: 12px;
+  font-weight: 500;
+}
+
+.ember-tag-mono {
+  font-family: var(--font-mono);
+}
+
+.ember-tag-ok {
+  background: var(--ember-success-container);
+  color: var(--ember-on-success-container);
+}
+
+.ember-tag-danger {
+  background: var(--md-sys-color-error-container);
+  color: var(--md-sys-color-on-error-container);
+}
+
+.ember-tag-scope {
+  background: var(--md-sys-color-tertiary-container);
+  color: var(--md-sys-color-on-tertiary-container);
+}
+
+.ember-item-foot {
+  display: flex;
+  flex-wrap: wrap;
   align-items: center;
   justify-content: space-between;
-  gap: 10px;
-  color: var(--ember-400);
+  gap: 8px;
+  margin-top: auto;
+  padding-top: 4px;
 }
 
-.ember-secret-value {
-  display: block;
-  padding: 10px 12px;
+.ember-card-actions {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+}
+
+.ember-card-button {
+  height: 40px;
+  padding: 0 16px;
+  border: 1px solid var(--md-sys-color-outline);
+  border-radius: 999px;
+  background: transparent;
+  color: var(--md-sys-color-on-surface);
+  font-family: inherit;
+  font-size: 14px;
+  font-weight: 500;
+  cursor: pointer;
+}
+
+.ember-card-button:hover {
+  background: var(--md-sys-color-surface-container-highest);
+}
+
+.ember-card-danger {
+  border-color: var(--md-sys-color-error);
+  color: var(--md-sys-color-error);
+}
+
+.ember-card-button[aria-disabled="true"] {
+  opacity: 0.38;
+  cursor: default;
+}
+
+/* Forms: in the page on wide screens. */
+@media (min-width: 861px) {
+  .ember-form-dialog:not(:modal) {
+    display: block;
+    position: static;
+    width: 100%;
+    max-width: none;
+    margin: 0;
+    border: 0;
+    padding: 16px;
+    border-radius: 12px;
+    background: var(--md-sys-color-surface-container);
+    color: var(--md-sys-color-on-surface);
+  }
+}
+
+.ember-form-dialog:modal {
+  width: 100%;
+  height: 100%;
+  max-width: none;
+  max-height: none;
+  margin: 0;
+  border: 0;
+  padding: 0;
+  background: var(--md-sys-color-background);
+  color: var(--md-sys-color-on-surface);
+}
+
+.ember-form-dialog:modal .ember-form-bar {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  min-height: 64px;
+  padding: 0 4px;
+  border-bottom: 1px solid var(--md-sys-color-outline-variant);
+}
+
+.ember-form-bar h3 {
+  font-size: 20px;
+  font-weight: 400;
+}
+
+.ember-form-dialog:modal .ember-form-body {
+  padding: 20px 16px;
+}
+
+.ember-form-dialog:modal .ember-form-title {
+  display: none;
+}
+
+.ember-form-title {
+  font-size: 16px;
+  font-weight: 500;
+}
+
+.ember-form-body {
+  display: flex;
+  flex-direction: column;
+  gap: 20px;
+}
+
+.ember-form-fields {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(min(260px, 100%), 1fr));
+  gap: 20px;
+}
+
+.ember-form-body .sm-text-field {
+  width: 100%;
+  --sm-text-field-default-width: 100%;
+}
+
+.ember-form-dialog:modal .ember-form-actions .sm-button {
+  width: 100%;
+  min-height: 48px;
+}
+
+.ember-form-alert {
+  padding: 12px 16px;
   border-radius: 8px;
-  background: #0c0907;
-  border: 1px solid var(--border-strong);
+  background: var(--md-sys-color-error-container);
+  color: var(--md-sys-color-on-error-container);
+  font-size: 14px;
+  overflow-wrap: anywhere;
+}
+
+/* Confirmation */
+#ember-confirm {
+  color: var(--md-sys-color-on-surface);
+  overflow-wrap: anywhere;
+}
+
+#ember-confirm .ember-confirm-accept {
+  border-color: var(--md-sys-color-primary);
+  background: var(--md-sys-color-primary);
+  color: var(--md-sys-color-on-primary);
+}
+
+/* One-time API key */
+.ember-key-banner {
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+  padding: 16px;
+  border-radius: 12px;
+  background: var(--md-sys-color-primary-container);
+  color: var(--md-sys-color-on-primary-container);
+  overflow-wrap: anywhere;
+}
+
+.ember-key-header,
+.ember-key-actions {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px 12px;
+}
+
+.ember-key-banner .sm-button {
+  --sm-button-color: var(--md-sys-color-on-primary-container);
+}
+
+.ember-key-value {
+  display: block;
+  padding: 12px;
+  border-radius: 8px;
+  background: var(--md-sys-color-surface-container-lowest);
+  color: var(--md-sys-color-on-surface);
   font-family: var(--font-mono);
-  font-size: 0.88rem;
-  color: #fff7ed;
+  font-size: 13px;
   word-break: break-all;
   user-select: all;
+}
+
+@media (max-width: 860px) {
+  .ember-screen {
+    gap: 16px;
+    padding: 2px 0 12px;
+  }
+
+  .ember-screen-header h2 {
+    font-size: 22px;
+    line-height: 28px;
+  }
+
+  .ember-screen-new {
+    display: flex;
+  }
+
+  .ember-screen-new .sm-button,
+  .ember-card-button {
+    min-height: 48px;
+  }
+
+  .ember-screen-grid {
+    grid-template-columns: minmax(0, 1fr);
+    gap: 12px;
+  }
 }

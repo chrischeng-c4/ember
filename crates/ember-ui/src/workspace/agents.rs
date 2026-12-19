@@ -1,321 +1,481 @@
 //! Agents screen.
 
-use ember_domain::{
-    AgentProfile, AgentStatus, CreateAgentRequest, CreateAgentResponse, RotateKeyResponse,
+use ember_domain::{AgentProfile, AgentStatus, CreateAgentRequest, CreateAgentResponse};
+use weave::{View, el, view};
+use weave_surface::{
+    ButtonAction, ButtonAppearance, ButtonOptions, MaterialSymbol, TextFieldOptions, WeaveHandler,
+    button, text_field,
 };
-use weave::{View, view};
 
-use super::shared::{format_timestamp, parse_csv_list};
-use super::state::{IssuedKeyBanner, Tab, Ticket, WorkspaceState};
+use super::confirm::{open_confirm, render_confirm};
+use super::icons;
+use super::shared::{
+    failure_message, form_alert, form_dialog, format_timestamp, new_button, parse_csv_list,
+    screen_header,
+};
+use super::state::{AgentErrors, ConfirmKind, IssuedKeyBanner, Tab, Ticket, WorkspaceState};
+use super::threads::{empty_state, load_failure, skeleton};
 use crate::bridge::{self, ApiError};
 use crate::reactive::reactive_slot;
 
+const DIALOG_ID: &str = "ember-agent-dialog";
+const NEW_ID: &str = "ember-agent-new";
+const NAME_ID: &str = "ember-agent-name";
+
 pub(super) fn load_agents(state: WorkspaceState) {
+    let seq = begin_agents_load(state);
     bridge::spawn_local(async move {
-        match bridge::api_get::<Vec<AgentProfile>>("/api/v1/agents").await {
-            Ok(list) => state.agents.1.set(list),
-            Err(err) => state.set_error(format!("Failed to load agents: {err}")),
-        }
+        let reply = bridge::api_get::<Vec<AgentProfile>>("/api/v1/agents").await;
+        apply_agents(state, seq, reply);
     });
 }
 
+fn begin_agents_load(state: WorkspaceState) -> u64 {
+    let seq = state.agents_requested.0.get_untracked() + 1;
+    state.agents_requested.1.set(seq);
+    seq
+}
+
+fn apply_agents(state: WorkspaceState, seq: u64, reply: Result<Vec<AgentProfile>, ApiError>) {
+    // A slow reply must not undo a newer one.
+    if seq <= state.agents_applied.0.get_untracked() {
+        return;
+    }
+    state.agents_applied.1.set(seq);
+    let failed = reply.is_err();
+    match reply {
+        Ok(list) => {
+            if state.agents.0.with_untracked(|old| *old != list) {
+                state.agents.1.set(list);
+            }
+        }
+        Err(err) => state.set_error(format!("Failed to load agents: {err}")),
+    }
+    if state.agents_failed.0.get_untracked() != failed {
+        state.agents_failed.1.set(failed);
+    }
+    if !state.agents_loaded.0.get_untracked() {
+        state.agents_loaded.1.set(true);
+    }
+}
+
+/// Forgets what belongs to the user who signs out.
+pub(super) fn reset_agents(state: WorkspaceState) {
+    state.session.1.update(|n| *n += 1);
+    state.agent_visit.1.update(|n| *n += 1);
+    state
+        .agents_applied
+        .1
+        .set(state.agents_requested.0.get_untracked());
+    state.agents_loaded.1.set(false);
+    state.agents_failed.1.set(false);
+    state.issued_key.1.set(None);
+    state.copy_result.1.set(None);
+    state.agent_creating.1.set(false);
+    state.agent_errors.1.set(AgentErrors::default());
+    clear_agent_form(state);
+}
+
+fn clear_agent_form(state: WorkspaceState) {
+    state.new_agent_name.1.set(String::new());
+    state.new_agent_desc.1.set(String::new());
+    state.new_agent_caps.1.set(String::new());
+    state.new_agent_nonce.1.update(|n| *n += 1);
+}
+
+fn refresh_agents(state: WorkspaceState) {
+    state.clear_error();
+    state.agents_failed.1.set(false);
+    state.agents_loaded.1.set(false);
+    load_agents(state);
+}
+
+fn retry_agents(state: WorkspaceState) {
+    state.clear_error();
+    state.agents_failed.1.set(false);
+    if state.agents.0.with_untracked(Vec::is_empty) {
+        state.agents_loaded.1.set(false);
+    }
+    load_agents(state);
+}
+
+/// Shows what the server says an agent is now, ahead of the next load.
+pub(super) fn store_agent(state: WorkspaceState, agent: AgentProfile) {
+    // Lists asked for before this reply do not know about it.
+    state
+        .agents_applied
+        .1
+        .set(state.agents_requested.0.get_untracked());
+    state
+        .agents
+        .1
+        .update(|list| match list.iter_mut().find(|a| a.id == agent.id) {
+            Some(old) => *old = agent,
+            None => list.push(agent),
+        });
+}
+
+/// Shows a new key, unless the screen it was asked from has been left.
+pub(super) fn show_key(state: WorkspaceState, ticket: Ticket, agent: &AgentProfile, key: String) {
+    if ticket.visit != state.agent_visit.0.get_untracked()
+        || state.active_tab.0.get_untracked() != Tab::Agents
+    {
+        state.set_notice(format!(
+            "A new API key for {} was not shown because you left the Agents screen. \
+             Rotate the key to get another one.",
+            agent.name
+        ));
+        return;
+    }
+    state.copy_result.1.set(None);
+    state.issued_key.1.set(Some(IssuedKeyBanner {
+        agent_id: agent.id.clone(),
+        agent_name: agent.name.clone(),
+        api_key: key,
+    }));
+}
+
+fn dismiss_key(state: WorkspaceState) {
+    state.issued_key.1.set(None);
+    state.copy_result.1.set(None);
+}
+
+fn copy_key(state: WorkspaceState) {
+    let Some(key) = state
+        .issued_key
+        .0
+        .with_untracked(|banner| banner.as_ref().map(|b| b.api_key.clone()))
+    else {
+        return;
+    };
+    bridge::spawn_local(async move {
+        let result = bridge::copy_text(&key).await;
+        apply_copy(state, result);
+    });
+}
+
+fn apply_copy(state: WorkspaceState, result: Result<(), String>) {
+    state.copy_result.1.set(Some(result.is_ok()));
+}
+
 pub(super) fn render_agents_tab(state: WorkspaceState) -> View {
+    let form = reactive_slot("div", "ember-form-body", move || render_agent_form(state));
     view! {
-        <section class="ember-section">
-            <div class="ember-section-header">
-                <div>
-                    <h2>"Agents"</h2>
-                    <p class="ember-muted">"Register autonomous agents, inspect polling health, and rotate or revoke API keys."</p>
-                </div>
-                <button
-                    type="button"
-                    class="ember-btn ember-btn-ghost ember-btn-sm"
-                    on:click=move |_| load_agents(state)
-                >
-                    "Refresh"
-                </button>
-            </div>
-
-            {reactive_slot("div", "ember-issued-key-slot", move || {
-                match state.issued_key.0.get() {
-                    Some(banner) => view! {
-                        <div class="ember-secret-banner" role="alert">
-                            <div class="ember-secret-header">
-                                <strong>"One-Time API Key for " {banner.agent_name}</strong>
-                                <button
-                                    type="button"
-                                    class="ember-banner-close"
-                                    on:click=move |_| state.issued_key.1.set(None)
-                                >
-                                    "I Saved It (Dismiss)"
-                                </button>
-                            </div>
-                            <p class="ember-muted">
-                                "Copy this key now. For security, Ember only stores a hash and will never display this key again."
-                            </p>
-                            <code class="ember-secret-value">{banner.api_key}</code>
-                        </div>
-                    },
-                    None => View::Empty,
-                }
-            })}
-
-            {reactive_slot("div", "ember-create-agent-wrap", move || {
-                let _nonce = state.new_agent_nonce.0.get();
-                view! {
-                    <div class="ember-card ember-form-card">
-                        <h3>"Register New Agent"</h3>
-                        <div class="ember-form-grid">
-                            <label class="ember-field">
-                                <span>"Agent Name"</span>
-                                <input
-                                    type="text"
-                                    class="ember-input"
-                                    placeholder="Research Bot"
-                                    on:input=move |ev| {
-                                        if let Some(v) = ev.target_value() {
-                                            state.new_agent_name.1.set(v);
-                                        }
-                                    }
-                                />
-                            </label>
-                            <label class="ember-field">
-                                <span>"Capabilities (comma-separated)"</span>
-                                <input
-                                    type="text"
-                                    class="ember-input"
-                                    placeholder="search, summarize, code"
-                                    on:input=move |ev| {
-                                        if let Some(v) = ev.target_value() {
-                                            state.new_agent_caps.1.set(v);
-                                        }
-                                    }
-                                />
-                            </label>
-                            <label class="ember-field ember-field-wide">
-                                <span>"Description"</span>
-                                <input
-                                    type="text"
-                                    class="ember-input"
-                                    placeholder="What this agent is responsible for..."
-                                    on:input=move |ev| {
-                                        if let Some(v) = ev.target_value() {
-                                            state.new_agent_desc.1.set(v);
-                                        }
-                                    }
-                                />
-                            </label>
-                        </div>
-                        <button
-                            type="button"
-                            class="ember-btn ember-btn-primary"
-                            on:click=move |_| create_agent(state)
-                        >
-                            "Create Agent & Issue Key"
-                        </button>
-                    </div>
-                }
-            })}
-
-            {reactive_slot("div", "ember-card-grid", move || {
-                render_agent_cards(state)
-            })}
+        <section class="ember-screen">
+            {screen_header(
+                "Agents",
+                "Register autonomous agents, inspect polling health, and rotate or revoke API keys.",
+                "ember-agents-refresh",
+                "Refresh agents",
+                move || refresh_agents(state),
+            )}
+            {new_button(DIALOG_ID, NEW_ID, "New Agent", NAME_ID)}
+            {reactive_slot("div", "ember-key-slot", move || render_issued_key(state))}
+            {form_dialog(DIALOG_ID, "ember-agent-close", NEW_ID, "Register New Agent", form)}
+            {reactive_slot("div", "ember-screen-status", move || render_agent_status(state))}
+            {reactive_slot("div", "ember-screen-grid", move || render_agent_cards(state))}
+            {reactive_slot("div", "ember-confirm-slot", move || render_confirm(state))}
         </section>
     }
 }
 
-fn create_agent(state: WorkspaceState) {
+fn render_issued_key(state: WorkspaceState) -> View {
+    let Some(banner) = state.issued_key.0.get() else {
+        return View::Empty;
+    };
+    bridge::keep_focus();
+    let copy = button(
+        ButtonOptions::new(
+            "ember-key-copy",
+            "Copy",
+            ButtonAction::Command(WeaveHandler::new(move |_| copy_key(state))),
+        )
+        .appearance(ButtonAppearance::Outlined),
+    );
+    let dismiss = button(
+        ButtonOptions::new(
+            "ember-key-dismiss",
+            "I Saved It (Dismiss)",
+            ButtonAction::Command(WeaveHandler::new(move |_| dismiss_key(state))),
+        )
+        .appearance(ButtonAppearance::Outlined),
+    );
+    let copied = move || match state.copy_result.0.get() {
+        Some(true) => "Copied.",
+        Some(false) => "Could not copy. Select the key and copy it yourself.",
+        None => "",
+    };
+    view! {
+        <div class="ember-key-banner" role="alert">
+            <div class="ember-key-header">
+                <strong>"One-Time API Key for " {banner.agent_name}</strong>
+                <div class="ember-key-actions">{copy}{dismiss}</div>
+            </div>
+            <p>"Copy this key now. For security, Ember only stores a hash and will never display this key again."</p>
+            <code class="ember-key-value">{banner.api_key}</code>
+            <p class="ember-key-copied" role="status">{copied}</p>
+        </div>
+    }
+}
+
+fn render_agent_form(state: WorkspaceState) -> View {
+    let _nonce = state.new_agent_nonce.0.get();
+    let errors = state.agent_errors.0.get();
+    let creating = state.agent_creating.0.get();
+    bridge::keep_focus();
+    let field = |id: &'static str,
+                 name: &'static str,
+                 label: &'static str,
+                 placeholder: &'static str,
+                 signal: super::state::SignalPair<String>,
+                 error: Option<&str>| {
+        let value = signal.0.get_untracked();
+        let mut options = TextFieldOptions::new(id, name, label)
+            .value(&value)
+            .placeholder(placeholder)
+            .on_input(WeaveHandler::new(move |ev: weave::Event| {
+                if let Some(v) = ev.target_value() {
+                    signal.1.set(v);
+                }
+            }));
+        if let Some(message) = error {
+            options = options.error(message);
+        }
+        text_field(options).unwrap_or(View::Empty)
+    };
+    let fields = el("div")
+        .attr("class", "ember-form-fields")
+        .on("keydown", move |ev: weave::Event| {
+            let press = bridge::key_press(&ev);
+            if press.key == "Enter" && !press.composing {
+                create_agent(state);
+            }
+        })
+        .child(field(
+            NAME_ID,
+            "name",
+            "Agent Name",
+            "Research Bot",
+            state.new_agent_name,
+            errors.name.as_deref(),
+        ))
+        .child(field(
+            "ember-agent-caps",
+            "capabilities",
+            "Capabilities (comma-separated)",
+            "search, summarize, code",
+            state.new_agent_caps,
+            None,
+        ))
+        .child(field(
+            "ember-agent-desc",
+            "description",
+            "Description",
+            "What this agent is responsible for...",
+            state.new_agent_desc,
+            None,
+        ));
+    let submit = button(
+        ButtonOptions::new(
+            "ember-agent-create",
+            if creating {
+                "Creating..."
+            } else {
+                "Create Agent & Issue Key"
+            },
+            ButtonAction::Command(WeaveHandler::new(move |_| create_agent(state))),
+        )
+        .leading_icon(MaterialSymbol::Add),
+    );
+    view! {
+        <h3 class="ember-form-title">"Register New Agent"</h3>
+        {View::from(fields)}
+        {form_alert(errors.form)}
+        <div class="ember-form-actions">{submit}</div>
+    }
+}
+
+/// Checks the form and marks it as being sent. `None` if nothing is to be sent.
+fn begin_create(state: WorkspaceState) -> Option<(CreateAgentRequest, Ticket)> {
+    if state.agent_creating.0.get_untracked() {
+        return None;
+    }
     let name = state.new_agent_name.0.get_untracked().trim().to_owned();
     if name.is_empty() {
-        state.set_error("Agent name is required.");
+        state.agent_errors.1.set(AgentErrors {
+            name: Some("Agent name is required.".into()),
+            form: None,
+        });
+        bridge::focus(NAME_ID);
+        return None;
+    }
+    state.clear_error();
+    state.agent_errors.1.set(AgentErrors::default());
+    state.agent_creating.1.set(true);
+    let request = CreateAgentRequest {
+        name,
+        description: state.new_agent_desc.0.get_untracked().trim().to_owned(),
+        capabilities: parse_csv_list(&state.new_agent_caps.0.get_untracked()),
+    };
+    let ticket = Ticket {
+        session: state.session.0.get_untracked(),
+        visit: state.agent_visit.0.get_untracked(),
+    };
+    Some((request, ticket))
+}
+
+fn create_agent(state: WorkspaceState) {
+    let Some((request, ticket)) = begin_create(state) else {
+        return;
+    };
+    bridge::spawn_local(async move {
+        let reply = bridge::api_post::<_, CreateAgentResponse>("/api/v1/agents", &request).await;
+        apply_created(state, ticket, reply);
+    });
+}
+
+fn apply_created(
+    state: WorkspaceState,
+    ticket: Ticket,
+    reply: Result<CreateAgentResponse, ApiError>,
+) {
+    if ticket.session != state.session.0.get_untracked() {
         return;
     }
-    let description = state.new_agent_desc.0.get_untracked().trim().to_owned();
-    let capabilities = parse_csv_list(&state.new_agent_caps.0.get_untracked());
-    state.clear_error();
-
-    let req = CreateAgentRequest {
-        name,
-        description,
-        capabilities,
-    };
-
-    bridge::spawn_local(async move {
-        match bridge::api_post::<_, CreateAgentResponse>("/api/v1/agents", &req).await {
-            Ok(resp) => {
-                state.issued_key.1.set(Some(IssuedKeyBanner {
-                    agent_id: resp.agent.id.clone(),
-                    agent_name: resp.agent.name.clone(),
-                    api_key: resp.api_key,
-                }));
-                state.new_agent_name.1.set(String::new());
-                state.new_agent_desc.1.set(String::new());
-                state.new_agent_caps.1.set(String::new());
-                state.new_agent_nonce.1.update(|n| *n += 1);
-                load_agents(state);
-            }
-            Err(err) => state.set_error(format!("Create agent failed: {err}")),
+    state.agent_creating.1.set(false);
+    match reply {
+        Ok(response) => {
+            clear_agent_form(state);
+            bridge::close_modal(DIALOG_ID);
+            show_key(state, ticket, &response.agent, response.api_key);
+            store_agent(state, response.agent);
+            load_agents(state);
         }
-    });
+        Err(err) => {
+            if ticket.visit != state.agent_visit.0.get_untracked() {
+                state.set_error(failure_message("Create agent", &err));
+            } else if err.status == 400 && err.message.contains("name") {
+                state.agent_errors.1.set(AgentErrors {
+                    name: Some(err.message),
+                    form: None,
+                });
+            } else {
+                state.agent_errors.1.set(AgentErrors {
+                    name: None,
+                    form: Some(failure_message("Create agent", &err)),
+                });
+            }
+        }
+    }
+}
+
+fn render_agent_status(state: WorkspaceState) -> View {
+    if !state.agents_loaded.0.get() {
+        return skeleton("Loading agents");
+    }
+    if state.agents_failed.0.get() {
+        return load_failure("ember-agents-retry", "Could not load agents.", move || {
+            retry_agents(state);
+        });
+    }
+    if state.agents.0.with(Vec::is_empty) {
+        empty_state(icons::AGENTS, None, "No agents registered yet.")
+    } else {
+        View::Empty
+    }
 }
 
 fn render_agent_cards(state: WorkspaceState) -> View {
-    let agents = state.agents.0.get();
-    if agents.is_empty() {
-        return view! {
-            <div class="ember-empty-state">
-                <p>"No agents registered yet."</p>
-            </div>
-        };
+    bridge::keep_focus();
+    if !state.agents_loaded.0.get() {
+        return View::Empty;
     }
+    View::Fragment(
+        state
+            .agents
+            .0
+            .get()
+            .into_iter()
+            .map(|agent| render_agent_card(state, agent))
+            .collect(),
+    )
+}
 
-    let cards: Vec<View> = agents
-        .into_iter()
-        .map(|agent| {
-            let (status_label, status_cls) = match agent.status {
-                AgentStatus::Active => ("Active", "ember-pill ember-pill-ok"),
-                AgentStatus::Revoked => ("Revoked", "ember-pill ember-pill-danger"),
-            };
-            let slug_text = format!("@{}", agent.slug);
-            let prefix_text = format!("Key: {}...", agent.key_prefix);
-            let polled_text = agent
-                .last_polled_at
-                .map(|ts| format!("Last polled: {}", format_timestamp(ts)))
-                .unwrap_or_else(|| "Never polled".to_owned());
+/// A card button that asks before it acts.
+fn ask_button(
+    state: WorkspaceState,
+    agent: &AgentProfile,
+    kind: ConfirmKind,
+    label: &'static str,
+) -> View {
+    let (prefix, class) = if kind == ConfirmKind::Revoke {
+        ("agent-revoke", "ember-card-button ember-card-danger")
+    } else {
+        ("agent-rotate", "ember-card-button")
+    };
+    let id = agent.id.clone();
+    let target = format!("{} (@{})", agent.name, agent.slug);
+    el("button")
+        .attr("type", "button")
+        .attr("id", format!("{prefix}-{}", agent.id))
+        .attr("class", class)
+        .attr("aria-label", format!("{label}: {target}"))
+        .on("click", move |_| open_confirm(state, kind, &id, &target))
+        .child(label)
+        .into()
+}
 
-            let caps: Vec<View> = agent
-                .capabilities
-                .iter()
-                .map(|c| view! { <span class="ember-pill">{c.clone()}</span> })
-                .collect();
-
-            let is_active = agent.status == AgentStatus::Active;
-            let rotate_id = agent.id.clone();
-            let revoke_id = agent.id.clone();
-
-            view! {
-                <article class="ember-card">
-                    <div class="ember-card-top">
-                        <div>
-                            <h3 class="ember-card-title">{agent.name}</h3>
-                            <span class="ember-mono ember-accent">{slug_text}</span>
-                        </div>
-                        <span class=status_cls>{status_label}</span>
-                    </div>
-
-                    {if agent.description.is_empty() {
-                        View::Empty
-                    } else {
-                        view! { <p class="ember-card-desc">{agent.description}</p> }
-                    }}
-
-                    <div class="ember-meta-row">
-                        <span class="ember-mono ember-pill">{prefix_text}</span>
-                        <span class="ember-pill">{polled_text}</span>
-                    </div>
-
-                    {if caps.is_empty() {
-                        View::Empty
-                    } else {
-                        view! { <div class="ember-meta-row">{caps}</div> }
-                    }}
-
-                    <div class="ember-card-footer">
-                        <span class="ember-timestamp">{format_timestamp(agent.created_at)}</span>
-                        {if is_active {
-                            view! {
-                                <div class="ember-btn-row">
-                                    <button
-                                        type="button"
-                                        class="ember-btn ember-btn-secondary ember-btn-sm"
-                                        on:click=move |_| rotate_agent_key(state, rotate_id.clone())
-                                    >
-                                        "Rotate Key"
-                                    </button>
-                                    <button
-                                        type="button"
-                                        class="ember-btn ember-btn-danger ember-btn-sm"
-                                        on:click=move |_| revoke_agent(state, revoke_id.clone())
-                                    >
-                                        "Revoke"
-                                    </button>
-                                </div>
-                            }
-                        } else {
-                            View::Empty
-                        }}
-                    </div>
-                </article>
-            }
-        })
+fn render_agent_card(state: WorkspaceState, agent: AgentProfile) -> View {
+    let active = agent.status == AgentStatus::Active;
+    let (status_label, status_class) = if active {
+        ("Active", "ember-tag ember-tag-ok")
+    } else {
+        ("Revoked", "ember-tag ember-tag-danger")
+    };
+    let actions = if active {
+        let rotate = ask_button(state, &agent, ConfirmKind::Rotate, "Rotate Key");
+        let revoke = ask_button(state, &agent, ConfirmKind::Revoke, "Revoke");
+        view! { <div class="ember-card-actions">{rotate}{revoke}</div> }
+    } else {
+        View::Empty
+    };
+    let polled = agent
+        .last_polled_at
+        .map(|ts| format!("Last polled: {}", format_timestamp(ts)))
+        .unwrap_or_else(|| "Never polled".to_owned());
+    let caps: Vec<View> = agent
+        .capabilities
+        .iter()
+        .map(|c| view! { <span class="ember-tag">{c.clone()}</span> })
         .collect();
+    let description = if agent.description.is_empty() {
+        View::Empty
+    } else {
+        view! { <p class="ember-item-text">{agent.description}</p> }
+    };
 
-    View::Fragment(cards)
+    view! {
+        <article class="ember-item">
+            <div class="ember-item-top">
+                <div>
+                    <h3>{agent.name}</h3>
+                    <span class="ember-item-slug">{format!("@{}", agent.slug)}</span>
+                </div>
+                <span class=status_class>{status_label}</span>
+            </div>
+            {description}
+            <div class="ember-tags">
+                <span class="ember-tag ember-tag-mono">{format!("Key: {}...", agent.key_prefix)}</span>
+                <span class="ember-tag">{polled}</span>
+            </div>
+            <div class="ember-tags">{caps}</div>
+            <div class="ember-item-foot">
+                <span class="ember-timestamp">{format_timestamp(agent.created_at)}</span>
+                {actions}
+            </div>
+        </article>
+    }
 }
-
-fn rotate_agent_key(state: WorkspaceState, agent_id: String) {
-    state.clear_error();
-    bridge::spawn_local(async move {
-        let path = format!("/api/v1/agents/{agent_id}/rotate-key");
-        match bridge::api_post_no_body::<RotateKeyResponse>(&path).await {
-            Ok(resp) => {
-                state.issued_key.1.set(Some(IssuedKeyBanner {
-                    agent_id: resp.agent.id,
-                    agent_name: resp.agent.name,
-                    api_key: resp.api_key,
-                }));
-                load_agents(state);
-            }
-            Err(err) => state.set_error(format!("Key rotation failed: {err}")),
-        }
-    });
-}
-
-fn revoke_agent(state: WorkspaceState, agent_id: String) {
-    state.clear_error();
-    bridge::spawn_local(async move {
-        let path = format!("/api/v1/agents/{agent_id}/revoke");
-        match bridge::api_post_no_body::<AgentProfile>(&path).await {
-            Ok(_) => {
-                load_agents(state);
-                state.set_notice("Agent revoked.");
-            }
-            Err(err) => state.set_error(format!("Agent revocation failed: {err}")),
-        }
-    });
-}
-
-// Signatures for the tests; the behaviour follows.
-pub(super) fn begin_agents_load(_state: WorkspaceState) -> u64 {
-    0
-}
-pub(super) fn apply_agents(
-    _state: WorkspaceState,
-    _seq: u64,
-    _reply: Result<Vec<AgentProfile>, ApiError>,
-) {
-}
-pub(super) fn reset_agents(_state: WorkspaceState) {}
-fn render_agent_status(_state: WorkspaceState) -> View {
-    View::Empty
-}
-fn render_agent_form(_state: WorkspaceState) -> View {
-    View::Empty
-}
-fn render_issued_key(_state: WorkspaceState) -> View {
-    View::Empty
-}
-fn begin_create(_state: WorkspaceState) -> Option<(CreateAgentRequest, Ticket)> {
-    None
-}
-fn apply_created(
-    _state: WorkspaceState,
-    _ticket: Ticket,
-    _reply: Result<CreateAgentResponse, ApiError>,
-) {
-}
-fn dismiss_key(_state: WorkspaceState) {}
-fn apply_copy(_state: WorkspaceState, _result: Result<(), String>) {}
 
 #[cfg(test)]
 mod tests {
