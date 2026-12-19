@@ -266,6 +266,11 @@ fn places_differ(old: &[Task], new: &[Task]) -> bool {
     places(old) != places(new)
 }
 
+// Stub for the tests.
+fn short_id(id: &str) -> &str {
+    id
+}
+
 /// The task's title with its id, for names that must tell tasks apart.
 fn task_name(task: &Task) -> String {
     format!("{} ({})", task.title, task.id)
@@ -1028,5 +1033,35 @@ mod tests {
         two.status = TaskStatus::Cancelled;
         apply_action(state, "t2", TaskAction::Cancel, Ok(two));
         assert!(moved() > 0.0, "a decision");
+    }
+
+    #[test]
+    fn the_id_is_shown_short_and_kept_whole_for_readers_and_copying() {
+        let id = "834f357e-6230-4c00-b409-8970bb986cbb";
+        assert_eq!(short_id(id), "834f357e");
+        assert_eq!(short_id("task-1"), "task-1");
+        assert_eq!(short_id("任務編號很長很長的一個"), "任務編號很長很長");
+
+        let out = list(loaded(vec![task(id, "Deploy", TaskStatus::Queued)]));
+        // The text is the whole id; the stylesheet cuts what is seen.
+        let want = format!("<span class=\"ember-task-id\" title=\"{id}\">{id}</span>");
+        assert!(out.contains(&want), "{out}");
+    }
+
+    #[test]
+    fn messages_name_the_task_by_title_and_short_id() {
+        let id = "834f357e-6230-4c00-b409-8970bb986cbb";
+        let waiting = task(id, "Deploy", TaskStatus::WaitingApproval);
+        let state = loaded(vec![waiting.clone()]);
+        assert!(begin_action(state, id, TaskAction::Approve));
+        apply_action(state, id, TaskAction::Approve, Err(offline()));
+        let error = state.error_banner.0.get_untracked().unwrap_or_default();
+        assert!(error.contains("Deploy (834f357e)"), "{error}");
+        assert!(!error.contains(id), "{error}");
+
+        assert!(begin_action(state, id, TaskAction::Approve));
+        apply_action(state, id, TaskAction::Approve, Ok(waiting));
+        let notice = state.notice_banner.0.get_untracked().unwrap_or_default();
+        assert!(notice.ends_with("Deploy (834f357e)"), "{notice}");
     }
 }
