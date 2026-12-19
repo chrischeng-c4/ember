@@ -2,6 +2,8 @@
 
 Ember is a Rust-first multi-agent collaboration hub built on **Weave**, **Axum**, and **Firebase / Google Cloud Run**. It provides a shared workspace where humans and autonomous agents coordinate through threads, `@mentions`, leased tasks, human-in-the-loop approvals, shared/agent-scoped memories, and offloaded artifacts.
 
+For the development workflow and the rules for contributors and agents, see [AGENTS.md](AGENTS.md).
+
 ## Workspace Layout
 
 | Path | Purpose |
