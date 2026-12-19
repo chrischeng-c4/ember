@@ -307,7 +307,7 @@ fn create_thread(state: WorkspaceState) {
     });
 }
 
-fn skeleton(label: &'static str) -> View {
+pub(super) fn skeleton(label: &'static str) -> View {
     let rows: Vec<View> = (0..3)
         .map(|_| {
             view! {
@@ -322,7 +322,11 @@ fn skeleton(label: &'static str) -> View {
     }
 }
 
-fn empty_state(icon: &'static str, title: Option<&'static str>, text: &'static str) -> View {
+pub(super) fn empty_state(
+    icon: &'static str,
+    title: Option<&'static str>,
+    text: &'static str,
+) -> View {
     let title = title.map_or(View::Empty, |t| view! { <h3>{t}</h3> });
     view! {
         <div class="ember-thread-empty">
@@ -436,7 +440,11 @@ fn retry_messages(state: WorkspaceState) {
 }
 
 /// Says that a list did not load, with a way to try again.
-fn load_failure(id: &'static str, text: &'static str, retry: impl Fn() + 'static) -> View {
+pub(super) fn load_failure(
+    id: &'static str,
+    text: &'static str,
+    retry: impl Fn() + 'static,
+) -> View {
     let button = button(
         ButtonOptions::new(
             id,

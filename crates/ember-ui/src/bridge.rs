@@ -433,17 +433,100 @@ pub fn click(id: &str) {
     let _ = id;
 }
 
+/// Milliseconds since the Unix epoch.
+pub fn now_ms() -> f64 {
+    #[cfg(target_arch = "wasm32")]
+    {
+        js_sys::Date::now()
+    }
+    #[cfg(not(target_arch = "wasm32"))]
+    {
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map_or(0.0, |d| d.as_secs_f64() * 1000.0)
+    }
+}
+
+/// The click count of a mouse event: 0 when a key made the click.
+pub fn click_count(event: &weave::Event) -> i32 {
+    #[cfg(target_arch = "wasm32")]
+    {
+        use wasm_bindgen::JsCast;
+        event
+            .raw()
+            .dyn_ref::<web_sys::MouseEvent>()
+            .map_or(0, |mouse| mouse.detail())
+    }
+    #[cfg(not(target_arch = "wasm32"))]
+    {
+        let _ = event;
+        0
+    }
+}
+
+/// The id of the element that has the focus, if it has one.
+pub fn focused_id() -> Option<String> {
+    #[cfg(target_arch = "wasm32")]
+    {
+        web_sys::window()
+            .and_then(|w| w.document())
+            .and_then(|d| d.active_element())
+            .map(|el| el.id())
+            .filter(|id| !id.is_empty())
+    }
+    #[cfg(not(target_arch = "wasm32"))]
+    None
+}
+
 /// Puts the focus back after the list that holds it is drawn again.
 pub fn keep_focus() {
+    restore_focus(true);
+}
+
+/// Like [`keep_focus`], but the page stays where it is: scrolling to the focused
+/// element would move other things under the pointer.
+pub fn keep_focus_in_place() {
+    restore_focus(false);
+}
+
+fn restore_focus(scroll: bool) {
+    #[cfg(not(target_arch = "wasm32"))]
+    let _ = scroll;
     #[cfg(target_arch = "wasm32")]
     if let Some(active) = web_sys::window()
         .and_then(|w| w.document())
         .and_then(|d| d.active_element())
     {
+        use wasm_bindgen::JsCast;
         let id = active.id();
-        if !id.is_empty() {
-            spawn_local(async move { focus(&id) });
+        if id.is_empty() {
+            return;
         }
+        // A field that is drawn again would take the caret back to the start.
+        let caret = active
+            .dyn_ref::<web_sys::HtmlInputElement>()
+            .and_then(|input| {
+                input
+                    .selection_start()
+                    .ok()
+                    .flatten()
+                    .zip(input.selection_end().ok().flatten())
+            });
+        spawn_local(async move {
+            let at = web_sys::window()
+                .filter(|_| !scroll)
+                .and_then(|w| Some((w.scroll_x().ok()?, w.scroll_y().ok()?, w)));
+            focus(&id);
+            if let Some((x, y, window)) = at {
+                window.scroll_to_with_x_and_y(x, y);
+            }
+            if let Some((start, end)) = caret
+                && let Some(input) =
+                    element(&id).and_then(|el| el.dyn_into::<web_sys::HtmlInputElement>().ok())
+            {
+                let _ = input.set_selection_range(start, end);
+            }
+        });
     }
 }
 

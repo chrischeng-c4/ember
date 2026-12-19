@@ -40,6 +40,14 @@ impl TaskFilter {
     }
 }
 
+/// What is being done to a task while the server has not replied.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum TaskAction {
+    Approve,
+    Reject,
+    Cancel,
+}
+
 /// Scope filter for the Memories view.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum MemoryScopeFilter {
@@ -107,6 +115,17 @@ pub(super) struct WorkspaceState {
     pub(super) tasks: SignalPair<Vec<Task>>,
     pub(super) task_filter: SignalPair<TaskFilter>,
     pub(super) approval_comments: SignalPair<BTreeMap<String, String>>,
+    pub(super) tasks_loaded: SignalPair<bool>,
+    /// The last load of the list failed.
+    pub(super) tasks_failed: SignalPair<bool>,
+    /// Number of the newest load that was started.
+    pub(super) tasks_requested: SignalPair<u64>,
+    /// Replies to this load and older ones are out of date.
+    pub(super) tasks_applied: SignalPair<u64>,
+    /// When the task cards last changed places, in ms since the epoch.
+    pub(super) tasks_moved_at: SignalPair<f64>,
+    /// Tasks with a decision or cancellation on its way.
+    pub(super) task_pending: SignalPair<BTreeMap<String, TaskAction>>,
 
     // Agents.
     pub(super) agents: SignalPair<Vec<AgentProfile>>,
@@ -166,6 +185,12 @@ impl WorkspaceState {
             tasks: signal(Vec::new()),
             task_filter: signal(TaskFilter::All),
             approval_comments: signal(BTreeMap::new()),
+            tasks_loaded: signal(false),
+            tasks_failed: signal(false),
+            tasks_requested: signal(0),
+            tasks_applied: signal(0),
+            tasks_moved_at: signal(0.0),
+            task_pending: signal(BTreeMap::new()),
 
             agents: signal(Vec::new()),
             new_agent_name: signal(String::new()),
