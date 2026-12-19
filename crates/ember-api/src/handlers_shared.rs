@@ -3,7 +3,9 @@ use std::sync::Arc;
 use axum::Json;
 use axum::body::Bytes;
 use axum::extract::{Path, Query, State};
-use axum::http::header::{CONTENT_DISPOSITION, CONTENT_TYPE};
+use axum::http::header::{
+    CONTENT_DISPOSITION, CONTENT_SECURITY_POLICY, CONTENT_TYPE, X_CONTENT_TYPE_OPTIONS,
+};
 use axum::http::{HeaderMap, HeaderValue, StatusCode};
 use axum::response::{IntoResponse, Response};
 use chrono::Utc;
@@ -134,9 +136,10 @@ pub async fn upload_artifact(
     headers: HeaderMap,
     body: Bytes,
 ) -> Result<(StatusCode, Json<ArtifactMeta>), ApiError> {
+    // Clients send non-ASCII names as raw UTF-8, which `HeaderValue::to_str` rejects.
     let filename = headers
         .get("x-filename")
-        .and_then(|v| v.to_str().ok())
+        .and_then(|v| std::str::from_utf8(v.as_bytes()).ok())
         .map(str::trim)
         .filter(|s| !s.is_empty())
         .unwrap_or(DEFAULT_ARTIFACT_FILENAME);
@@ -161,6 +164,31 @@ pub struct ArtifactDownloadQuery {
     pub token: Option<String>,
 }
 
+/// `Content-Disposition` with an ASCII `filename` and the exact name as RFC 5987 `filename*`.
+fn attachment_disposition(filename: &str) -> String {
+    let mut name: String = filename.chars().filter(|c| !c.is_control()).collect();
+    if name.is_empty() {
+        name = DEFAULT_ARTIFACT_FILENAME.to_owned();
+    }
+    let ascii: String = name
+        .chars()
+        .map(|c| match c {
+            '"' | '\\' => '_',
+            ' '..='~' => c,
+            _ => '_',
+        })
+        .collect();
+    let mut encoded = String::new();
+    for byte in name.bytes() {
+        if byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'.' | b'_' | b'~') {
+            encoded.push(char::from(byte));
+        } else {
+            encoded.push_str(&format!("%{byte:02X}"));
+        }
+    }
+    format!("attachment; filename=\"{ascii}\"; filename*=UTF-8''{encoded}")
+}
+
 pub async fn download_artifact(
     State(state): State<Arc<AppState>>,
     Path(artifact_id): Path<String>,
@@ -170,19 +198,21 @@ pub async fn download_artifact(
     let _caller = verify_artifact_caller(&state, &headers, query.token.as_deref()).await?;
     let (meta, bytes) = state.artifacts.get(&artifact_id).await?;
 
+    // The uploader controls the stored type and name. Never let a browser render the bytes
+    // on this origin: always a generic type, saved as a file, in a sandbox.
     let mut resp_headers = HeaderMap::new();
-    let ct = HeaderValue::from_str(&meta.content_type)
-        .unwrap_or_else(|_| HeaderValue::from_static(DEFAULT_ARTIFACT_CONTENT_TYPE));
-    resp_headers.insert(CONTENT_TYPE, ct);
-
-    let safe_filename: String = meta
-        .filename
-        .chars()
-        .filter(|&c| c != '"' && c != '\r' && c != '\n' && c != '\\')
-        .collect();
-    let disp_val = format!("inline; filename=\"{safe_filename}\"");
-    if let Ok(header) = HeaderValue::from_str(&disp_val) {
-        resp_headers.insert(CONTENT_DISPOSITION, header);
+    resp_headers.insert(
+        CONTENT_TYPE,
+        HeaderValue::from_static(DEFAULT_ARTIFACT_CONTENT_TYPE),
+    );
+    resp_headers.insert(X_CONTENT_TYPE_OPTIONS, HeaderValue::from_static("nosniff"));
+    resp_headers.insert(
+        CONTENT_SECURITY_POLICY,
+        HeaderValue::from_static("default-src 'none'; sandbox"),
+    );
+    // Always valid: `attachment_disposition` emits printable ASCII only.
+    if let Ok(disposition) = HeaderValue::from_str(&attachment_disposition(&meta.filename)) {
+        resp_headers.insert(CONTENT_DISPOSITION, disposition);
     }
 
     Ok((StatusCode::OK, resp_headers, bytes).into_response())

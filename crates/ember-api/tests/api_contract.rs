@@ -789,3 +789,21 @@ async fn artifact_download_filenames_are_escaped() {
         "attachment; filename=\"artifact.bin\"; filename*=UTF-8''artifact.bin"
     );
 }
+
+#[tokio::test]
+async fn artifact_download_rejects_missing_or_disallowed_callers() {
+    let h = build_harness();
+    let meta = upload(&h, "a.txt", "text/plain", b"a").await;
+    let uri = format!("/api/v1/artifacts/{}", meta.id);
+
+    let (status, _) = send_json(&h.app, Method::GET, &uri, None, None).await;
+    assert_eq!(status, StatusCode::UNAUTHORIZED);
+
+    let token = Some(h.disallowed_token.as_str());
+    let (status, _) = send_json(&h.app, Method::GET, &uri, token, None).await;
+    assert_eq!(status, StatusCode::FORBIDDEN);
+
+    let uri = format!("{uri}?token={}", h.disallowed_token);
+    let (status, _) = send_json(&h.app, Method::GET, &uri, None, None).await;
+    assert_eq!(status, StatusCode::FORBIDDEN);
+}

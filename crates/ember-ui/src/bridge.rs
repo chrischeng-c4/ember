@@ -116,8 +116,31 @@ pub fn parse_query_param(search: &str, name: &str) -> Option<String> {
 
 /// Picks the filename to save a download as, from its `Content-Disposition` header.
 pub fn download_filename(disposition: Option<&str>, fallback: &str) -> String {
-    let _ = disposition;
-    fallback.to_owned()
+    disposition
+        .into_iter()
+        .flat_map(|value| value.split(';'))
+        .filter_map(|part| part.trim().split_once('='))
+        .find(|(name, _)| name.eq_ignore_ascii_case("filename*"))
+        .and_then(|(_, value)| {
+            let (charset, rest) = value.split_once('\'')?;
+            let (_language, encoded) = rest.split_once('\'')?;
+            charset
+                .eq_ignore_ascii_case("utf-8")
+                .then(|| percent_decode(encoded))?
+        })
+        .filter(|name| !name.is_empty())
+        .unwrap_or_else(|| fallback.to_owned())
+}
+
+fn percent_decode(input: &str) -> Option<String> {
+    let mut parts = input.split('%');
+    let mut out = parts.next()?.as_bytes().to_vec();
+    for part in parts {
+        let hex = part.get(..2)?;
+        out.push(u8::from_str_radix(hex, 16).ok()?);
+        out.extend_from_slice(&part.as_bytes()[2..]);
+    }
+    String::from_utf8(out).ok()
 }
 
 /// Handle returned by [`subscribe_collection`] to release a live Firestore subscription.
@@ -358,6 +381,25 @@ pub async fn api_post_empty(path: &str) -> Result<(), ApiError> {
 /// Performs an authenticated `DELETE` request ignoring any response body.
 pub async fn api_delete(path: &str) -> Result<(), ApiError> {
     api_request_empty::<()>("DELETE", path, None).await
+}
+
+/// Fetches `path` with the caller's credentials and saves the response as a file. The token
+/// stays in headers and the bytes are never opened in this page.
+#[allow(clippy::unused_async)]
+pub async fn api_download(path: &str, fallback_name: &str) -> Result<(), ApiError> {
+    #[cfg(target_arch = "wasm32")]
+    {
+        js::download(path, fallback_name).await
+    }
+    #[cfg(not(target_arch = "wasm32"))]
+    {
+        let _ = (path, fallback_name);
+        Err(ApiError {
+            status: 0,
+            code: "NOT_IN_BROWSER".to_owned(),
+            message: "downloads run only in the browser".to_owned(),
+        })
+    }
 }
 
 /// Performs an authenticated JSON request and deserializes the response body.
@@ -640,87 +682,138 @@ mod js {
             .ok_or_else(|| "No FCM token returned".to_owned())
     }
 
-    pub(super) async fn fetch_json(
-        method: &str,
-        path: &str,
-        body: Option<&str>,
-    ) -> Result<(u16, String), ApiError> {
-        let net_err = |msg: String| ApiError {
+    fn net_err(message: String) -> ApiError {
+        ApiError {
             status: 0,
             code: "NETWORK_ERROR".to_owned(),
-            message: msg,
-        };
-        let js_err = |e: JsValue| net_err(js_error_message(&e));
-
-        let headers = Object::new();
-        Reflect::set(
-            &headers,
-            &JsValue::from_str("Accept"),
-            &JsValue::from_str("application/json"),
-        )
-        .map_err(js_err)?;
-
-        if body.is_some() {
-            Reflect::set(
-                &headers,
-                &JsValue::from_str("Content-Type"),
-                &JsValue::from_str("application/json"),
-            )
-            .map_err(js_err)?;
+            message,
         }
+    }
 
+    fn js_err(error: JsValue) -> ApiError {
+        net_err(js_error_message(&error))
+    }
+
+    fn set(target: &JsValue, key: &str, value: &JsValue) -> Result<(), ApiError> {
+        Reflect::set(target, &JsValue::from_str(key), value)
+            .map(drop)
+            .map_err(js_err)
+    }
+
+    /// Calls `target[name](...args)`.
+    fn invoke(target: &JsValue, name: &str, args: &[&JsValue]) -> Result<JsValue, ApiError> {
+        let method = get_fn(target, name)
+            .ok_or_else(|| net_err(format!("browser does not support {name}()")))?;
+        let args: js_sys::Array = args.iter().copied().collect();
+        method.apply(target, &args).map_err(js_err)
+    }
+
+    async fn resolve(value: JsValue) -> Result<JsValue, ApiError> {
+        await_js(Ok(value)).await.map_err(net_err)
+    }
+
+    /// `fetch` with the `Authorization` and App Check headers added to `headers`.
+    async fn authed_fetch(
+        method: &str,
+        path: &str,
+        headers: Object,
+        body: Option<&str>,
+    ) -> Result<(u16, JsValue), ApiError> {
         if let Ok(Some(token)) = get_id_token().await {
             let auth_val = format!("Bearer {token}");
-            Reflect::set(
-                &headers,
-                &JsValue::from_str("Authorization"),
-                &JsValue::from_str(&auth_val),
-            )
-            .map_err(js_err)?;
+            set(&headers, "Authorization", &JsValue::from_str(&auth_val))?;
         }
 
         if let Some(app_check) = get_app_check_token().await {
-            Reflect::set(
+            set(
                 &headers,
-                &JsValue::from_str("x-firebase-appcheck"),
+                "x-firebase-appcheck",
                 &JsValue::from_str(&app_check),
-            )
-            .map_err(js_err)?;
+            )?;
         }
 
         let init = Object::new();
-        Reflect::set(
-            &init,
-            &JsValue::from_str("method"),
-            &JsValue::from_str(method),
-        )
-        .map_err(js_err)?;
-        Reflect::set(&init, &JsValue::from_str("headers"), &headers).map_err(js_err)?;
+        set(&init, "method", &JsValue::from_str(method))?;
+        set(&init, "headers", &headers)?;
         if let Some(payload) = body {
-            Reflect::set(
-                &init,
-                &JsValue::from_str("body"),
-                &JsValue::from_str(payload),
-            )
-            .map_err(js_err)?;
+            set(&init, "body", &JsValue::from_str(payload))?;
         }
 
         let global = JsValue::from(js_sys::global());
-        let fetch = get_fn(&global, "fetch")
-            .ok_or_else(|| net_err("browser does not support fetch".to_owned()))?;
-        let response = await_js(fetch.call2(&global, &JsValue::from_str(path), &init))
-            .await
-            .map_err(net_err)?;
+        let response = resolve(invoke(
+            &global,
+            "fetch",
+            &[&JsValue::from_str(path), &init],
+        )?)
+        .await?;
 
         let status = Reflect::get(&response, &JsValue::from_str("status"))
             .ok()
             .and_then(|s| s.as_f64())
             .map_or(0, |s| s as u16);
+        Ok((status, response))
+    }
 
-        let text_fn = get_fn(&response, "text")
-            .ok_or_else(|| net_err("fetch response missing text()".to_owned()))?;
-        let text_val = await_js(text_fn.call0(&response)).await.map_err(net_err)?;
-        Ok((status, text_val.as_string().unwrap_or_default()))
+    async fn response_text(response: &JsValue) -> Result<String, ApiError> {
+        let text = resolve(invoke(response, "text", &[])?).await?;
+        Ok(text.as_string().unwrap_or_default())
+    }
+
+    pub(super) async fn fetch_json(
+        method: &str,
+        path: &str,
+        body: Option<&str>,
+    ) -> Result<(u16, String), ApiError> {
+        let headers = Object::new();
+        set(&headers, "Accept", &JsValue::from_str("application/json"))?;
+        if body.is_some() {
+            set(
+                &headers,
+                "Content-Type",
+                &JsValue::from_str("application/json"),
+            )?;
+        }
+        let (status, response) = authed_fetch(method, path, headers, body).await?;
+        Ok((status, response_text(&response).await?))
+    }
+
+    pub(super) async fn download(path: &str, fallback_name: &str) -> Result<(), ApiError> {
+        let (status, response) = authed_fetch("GET", path, Object::new(), None).await?;
+        if !(200..300).contains(&status) {
+            return Err(super::parse_error_reply(
+                status,
+                &response_text(&response).await?,
+            ));
+        }
+
+        let headers = Reflect::get(&response, &JsValue::from_str("headers")).map_err(js_err)?;
+        let disposition = invoke(
+            &headers,
+            "get",
+            &[&JsValue::from_str("content-disposition")],
+        )?;
+        let filename = super::download_filename(disposition.as_string().as_deref(), fallback_name);
+        let blob = resolve(invoke(&response, "blob", &[])?).await?;
+
+        let global = JsValue::from(js_sys::global());
+        let url_api = Reflect::get(&global, &JsValue::from_str("URL")).map_err(js_err)?;
+        let object_url = invoke(&url_api, "createObjectURL", &[&blob])?;
+        let document = Reflect::get(&global, &JsValue::from_str("document")).map_err(js_err)?;
+        let anchor = invoke(&document, "createElement", &[&JsValue::from_str("a")])?;
+        set(&anchor, "href", &object_url)?;
+        set(&anchor, "download", &JsValue::from_str(&filename))?;
+        invoke(&anchor, "click", &[])?;
+
+        // Revoke later: some browsers read the blob after `click()` returns.
+        let revoke = Closure::once_into_js(move || {
+            let _ = invoke(&url_api, "revokeObjectURL", &[&object_url]);
+        });
+        invoke(
+            &global,
+            "setTimeout",
+            &[&revoke, &JsValue::from_f64(60_000.0)],
+        )?;
+        Ok(())
     }
 }
 

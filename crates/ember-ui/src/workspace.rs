@@ -1112,6 +1112,34 @@ fn render_agent_mention_chips(state: WorkspaceState) -> View {
     }
 }
 
+/// A button, not a link: the download needs an `Authorization` header.
+fn render_attachment_button(
+    state: WorkspaceState,
+    artifact_id: String,
+    fallback_name: String,
+    label: String,
+) -> View {
+    view! {
+        <button
+            type="button"
+            class="ember-attachment-link"
+            on:click=move |_| download_artifact(state, artifact_id.clone(), fallback_name.clone())
+        >
+            {label}
+        </button>
+    }
+}
+
+fn download_artifact(state: WorkspaceState, artifact_id: String, fallback_name: String) {
+    state.clear_error();
+    bridge::spawn_local(async move {
+        let path = format!("/api/v1/artifacts/{}", encode_uri_component(&artifact_id));
+        if let Err(err) = bridge::api_download(&path, &fallback_name).await {
+            state.set_error(format!("Download failed: {err}"));
+        }
+    });
+}
+
 fn render_message_stream(state: WorkspaceState) -> View {
     let messages = state.messages.0.get();
     if messages.is_empty() {
@@ -1161,18 +1189,13 @@ fn render_message_stream(state: WorkspaceState) -> View {
                     .attachments
                     .iter()
                     .map(|att| {
-                        let href = format!("/api/v1/artifacts/{}", att.artifact_id);
                         let label = format!("{} ({})", att.filename, format_bytes(att.size_bytes));
-                        view! {
-                            <a
-                                class="ember-attachment-link"
-                                href=href
-                                target="_blank"
-                                rel="noopener noreferrer"
-                            >
-                                {label}
-                            </a>
-                        }
+                        render_attachment_button(
+                            state,
+                            att.artifact_id.clone(),
+                            att.filename.clone(),
+                            label,
+                        )
                     })
                     .collect();
                 view! { <div class="ember-attachments">{links}</div> }
@@ -1443,13 +1466,8 @@ fn render_single_task_card(state: WorkspaceState, task: Task) -> View {
             .artifact_ids
             .iter()
             .map(|aid| {
-                let href = format!("/api/v1/artifacts/{aid}");
                 let label = format!("Artifact {aid}");
-                view! {
-                    <a class="ember-attachment-link" href=href target="_blank" rel="noopener noreferrer">
-                        {label}
-                    </a>
-                }
+                render_attachment_button(state, aid.clone(), label.clone(), label)
             })
             .collect();
         view! { <div class="ember-attachments">{links}</div> }
