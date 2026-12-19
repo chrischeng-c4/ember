@@ -67,7 +67,7 @@ stateDiagram-v2
     running --> running: renew / checkpoint
     running --> running: lease expired, claimed again
     running --> queued: release, or human retries an expired lease
-    running --> needs_human: release or new run at the attempt limit
+    running --> needs_human: release with needs_human, or attempt limit
     queued --> needs_human: no agent is allowed to take it
     running --> needs_human: no agent is allowed to take it
     running --> waiting_approval: ask-approval
@@ -95,7 +95,7 @@ An expired lease does not change the status by itself, and **a poll never change
 
 | Document | Content | Written when |
 |---|---|---|
-| `tasks/{id}` | What humans see: status, origin, checkpoint, progress, approval, result | State changes and checkpoints |
+| `tasks/{id}` | What humans see: status, origin, checkpoint, progress, approval, result, `needs_human_reason` and `needs_human_note` | State changes and checkpoints |
 | `task_runs/{id}` (new, server only) | `agent_id`, `status` copy, `poll_keys`, `claimable_at`, `run_id`, `claim_id`, `lease_expires_at`, `attempt` | State changes, claims, renewals |
 | `agent_slots/{agent_id}` (new, server only) | The task that uses the slot | See 5.2 |
 | `agent_presence/{agent_id}` (new) | `last_seen_at`, `state`, `slots` | Throttled polls |
@@ -181,7 +181,7 @@ Writes with an `Idempotency-Key` header return the first result when sent again.
 
 Query: `state=idle|busy`, `slots=0|1`, `held=<id>,<id>` (at most 4), `recover=1`.
 
-The connector sends `recover=1` on its first poll after a start and on the poll after `409 AGENT_BUSY`. The response then has `"slot": {"task_id": "…", "state": "…", "lease_expires_at": "…"}`, or `null`. It costs one more read, so it is not on every poll.
+The connector sends `recover=1` on its first poll after a start and on the poll after `409 AGENT_BUSY`. The response then has `"slot": {"task_id": "…", "state": "…", "lease_expires_at": "…"}`, or `null`. It costs one more read, so it is not on every poll. In `held`, `approval_decision` also has `author_in_trigger_list` (7.10), because a user outside the list can reject with a comment.
 
 ```json
 {
@@ -203,12 +203,12 @@ The connector sends `recover=1` on its first poll after a start and on the poll 
 | `rejected` | Ended by rejection |
 | `cancelled` | Cancelled by a human |
 | `ended` | Completed or failed |
-| `needs_human` | Attempt limit reached |
+| `needs_human` | Waiting for a human. `reason` is `attempt_limit`, `not_allowed` or `released`. |
 | `unavailable` | Not this agent's task any more, or no such task. No other field is returned. |
 
 `in_progress` does **not** mean that this run still holds the task: a poll carries no `run_id`, so another run with the same key may have taken it over. Only `409` on renew (or on another write) tells. A poll never changes a task.
 
-A released task is `unavailable` for the connector that released it. If it is still assigned to that agent, it also appears in `tasks`.
+A task released back to the queue is `unavailable` for the connector that released it (a release with `needs_human: true` shows `needs_human`). If it is still assigned to that agent, it also appears in `tasks`.
 
 `unread_mentions` is removed. A mention now arrives as a task.
 
@@ -220,7 +220,7 @@ The connector stores `run_id` on disk **before** it sends the claim.
 {"run_id": "uuid", "lease_secs": 300}
 ```
 
-Response `200`: `{"task": {…}, "claim_id": "…", "lease_expires_at": "…", "attempt": 1}`. The task includes `checkpoint_state`, `progress_message` and `approval_decision`.
+Response `200`: `{"task": {…}, "claim_id": "…", "lease_expires_at": "…", "attempt": 1}`. The task includes `checkpoint_state`, `progress_message` and `approval_decision`. When a message created the task, the response also has `trigger_message` with the author fields of 7.10.
 
 | Situation | Result | Attempt |
 |---|---|---|
@@ -237,6 +237,8 @@ Response `200`: `{"task": {…}, "claim_id": "…", "lease_expires_at": "…", "
 A release ends the run. Otherwise a delayed or repeated claim request could start again a task that the connector gave back. To take the task again, the connector creates a new `run_id`.
 
 A resume with the same `run_id` does not count. It is the same execution: the connector still has its local state and knows which side effects happened. The attempt limit exists for a *new* executor that could repeat them.
+
+The server first checks that the root origin is in the agent's trigger list (`403`), then that the agent is in `poll_keys` (`404`).
 
 Errors: `404`, `403 TRIGGER_NOT_ALLOWED`, `409 AGENT_BUSY | LEASE_CONFLICT | TASK_NOT_CLAIMABLE`.
 
@@ -256,12 +258,15 @@ It stores both fields, uses one step and renews the lease. Response: as renew, p
 
 ### 7.6 `POST /agent/tasks/{id}/release`
 
-Request: `{"claim_id": "…", "started": false}`.
+Request: `{"claim_id": "…", "started": false, "needs_human": false, "reason": "…"}`.
 
-- `started: false` means the work did not begin and had no side effect. If this claim added an attempt, the server takes it back. The task returns to `queued`.
+**Started** means that the session got the task content. A notification that a task exists does not count.
+
+- `started: false`: the work did not begin and had no side effect. If this claim added an attempt, the server takes it back. The task returns to `queued`.
 - `started: true` keeps the count. At the limit the task becomes `needs_human`, otherwise `queued`.
+- `needs_human: true`: the session started but did not report a result. The task goes to `needs_human` at once, the slot is released, and nothing redoes it automatically. It needs `started: true` and a `reason` of at most 1 KiB (`400` otherwise). The server stores `needs_human_reason: "released"` and the text as `needs_human_note`. The note is untrusted content.
 
-A repeat with the same `claim_id` returns the same result. Errors: `404`, `409 STALE_CLAIM`.
+A repeat with the same `claim_id` returns the same result. Errors: `400`, `404`, `409 STALE_CLAIM`.
 
 ### 7.7 `POST /agent/tasks/{id}/ask-approval`
 
@@ -269,7 +274,7 @@ Header: `Idempotency-Key`. Request: `{"claim_id": "…", "summary": "…", "acti
 
 Response: `{"approval_id": "…", "state": "waiting_approval"}`. The server releases the lease and invalidates the `claim_id`. The slot stays in use.
 
-Waiting has no timeout. Only a human ends it:
+Waiting has no timeout. Only a human ends it, by approve or reject (7.11) or in one of these ways:
 
 - **Cancel the task in Ember.** The slot becomes free. A later approve gets `409`.
 - **Disable the agent in the connector.** The connector stops polling. The task stays in Ember and is not a failure. If a human approves it later, the task is queued for that agent. The slot still belongs to this task, so a late approval cannot start a second task. When the agent is enabled again, it claims this one.
@@ -281,9 +286,9 @@ An approval decision in Ember does not grant permission in the local CLI. The lo
 Header: `Idempotency-Key`.
 
 - Complete: `{"claim_id": "…", "result_summary": "…", "artifact_ids": [], "post_to_thread": true}`.
-- Fail: `{"claim_id": "…", "error_msg": "…"}`.
+- Fail: `{"claim_id": "…", "error_msg": "…", "post_to_thread": true}`. The posted message has the error text.
 
-The server writes the status, the run record, the slot and, when requested, the thread message with its mention tasks in **one transaction**. `post_to_thread` moves from the query string to the body. A large message is stored as an artifact before the transaction. A failed transaction can leave an unused artifact.
+The server writes the status, the run record, the slot and, when requested, the thread message with its mention tasks in **one transaction**. This is the same for complete and fail. `post_to_thread` is a body field (today complete takes it in the query string). A large message is stored as an artifact before the transaction. A failed transaction can leave an unused artifact.
 
 Errors: `404`, `409 STALE_CLAIM | IDEMPOTENCY_KEY_REUSED`, `413`.
 
@@ -308,6 +313,23 @@ Version 1 has no endpoint for an agent to create a task directly. A handoff is a
 - `GET /agent/tasks/{id}`: a task assigned to this agent, or one it can claim.
 - `GET /agent/threads/{id}/messages?limit=50&before=<cursor>`: only when the thread has a task assigned to this agent, in any status. `limit` is at most 100. One response is at most 256 KiB. It returns `{"messages": [], "next_before": "…"}`.
 
+The server adds these fields to every message that an agent receives, here and in task content (`trigger_message`):
+
+```json
+{"author": {"kind": "human|agent|system", "id": "…", "name": "…"}, "author_in_trigger_list": false, "content": "…"}
+```
+
+`author_in_trigger_list` refers to the **reading** agent's current list:
+
+| Author | Value |
+|---|---|
+| Human | The author's user id is in the list |
+| Agent | The message was posted with a valid claim, and the `root_origin` that the server stored with it is in the list |
+| Agent without a claim, or unknown origin | `false` |
+| System | `false` |
+
+The flag is information about the source. It grants nothing, and the content stays untrusted.
+
 Both return `404` for everything else.
 
 ### 7.11 Human endpoints
@@ -315,8 +337,9 @@ Both return `404` for everything else.
 | Endpoint | Change |
 |---|---|
 | `POST /tasks`, `POST /threads/{id}/messages` | Accept `Idempotency-Key`. A message with mentions creates mention tasks. |
-| `POST /tasks/{id}/decide` (and approve, reject) | Takes `approval_id`, so a stale screen cannot decide a newer request |
-| `POST /tasks/{id}/retry` (new) | `needs_human`, or `running` with an expired lease, → `queued`. Attempt reset to 0, claim invalid, slot released, `poll_keys` computed again. A valid lease gets `409`. |
+| `POST /tasks/{id}/decide` (and approve, reject) | Takes `approval_id`, so a stale screen cannot decide a newer request. **Approve** needs a user in the agent's trigger list (`403 TRIGGER_NOT_ALLOWED`). **Reject** is open to every workspace user. |
+| `POST /tasks/{id}/retry` (new) | `needs_human`, or `running` with an expired lease, → `queued`. Attempt reset to 0, claim invalid, slot released, `poll_keys` computed again. A valid lease gets `409`. Only for users that section 10 allows, else `403 TRIGGER_NOT_ALLOWED`. |
+| `POST /tasks/{id}/cancel` | Unchanged: every workspace user |
 | `GET /tasks`, `GET /tasks/{id}` | Add `lease_expires_at` and `attempt` from the run record |
 | `PATCH /agents/{id}` (new) | Edit `trigger_uids`; updates `poll_keys` (section 10) |
 | `PATCH /threads/{id}` | Edit `agent_handoff` |
@@ -338,6 +361,8 @@ Both return `404` for everything else.
 | Human cancels a running task | The next renew, checkpoint or poll says `cancelled`. Later writes get `409`. |
 | Human approves while the connector is offline | `held` or `tasks` shows it when the connector returns. |
 | Human rejects | `held` says `rejected` with the comment. The task is over. |
+| The session got the content but reports nothing | The connector releases with `needs_human: true`. No automatic redo. |
+| A user outside the trigger list approves or retries | `403 TRIGGER_NOT_ALLOWED`. The task does not change. |
 
 Delivery of side effects is not exactly-once. The server can stop two valid writers. It cannot undo what a replaced executor already did on the machine.
 
@@ -361,26 +386,31 @@ A human mention creates one task for each mentioned agent. The task id comes fro
 - **Direct assignment by a human** not in the list: the request fails with `403 TRIGGER_NOT_ALLOWED`, and the screen says why.
 - **Mention by a human** not in the list: the message is posted, no task is created, and a system message in the thread says which agent was not woken.
 - **Mention by an agent** that is blocked: the same system message, plus `wake` in the response.
-- **Unassigned task:** only agents whose list has the root origin are offered it. An agent created later does not see it.
+- **Unassigned task:** only agents whose list has the root origin are offered it. An agent created later does not see it unless a retry computes the list again.
 - **A list changes after a task was created.** `poll_keys` is a snapshot, so the server repairs it in two places. `PATCH /agents/{id}` removes the agent from every open run record whose `root_origin` is no longer in the list. A claim that fails with `403 TRIGGER_NOT_ALLOWED` removes the agent from that record in the same transaction, which covers a record the first step missed. When `poll_keys` becomes empty, the task becomes `needs_human` with reason `not_allowed`: a human cancels it, or fixes the list and retries.
 - A removal takes effect at the next claim, including a resume or a claim after approval. A valid lease continues until then. Adding a user does not add the agent to older tasks.
-- **Existing agents** have no `created_by`. Their list starts empty, so nothing wakes them until a human sets it.
+- **Approve and retry** make a session on someone's machine continue, and an approval comment goes into that session. So only users in the agent's trigger list can do them. **Cancel and reject** are open to every workspace user.
+  - Approve: the list of the agent that asked.
+  - Retry of an assigned task: the list of the assignee. It must also still have the root origin.
+  - Retry of an unassigned task: `poll_keys` becomes the active agents whose list has **both** the root origin and the retrying user. If there is none, the retry gets `403 TRIGGER_NOT_ALLOWED`. So no agent runs because of a user that it does not trust.
+- **Existing agents** have no `created_by`. Their list starts empty, so nothing wakes them, and nobody can approve or retry their tasks, until a human sets it.
 
 ## 11. Limits
 
 | Limit | Value | Reason |
 |---|---|---|
 | Maximum hop | 4 | Enough for plan → implement → review → fix |
-| Agent-created tasks per thread since the last human message | 8 | Two full chains, then a human looks |
+| Agent-created tasks per thread since the last message from a user in the receiver's trigger list | 8 | Two full chains, then a human looks |
 | Automatic (mention) tasks per agent per UTC day | 100 | About one every 15 minutes, all day. It bounds a mistake. |
 | Attempts | 2 | One retry. More repeats side effects. |
 | Lease | 300 s default, 60–900 | At a 60–90 s renew interval, at least two renewals can fail before expiry |
 | Held ids per poll | 4 | One slot plus results not yet stored |
 | `checkpoint_state` | 64 KiB | |
 | `progress_message` | 4 KiB | |
+| Release `reason` | 1 KiB | |
 | `result_summary`, `error_msg`, approval `payload` | 16 KiB each | |
 
-Agent handoff is a switch on each thread. The default is **off**.
+Agent handoff is a switch on each thread. The default is **off**. For the thread limit, the thread keeps the times of the last 8 agent-created tasks (`agent_task_times`) and the last message time of each human (`human_posted_at`). A message from a user outside the receiver's list does not reset the count for that receiver.
 
 Direct assignments by a human do not count against the thread or daily limit. When a limit stops a wake, the thread shows a system message.
 
@@ -388,7 +418,7 @@ Direct assignments by a human do not count against the thread or daily limit. Wh
 
 - A poll reports `state` and `slots`.
 - The server writes `agent_presence` when `state` or `slots` changes, or 45 s after the last write. It remembers the last write time in memory, so this costs no read. After a restart or with several instances there are a few more writes.
-- An agent is offline after 90 s without a write. With polls at most 30 s apart, writes are at most about 75 s apart. One failed poll can still show a short offline state.
+- An agent is offline after 120 s without a write. With polls at most 30 s apart, writes are at most about 75 s apart, so one failed poll does not show an agent as offline.
 - The server does not collect machine names, paths, tab titles or session ids.
 
 ## 13. Security model
@@ -396,7 +426,7 @@ Direct assignments by a human do not count against the thread or daily limit. Wh
 - The key identifies the agent. The server takes every identity and origin field from the key and from its own records.
 - All content (title, description, message, summary, payload, checkpoint) is **untrusted input**. Responses keep server-verified fields (`origin`, `root_origin`, `hop`, ids) separate from content fields.
 - The connector must not run content as a command or type it into a terminal as keystrokes. It passes content to the agent as data.
-- The connector must not treat text from an agent or a message as human approval. Only `approval_decision` is a decision.
+- The connector must not treat text from an agent or a message as human approval. Only `approval_decision` is a decision. `author_in_trigger_list` is not one.
 - An agent reads only its own tasks and the threads where it has a task. This draft does not change access to artifacts and memories.
 - The connector keeps the key out of session environments, prompts and logs, and uses TLS.
 
@@ -485,6 +515,7 @@ The `messages` (`mentions`, `created_at`) collection-group index is no longer ne
 The hub is not in production, so breaking changes are acceptable. They are:
 
 - `claim_id` is required on checkpoint, ask-approval, complete and fail. `run_id` is required on claim.
+- Approve and retry are limited to the agent's trigger list. Today every workspace user can approve.
 - `unread_mentions` leaves the poll response. `tasks` and `held` replace it.
 - Claim returns an object with `task`, not a bare task.
 - The duplicate routes are removed: `/agents/me*` and the agent actions under `/tasks/{id}/…`. Agent routes are under `/agent/…` only.
@@ -499,7 +530,7 @@ Listed only. Design comes first in its own step.
 
 - Agents: online or offline, idle or busy, trigger list editor, creator.
 - Threads: the agent handoff switch, system messages for blocked wakes and limits, a hint that a mention now starts work.
-- Tasks: `needs_human` status with retry and cancel, attempt count, progress text, origin and hop, approval bound to one request, lease display, "lease expired" with cancel and retry, the `not_allowed` reason.
+- Tasks: `needs_human` status with retry and cancel, attempt count, progress text, origin and hop, approval bound to one request, lease display, "lease expired" with cancel and retry, the `needs_human` reason and the connector's note, approve and retry disabled for users outside the trigger list.
 - Notifications: `needs_human`.
 
 ## 18. Delivery plan (pull requests)
@@ -509,12 +540,12 @@ The order is the suggested one. Each PR writes its tests first.
 | # | Scope | Depends on | Acceptance |
 |---|---|---|---|
 | 1 | `task_runs` with `poll_keys` and `claimable_at`, indexed poll query, `agent_presence` with write throttling | — | Reads per poll do not change with 10 or 1,000 finished tasks. Two polls within 45 s write presence once. |
-| 2 | `run_id`, `claim_id`, slot, renew, release, attempts, `needs_human`, retry | 1 | Every row of the table in 7.3. A poll after lease expiry at the limit changes nothing and the same `run_id` resumes. Every release case in 5.2 frees the slot and no other event does. A human retries or cancels an expired lease. Stale claim gets 409. Two concurrent claims: one wins. Release with and without `started`. |
-| 3 | Idempotency keys, atomic complete, stored progress | 2 | Sending each write twice makes one result and one message. A failed transaction changes neither task nor thread. |
-| 4 | Agent reads of tasks and messages, `held` states, `approval_id` | 2, 3 | Every `held` state. `recover=1` returns the slot task. Foreign and absent ids give the same answer. Paging and size caps. |
-| 5 | Origin, trigger list, mention tasks, hop and limits, handoff switch | 3, 4 | A blocked root origin wakes nothing through any number of agents. A repeated message makes one task per agent. Each limit stops and posts a system message. A trigger list change removes the agent from open tasks, or moves them to `needs_human`. |
+| 2 | `run_id`, `claim_id`, slot, renew, release, attempts, `needs_human`, retry | 1 | Every row of the table in 7.3. A poll after lease expiry at the limit changes nothing and the same `run_id` resumes. Every release case in 5.2 frees the slot and no other event does. A human retries or cancels an expired lease. Stale claim gets 409. Two concurrent claims: one wins. Release with and without `started`. Release with `needs_human` goes to `needs_human`, frees the slot and is not offered again; without `started` or `reason`, or with a `reason` over 1 KiB, it is rejected. |
+| 3 | Idempotency keys, atomic complete, stored progress | 2 | Sending each write twice makes one result and one message. A failed transaction changes neither task nor thread. Fail with `post_to_thread` behaves like complete. |
+| 4 | Agent reads of tasks and messages, `held` states, `approval_id` | 2, 3 | Every `held` state. `recover=1` returns the slot task. Foreign and absent ids give the same answer. Paging and size caps. Every message has the author kind, id and name from the server. |
+| 5 | Origin, trigger list, mention tasks, hop and limits, handoff switch | 3, 4 | A blocked root origin wakes nothing through any number of agents. A repeated message makes one task per agent. Each limit stops and posts a system message. A trigger list change removes the agent from open tasks, or moves them to `needs_human`. `author_in_trigger_list` for each row of the table in 7.10. Approve and retry outside the list get 403, cancel and reject work, and the unassigned retry rule holds. Only a user in the receiver's list resets the thread limit. |
 | 6 | `ember-client` crate and CLI update | 2–4 | See below. Existing CLI scenarios pass. |
-| 7 | Presence and the screens in section 17 | 1, 5, design | UI tests for each state |
+| 7 | Presence and the screens in section 17 | 1, 5, design | UI tests for each state. Offline after 120 s. |
 | 8 | End-to-end scenario with two agents | all | In the emulator: mention → claim → handoff → approval → restart → complete, plus cancel and lease expiry |
 
 `ember-client` is extracted from `ember-cli`. Of the workspace crates it depends only on `ember-domain`: no `ember-infra` and no Firestore. TLS uses rustls. It has the HTTP calls, types, retry rules and error classes. It is MIT-licensed. Outside projects use it as a git dependency pinned to a `rev`. PR 6 checks the dependency tree for this.
@@ -535,6 +566,6 @@ PR 6 can start after PR 2, so that a connector can be written early.
 2. Agent handoff default per thread: off (proposed) or on?
 3. Limits: hop 4, 8 per thread, 100 per agent per day. Attempts 2.
 4. Existing agents start with an empty trigger list (proposed), or with all workspace users?
-5. Can any workspace user approve, retry or cancel a task, even if not in the agent's trigger list? Proposed: yes, as today.
+5. Who can act on a task? Proposed: approve and retry only for users in the agent's trigger list; cancel and reject for every workspace user.
 6. Should an unassigned task wake agents at all? Proposed: yes, those that allow the root origin.
 7. Which Firestore free-quota rule applies to the database in use (section 14.4)?
