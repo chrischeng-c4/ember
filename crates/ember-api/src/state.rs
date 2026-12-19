@@ -14,7 +14,8 @@ pub struct AppState {
     pub config: EmberRuntimeConfig,
     pub repo: Arc<dyn Repository>,
     pub artifacts: Arc<dyn ArtifactStore>,
-    pub push: Arc<dyn PushNotifier>,
+    // Private, so that every push goes through `notify_best_effort`.
+    push: Arc<dyn PushNotifier>,
     pub human_auth: HumanAuth,
     pub agent_auth: AgentAuth,
     pub client_config: ClientConfig,
@@ -57,12 +58,30 @@ impl AppState {
         uids
     }
 
+    /// Whether `uid` may receive push notifications. This follows the sign-in rule: only
+    /// allowlisted users, except that emulator mode with an empty allowlist permits everyone.
+    fn may_receive_push(&self, uid: &str) -> bool {
+        if self.config.allowed_uids.is_empty() {
+            return self.config.firebase_auth_emulator_host.is_some();
+        }
+        self.config
+            .allowed_uids
+            .iter()
+            .any(|allowed| allowed == uid)
+    }
+
     /// Sends a push notification best-effort, logging a warning on failure.
+    /// Recipients who may not sign in are dropped here.
     pub async fn notify_best_effort(&self, uids: &[String], event: PushEvent) {
+        let uids: Vec<String> = uids
+            .iter()
+            .filter(|uid| self.may_receive_push(uid))
+            .cloned()
+            .collect();
         if uids.is_empty() {
             return;
         }
-        if let Err(err) = self.push.notify_users(uids, event).await {
+        if let Err(err) = self.push.notify_users(&uids, event).await {
             warn!(%err, "failed to deliver push notification");
         }
     }
