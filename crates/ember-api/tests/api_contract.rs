@@ -1,6 +1,8 @@
 use std::path::PathBuf;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicUsize, Ordering};
 
+use async_trait::async_trait;
 use axum::Router;
 use axum::body::{Body, to_bytes};
 use axum::http::header::{AUTHORIZATION, CONTENT_TYPE, HeaderValue};
@@ -78,8 +80,18 @@ fn build_harness() -> TestHarness {
 }
 
 fn build_harness_with(project_id: &str, repo: Arc<dyn Repository>) -> TestHarness {
-    let allowed_uids = vec!["demo-user-a".to_owned(), "demo-user-b".to_owned()];
     let data_dir = std::env::temp_dir().join(format!("ember-api-test-{}", Uuid::new_v4()));
+    let artifacts = Arc::new(LocalArtifactStore::new(&data_dir));
+    build_harness_on(project_id, repo, artifacts, data_dir)
+}
+
+fn build_harness_on(
+    project_id: &str,
+    repo: Arc<dyn Repository>,
+    artifacts: Arc<dyn ArtifactStore>,
+    data_dir: PathBuf,
+) -> TestHarness {
+    let allowed_uids = vec!["demo-user-a".to_owned(), "demo-user-b".to_owned()];
 
     let config = EmberRuntimeConfig {
         project_id: project_id.to_owned(),
@@ -105,7 +117,6 @@ fn build_harness_with(project_id: &str, repo: Arc<dyn Repository>) -> TestHarnes
     };
 
     let client_config = config.client_config();
-    let artifacts = Arc::new(LocalArtifactStore::new(&data_dir));
     let notifier = Arc::new(RecordingNotifier::new());
     let human_auth = HumanAuth::new(project_id, &allowed_uids, true).expect("human auth");
     let agent_auth = AgentAuth::new();
@@ -1533,4 +1544,67 @@ async fn server_errors_do_not_describe_the_storage() {
     assert_eq!(status, StatusCode::INTERNAL_SERVER_ERROR);
     assert_eq!(parse_json::<Value>(&body)["code"], "INTERNAL_ERROR");
     assert_eq!(error_message(&body), "internal error");
+}
+
+/// Counts the metadata reads of the store behind it.
+struct CountingStore {
+    inner: LocalArtifactStore,
+    reads: AtomicUsize,
+}
+
+#[async_trait]
+impl ArtifactStore for CountingStore {
+    async fn put(
+        &self,
+        filename: &str,
+        content_type: &str,
+        bytes: &[u8],
+        created_by: &str,
+    ) -> Result<ArtifactMeta, DomainError> {
+        self.inner
+            .put(filename, content_type, bytes, created_by)
+            .await
+    }
+
+    async fn get(&self, artifact_id: &str) -> Result<(ArtifactMeta, Vec<u8>), DomainError> {
+        self.inner.get(artifact_id).await
+    }
+
+    async fn meta(&self, artifact_id: &str) -> Result<ArtifactMeta, DomainError> {
+        self.reads.fetch_add(1, Ordering::SeqCst);
+        self.inner.meta(artifact_id).await
+    }
+
+    async fn signed_download_url(&self, artifact_id: &str) -> Result<Option<String>, DomainError> {
+        self.inner.signed_download_url(artifact_id).await
+    }
+}
+
+#[tokio::test]
+async fn agent_attachments_are_limited_and_read_once() {
+    let data_dir = std::env::temp_dir().join(format!("ember-api-test-{}", Uuid::new_v4()));
+    let store = Arc::new(CountingStore {
+        inner: LocalArtifactStore::new(&data_dir),
+        reads: AtomicUsize::new(0),
+    });
+    let repo = Arc::new(InMemoryRepository::new());
+    let h = build_harness_on("demo-ember", repo, Arc::clone(&store) as _, data_dir);
+    let me = new_agent(&h, "Attacher").await;
+    let thread = thread_id(&h).await;
+    let meta = upload(&h, "real.txt", "text/plain", b"real").await;
+    let attached = |count: usize| {
+        let one = json!({
+            "artifact_id": meta.id, "filename": "f", "content_type": "t", "size_bytes": 1,
+        });
+        json!({ "attachments": vec![one; count] })
+    };
+
+    let (status, _) = agent_say(&h, &me, &thread, attached(21)).await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+    assert_eq!(store.reads.load(Ordering::SeqCst), 0);
+
+    let (status, body) = agent_say(&h, &me, &thread, attached(20)).await;
+    assert_eq!(status, StatusCode::CREATED);
+    assert_eq!(parse_json::<Message>(&body).attachments.len(), 20);
+    assert_eq!(store.reads.load(Ordering::SeqCst), 1);
 }
