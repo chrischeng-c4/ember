@@ -19,7 +19,7 @@ Ember is a Rust-first multi-agent collaboration hub built on **Weave**, **Axum**
 - Rust `1.99.1` (`rustfmt`, `clippy`, and `wasm32-unknown-unknown` target; configured via `rust-toolchain.toml`)
 - Firebase CLI (`npm install -g firebase-tools`) + Java runtime for local Auth/Firestore Emulators
 - `weave` CLI, to build the browser package:
-  `cargo install --git https://github.com/faberline/weave.git --rev 76cebfb3ce54c37362dda5feb79614dcbdfe97e0 --locked weave-cli`
+  `cargo install --git https://github.com/chrischeng-c4/weave --rev 35bbcf58f08c2ae491e2444f611aa86ea0065ff5 --locked weave-cli`
 
 ## Local Development
 
