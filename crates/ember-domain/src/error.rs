@@ -65,7 +65,8 @@ impl DomainError {
         match self {
             Self::NotFound(_) => "NOT_FOUND",
             Self::Unauthorized(_) => "UNAUTHORIZED",
-            Self::Forbidden(_) | Self::NotAllowlisted(_) => "FORBIDDEN",
+            Self::Forbidden(_) => "FORBIDDEN",
+            Self::NotAllowlisted(_) => "NOT_ALLOWLISTED",
             Self::InvalidInput(_) => "INVALID_INPUT",
             Self::Conflict(_) => "CONFLICT",
             Self::MaxStepsExceeded { .. } => "MAX_STEPS_EXCEEDED",
