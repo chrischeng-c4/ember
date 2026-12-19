@@ -82,6 +82,39 @@ fn mark_thread_read(state: WorkspaceState, thread_id: String) {
     });
 }
 
+fn select_thread(state: WorkspaceState, thread_id: String) {
+    state.selected_thread_id.1.set(Some(thread_id));
+}
+
+fn draft_text(state: WorkspaceState, _thread_id: &str) -> String {
+    state.composer_text.0.get_untracked()
+}
+
+fn set_draft_text(state: WorkspaceState, _thread_id: &str, text: String) {
+    state.composer_text.1.set(text);
+}
+
+fn set_sending(state: WorkspaceState, _thread_id: &str, sending: bool) {
+    state.sending.1.set(sending);
+}
+
+/// What a post that succeeded leaves of the draft.
+fn apply_sent(state: WorkspaceState, thread_id: &str, raw: &str, sent_keys: &[u64]) {
+    let current = draft_text(state, thread_id);
+    let rest = composer::text_after_send(&current, raw);
+    let end = rest.encode_utf16().count();
+    bridge::set_textarea(COMPOSER_ID, &rest, end);
+    state.composer_caret.1.set(end);
+    set_draft_text(state, thread_id, rest);
+    for key in sent_keys {
+        bridge::drop_file(*key);
+    }
+    state
+        .staged
+        .1
+        .update(|list| list.retain(|s| !sent_keys.contains(&s.key)));
+}
+
 fn open_thread(state: WorkspaceState, thread_id: String) {
     state.selected_thread_id.1.set(Some(thread_id.clone()));
     state.conversation_open.1.set(true);
@@ -695,6 +728,7 @@ fn stage_picked_files(state: WorkspaceState) {
     for file in picked {
         let item = Staged {
             key: file.key,
+            thread_id: String::new(),
             name: file.name,
             size_bytes: file.size_bytes,
             status: composer::initial_status(file.size_bytes),
@@ -945,28 +979,16 @@ fn send_message(state: WorkspaceState, thread_id: String) {
         task_id: None,
         dispatch_task,
     };
-    state.sending.1.set(true);
+    set_sending(state, &thread_id, true);
     bridge::focus(COMPOSER_ID);
 
     bridge::spawn_local(async move {
         let path = format!("/api/v1/threads/{thread_id}/messages");
         let reply = bridge::api_post::<_, Message>(&path, &req).await;
-        state.sending.1.set(false);
+        set_sending(state, &thread_id, false);
         match reply {
             Ok(_) => {
-                let current = state.composer_text.0.get_untracked();
-                let rest = composer::text_after_send(&current, &raw);
-                let end = rest.encode_utf16().count();
-                bridge::set_textarea(COMPOSER_ID, &rest, end);
-                state.composer_caret.1.set(end);
-                state.composer_text.1.set(rest);
-                for key in &sent_keys {
-                    bridge::drop_file(*key);
-                }
-                state
-                    .staged
-                    .1
-                    .update(|list| list.retain(|s| !sent_keys.contains(&s.key)));
+                apply_sent(state, &thread_id, &raw, &sent_keys);
                 load_messages(state, thread_id);
                 load_threads(state);
                 if req.dispatch_task.is_some() {
@@ -1061,6 +1083,7 @@ mod tests {
     fn staged(key: u64, name: &str, status: UploadStatus) -> Staged {
         Staged {
             key,
+            thread_id: "t1".into(),
             name: name.into(),
             size_bytes: 2048,
             status,
@@ -1152,7 +1175,8 @@ mod tests {
             agent("gone", AgentStatus::Revoked),
             agent("beta", AgentStatus::Active),
         ]);
-        state.composer_text.1.set("@".into());
+        select_thread(state, "t1".into());
+        set_draft_text(state, "t1", "@".into());
         state.composer_caret.1.set(1);
         state.mention_index.1.set(1);
         let out = html(render_mention_list(state));
@@ -1197,7 +1221,7 @@ mod tests {
         );
         assert!(waiting.contains("aria-disabled=\"true\""), "{waiting}");
 
-        state.sending.1.set(true);
+        set_sending(state, "t1", true);
         let busy = html(render_send_row(state, "t1".into()));
         assert!(busy.contains("Sending"), "{busy}");
         assert!(busy.contains("Posting message..."), "{busy}");
@@ -1235,5 +1259,76 @@ mod tests {
             state.error_banner.0.get_untracked().as_deref(),
             Some("Message cannot be empty.")
         );
+    }
+
+    fn typed_and_picked(state: WorkspaceState) {
+        select_thread(state, "t1".into());
+        set_draft_text(state, "t1", "for one".into());
+        state
+            .staged
+            .1
+            .set(vec![staged(1, "one.bin", UploadStatus::Uploading(10))]);
+    }
+
+    #[test]
+    fn each_thread_keeps_its_own_text_and_files() {
+        let state = signed_in();
+        typed_and_picked(state);
+        select_thread(state, "t2".into());
+        assert_eq!(draft_text(state, "t2"), "");
+        assert!(!html(render_staged(state)).contains("one.bin"));
+        assert!(!html(render_composer(state)).contains("for one"));
+        send_message(state, "t2".into());
+        assert_eq!(
+            state.error_banner.0.get_untracked().as_deref(),
+            Some("Message cannot be empty.")
+        );
+
+        // The upload finishes while the other thread is open.
+        set_status(state, 1, UploadStatus::Failed("network".into()));
+        select_thread(state, "t1".into());
+        assert_eq!(draft_text(state, "t1"), "for one");
+        let out = html(render_staged(state));
+        assert!(out.contains("one.bin") && out.contains("network"), "{out}");
+    }
+
+    #[test]
+    fn a_send_only_touches_the_draft_it_came_from() {
+        let state = signed_in();
+        typed_and_picked(state);
+        set_sending(state, "t1", true);
+        select_thread(state, "t2".into());
+        assert!(!html(render_send_row(state, "t2".into())).contains("Sending"));
+        set_draft_text(state, "t2", "for two".into());
+
+        apply_sent(state, "t1", "for one", &[1]);
+        assert_eq!(draft_text(state, "t2"), "for two");
+        assert_eq!(draft_text(state, "t1"), "");
+        assert!(state.staged.0.get_untracked().is_empty());
+    }
+
+    #[test]
+    fn switching_threads_resets_the_dispatch_options() {
+        let state = signed_in();
+        select_thread(state, "t1".into());
+        state.dispatch_as_task.1.set(true);
+        state.dispatch_max_steps.1.set("40".into());
+        state.dispatch_agent_id.1.set("id-alpha".into());
+        select_thread(state, "t2".into());
+        assert!(!state.dispatch_as_task.0.get_untracked());
+        assert_eq!(state.dispatch_max_steps.0.get_untracked(), "15");
+        assert_eq!(state.dispatch_agent_id.0.get_untracked(), "");
+    }
+
+    #[test]
+    fn signing_out_forgets_every_draft() {
+        let state = signed_in();
+        typed_and_picked(state);
+        select_thread(state, "t2".into());
+        set_draft_text(state, "t2", "for two".into());
+        reset_composer(state);
+        assert_eq!(draft_text(state, "t1"), "");
+        assert_eq!(draft_text(state, "t2"), "");
+        assert!(state.staged.0.get_untracked().is_empty());
     }
 }

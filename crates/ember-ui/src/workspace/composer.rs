@@ -11,6 +11,8 @@ pub(super) const MAX_UPLOAD_BYTES: u64 = 25 * 1024 * 1024;
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(super) struct Staged {
     pub(super) key: u64,
+    /// The thread whose draft holds the file.
+    pub(super) thread_id: String,
     pub(super) name: String,
     pub(super) size_bytes: u64,
     pub(super) status: UploadStatus,
@@ -220,6 +222,7 @@ mod tests {
     fn staged(status: UploadStatus) -> Staged {
         Staged {
             key: 1,
+            thread_id: "t1".into(),
             name: "報告.txt".into(),
             size_bytes: 3,
             status,
