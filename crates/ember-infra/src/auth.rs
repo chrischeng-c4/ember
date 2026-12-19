@@ -87,6 +87,11 @@ impl HumanAuth {
     }
 }
 
+/// The startup warning for this allowlist setup, if it needs one.
+fn allowlist_warning(_allowed_uids: &[String], _emulator: bool) -> Option<&'static str> {
+    None
+}
+
 /// Machine-to-machine agent API key verifier.
 #[derive(Debug, Clone, Default)]
 pub struct AgentAuth;
@@ -127,6 +132,9 @@ impl AgentAuth {
 
 #[cfg(test)]
 mod tests {
+    use aws_lc_rs::rand::SystemRandom;
+    use aws_lc_rs::rsa::{KeyPair, KeySize};
+    use aws_lc_rs::signature::{KeyPair as _, RSA_PKCS1_SHA256};
     use base64::Engine as _;
     use base64::engine::general_purpose::URL_SAFE_NO_PAD;
     use chrono::Utc;
@@ -219,6 +227,93 @@ mod tests {
             auth.verify_bearer(Some(&format!("Bearer {bob_tok}"))).await,
             Err(DomainError::Forbidden(_))
         ));
+    }
+
+    /// A production-mode verifier with a key made for this test, and a signer of its tokens.
+    fn signed_fixture(project_id: &str) -> (FirebaseAuth, impl Fn(&str) -> String) {
+        let key = KeyPair::generate(KeySize::Rsa2048).expect("generate RSA key");
+        let key_set = json!({ "keys": [{
+            "kty": "RSA",
+            "alg": "RS256",
+            "kid": "test-key",
+            "n": URL_SAFE_NO_PAD.encode(key.public_key().modulus().big_endian_without_leading_zero()),
+            "e": URL_SAFE_NO_PAD.encode(key.public_key().exponent().big_endian_without_leading_zero()),
+        }]})
+        .to_string();
+        let auth = FirebaseAuth::with_keys(project_id, &key_set).expect("key set");
+
+        let project_id = project_id.to_owned();
+        let sign = move |uid: &str| {
+            let now = Utc::now().timestamp() as u64;
+            let header = URL_SAFE_NO_PAD.encode(r#"{"alg":"RS256","kid":"test-key","typ":"JWT"}"#);
+            let payload = URL_SAFE_NO_PAD.encode(
+                json!({
+                    "iss": format!("https://securetoken.google.com/{project_id}"),
+                    "aud": project_id,
+                    "sub": uid,
+                    "iat": now,
+                    "auth_time": now,
+                    "exp": now + 3600,
+                })
+                .to_string(),
+            );
+            let message = format!("{header}.{payload}");
+            let mut signature = vec![0; key.public_modulus_len()];
+            key.sign(
+                &RSA_PKCS1_SHA256,
+                &SystemRandom::new(),
+                message.as_bytes(),
+                &mut signature,
+            )
+            .expect("sign token");
+            format!("Bearer {message}.{}", URL_SAFE_NO_PAD.encode(signature))
+        };
+        (auth, sign)
+    }
+
+    #[tokio::test]
+    async fn without_an_allowlist_a_valid_token_is_forbidden() {
+        let (auth, sign) = signed_fixture("ember-prod");
+        let auth = HumanAuth::with_allowlist(auth, &[], false);
+
+        let result = auth.verify_bearer(Some(&sign("uid-alice"))).await;
+        assert!(
+            matches!(result, Err(DomainError::Forbidden(_))),
+            "expected 403, got {result:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn with_an_allowlist_only_listed_uids_pass() {
+        let (auth, sign) = signed_fixture("ember-prod");
+        let auth = HumanAuth::with_allowlist(auth, &["uid-alice".into()], false);
+
+        let claims = auth
+            .verify_bearer(Some(&sign("uid-alice")))
+            .await
+            .expect("listed uid");
+        assert_eq!(claims.uid, "uid-alice");
+        assert!(matches!(
+            auth.verify_bearer(Some(&sign("uid-bob"))).await,
+            Err(DomainError::Forbidden(_))
+        ));
+    }
+
+    #[tokio::test]
+    async fn emulator_without_an_allowlist_accepts_any_user() {
+        let auth = HumanAuth::new("demo-ember", &[], true).unwrap();
+        let token = unsigned_emulator_jwt("demo-ember", "uid-anyone");
+        auth.verify_bearer(Some(&format!("Bearer {token}")))
+            .await
+            .expect("emulator mode needs no allowlist");
+    }
+
+    #[test]
+    fn startup_warns_only_when_nobody_can_sign_in() {
+        let warning = allowlist_warning(&[], false).expect("warning");
+        assert!(warning.contains("EMBER_ALLOWED_UIDS"), "unclear: {warning}");
+        assert!(allowlist_warning(&[], true).is_none());
+        assert!(allowlist_warning(&["uid-alice".into()], false).is_none());
     }
 
     #[tokio::test]

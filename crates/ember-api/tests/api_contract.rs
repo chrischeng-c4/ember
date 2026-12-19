@@ -183,6 +183,19 @@ async fn healthz_and_config_endpoints_work_under_v1_and_api_aliases() {
 }
 
 #[tokio::test]
+async fn public_config_does_not_list_allowed_users() {
+    let h = build_harness();
+
+    for path in ["/api/v1/config", "/api/config"] {
+        let (status, body) = send_json(&h.app, Method::GET, path, None, None).await;
+        assert_eq!(status, StatusCode::OK);
+        let body = String::from_utf8(body).expect("utf-8 body");
+        assert!(!body.contains("allowed_uids"), "{body}");
+        assert!(!body.contains("demo-user-a"), "{body}");
+    }
+}
+
+#[tokio::test]
 async fn human_auth_enforces_401_403_and_200() {
     let h = build_harness();
 

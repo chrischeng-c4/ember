@@ -436,4 +436,62 @@ mod tests {
         std::fs::remove_file(&path).unwrap();
         assert!(matches!(result, Err(DomainError::InvalidInput(_))));
     }
+
+    #[test]
+    fn missing_config_file_stops_startup() {
+        let path = std::env::temp_dir().join(format!("ember-none-{}.json", uuid::Uuid::new_v4()));
+        let err =
+            EmberRuntimeConfig::from_vars(vars(&[("EMBER_CONFIG_PATH", path.to_str().unwrap())]))
+                .err()
+                .expect("a configured file that does not exist must be an error");
+        assert!(
+            err.to_string().contains(path.to_str().unwrap()),
+            "unclear error: {err}"
+        );
+    }
+
+    #[test]
+    fn blank_allowlist_means_no_allowlist() {
+        for raw in ["", "   ", ",", " , ,"] {
+            let cfg = EmberRuntimeConfig::from_vars(vars(&[("EMBER_ALLOWED_UIDS", raw)]))
+                .expect("load config");
+            assert!(cfg.allowed_uids.is_empty(), "{raw:?}");
+        }
+
+        let path = config_file(r#"{"allowed_uids":["", "  ", " uid-a "]}"#);
+        let cfg =
+            EmberRuntimeConfig::from_vars(vars(&[("EMBER_CONFIG_PATH", path.to_str().unwrap())]))
+                .expect("load config");
+        std::fs::remove_file(&path).unwrap();
+        assert_eq!(cfg.allowed_uids, ["uid-a"]);
+    }
+
+    #[test]
+    fn blank_allowlist_variable_does_not_hide_the_next_source() {
+        let path = config_file(r#"{"allowed_uids":["uid-file"]}"#);
+        let file = path.to_str().unwrap();
+        let cfg = EmberRuntimeConfig::from_vars(vars(&[
+            ("EMBER_CONFIG_PATH", file),
+            ("EMBER_ALLOWED_UIDS", " , "),
+        ]))
+        .expect("load config");
+        assert_eq!(cfg.allowed_uids, ["uid-file"]);
+
+        let cfg = EmberRuntimeConfig::from_vars(vars(&[
+            ("EMBER_CONFIG_PATH", file),
+            ("EMBER_ALLOWED_UIDS", ","),
+            ("ALLOWED_USER_UIDS", "uid-legacy"),
+        ]))
+        .expect("load config");
+        std::fs::remove_file(&path).unwrap();
+        assert_eq!(cfg.allowed_uids, ["uid-legacy"]);
+    }
+
+    #[test]
+    fn client_config_does_not_carry_the_allowlist() {
+        let json =
+            serde_json::to_string(&in_memory_config("demo-ember", None).client_config()).unwrap();
+        assert!(!json.contains("allowed_uids"), "{json}");
+        assert!(!json.contains("uid-1"), "{json}");
+    }
 }
