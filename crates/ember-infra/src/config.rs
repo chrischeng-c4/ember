@@ -355,4 +355,46 @@ mod tests {
         assert_eq!(infra.client_config.firebase_project_id, "demo-ember");
         assert!(infra.repo.list_agents().await.unwrap().is_empty());
     }
+
+    fn in_memory_config(project_id: &str, auth_emulator_host: Option<&str>) -> EmberRuntimeConfig {
+        EmberRuntimeConfig {
+            project_id: project_id.into(),
+            region: "asia-east1".into(),
+            allowed_uids: vec!["uid-1".into()],
+            artifact_bucket: None,
+            local_data_dir: std::env::temp_dir().join("ember-cfg-test"),
+            config_path: None,
+            app_check_project_number: None,
+            app_check_site_key: None,
+            firestore_emulator_host: None,
+            firebase_auth_emulator_host: auth_emulator_host.map(Into::into),
+            port: 8080,
+            firebase_api_key: "key".into(),
+            firebase_auth_domain: format!("{project_id}.firebaseapp.com"),
+            firebase_storage_bucket: format!("{project_id}.appspot.com"),
+            firebase_messaging_sender_id: "123".into(),
+            firebase_app_id: "1:123:web:abc".into(),
+            vapid_key: None,
+            demo_users: Vec::new(),
+            use_in_memory_repo: true,
+        }
+    }
+
+    #[tokio::test]
+    async fn startup_fails_when_emulator_is_set_for_a_non_demo_project() {
+        let err = in_memory_config("ember-prod", Some("127.0.0.1:9099"))
+            .build_infra()
+            .await
+            .err()
+            .expect("startup must fail");
+        assert!(err.to_string().contains("demo-"), "unclear error: {err}");
+    }
+
+    #[tokio::test]
+    async fn startup_succeeds_for_a_non_demo_project_without_emulator() {
+        in_memory_config("ember-prod", None)
+            .build_infra()
+            .await
+            .expect("production project starts without the emulator");
+    }
 }

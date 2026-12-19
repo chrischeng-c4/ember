@@ -19,7 +19,7 @@ Ember is a Rust-first multi-agent collaboration hub built on **Weave**, **Axum**
 - Rust `1.99.1` (`rustfmt`, `clippy`, and `wasm32-unknown-unknown` target; configured via `rust-toolchain.toml`)
 - Firebase CLI (`npm install -g firebase-tools`) + Java runtime for local Auth/Firestore Emulators
 - `weave` CLI, to build the browser package:
-  `cargo install --git https://github.com/chrischeng-c4/weave --rev 35bbcf58f08c2ae491e2444f611aa86ea0065ff5 --locked weave-cli`
+  `cargo install --git https://github.com/chrischeng-c4/weave --rev d34a36f4ee9befa72110295d1e2514ab832bc629 --locked weave-cli`
 
 ## Local Development
 
@@ -50,6 +50,8 @@ configuration from environment variables and from an optional JSON file at
 `EMBER_CONFIG_PATH`; see `crates/ember-infra/src/config.rs`.
 
 Set `EMBER_ALLOWED_UIDS` in production to the Firebase Auth UIDs that may use the hub.
+
+Do not set `FIREBASE_AUTH_EMULATOR_HOST` in production. It turns on emulator mode, where the server accepts unsigned tokens, so anybody can sign in as any user. The server refuses to start in emulator mode when the project ID does not start with `demo-`, or when it runs on Cloud Run or App Engine. It cannot detect other hosts, such as a virtual machine or Kubernetes, so keep this variable out of every production configuration.
 
 ## License
 

@@ -35,6 +35,8 @@ impl HumanAuth {
     ///
     /// When `allowed_uids` is non-empty, only those UIDs are permitted (`403 Forbidden` otherwise).
     /// When `emulator` is `true`, unsigned Firebase Auth Emulator JWTs are accepted.
+    /// Emulator mode needs a `demo-` project ID and is refused on Cloud Run and App Engine,
+    /// so this returns an error (and the server does not start) when that is not the case.
     pub fn new(
         project_id: impl Into<String>,
         allowed_uids: &[String],
@@ -42,7 +44,10 @@ impl HumanAuth {
     ) -> Result<Self, DomainError> {
         let mut auth = FirebaseAuth::new(project_id)
             .map_err(|e| DomainError::InvalidInput(format!("invalid firebase project id: {e}")))?
-            .emulator(emulator);
+            .emulator(emulator)
+            .map_err(|e| {
+                DomainError::InvalidInput(format!("firebase auth emulator mode refused: {e}"))
+            })?;
         if !allowed_uids.is_empty() {
             auth = auth.allow_uids(allowed_uids.iter().cloned());
         }
@@ -135,6 +140,7 @@ mod tests {
                 "aud": project_id,
                 "sub": uid,
                 "iat": now,
+                "auth_time": now,
                 "exp": now + 3600,
                 "email": format!("{uid}@example.com"),
                 "email_verified": true,
@@ -142,6 +148,46 @@ mod tests {
             .to_string(),
         );
         format!("{header}.{payload}.")
+    }
+
+    /// Like [`unsigned_emulator_jwt`], but without the `auth_time` claim that Firebase sends.
+    fn unsigned_emulator_jwt_without_auth_time(project_id: &str, uid: &str) -> String {
+        let now = Utc::now().timestamp() as u64;
+        let header = URL_SAFE_NO_PAD.encode(r#"{"alg":"none","typ":"JWT"}"#);
+        let payload = URL_SAFE_NO_PAD.encode(
+            json!({
+                "iss": format!("https://securetoken.google.com/{project_id}"),
+                "aud": project_id,
+                "sub": uid,
+                "iat": now,
+                "exp": now + 3600,
+            })
+            .to_string(),
+        );
+        format!("{header}.{payload}.")
+    }
+
+    #[test]
+    fn emulator_is_refused_for_a_project_without_demo_prefix() {
+        let err = HumanAuth::new("ember-prod", &[], true)
+            .err()
+            .expect("emulator mode must not start for a non-demo project");
+        assert!(err.to_string().contains("demo-"), "unclear error: {err}");
+
+        assert!(
+            HumanAuth::new("ember-prod", &[], false).is_ok(),
+            "without emulator mode a non-demo project must start"
+        );
+    }
+
+    #[tokio::test]
+    async fn token_without_auth_time_is_unauthorized() {
+        let auth = HumanAuth::new("demo-ember", &[], true).unwrap();
+        let tok = unsigned_emulator_jwt_without_auth_time("demo-ember", "uid-alice");
+        assert!(matches!(
+            auth.verify_bearer(Some(&format!("Bearer {tok}"))).await,
+            Err(DomainError::Unauthorized(_))
+        ));
     }
 
     #[tokio::test]
