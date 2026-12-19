@@ -118,6 +118,7 @@ fn bootstrap_workspace(state: WorkspaceState) {
 
 fn apply_auth_user(state: WorkspaceState, user: Option<bridge::AuthUser>) {
     let signed_in = user.is_some();
+    let was_signed_in = state.auth_user.0.get_untracked().is_some();
     state.auth_user.1.set(user);
     if signed_in {
         state.clear_error();
@@ -126,7 +127,10 @@ fn apply_auth_user(state: WorkspaceState, user: Option<bridge::AuthUser>) {
     } else {
         state.threads.1.set(Vec::new());
         state.messages.1.set(Vec::new());
-        threads::reset_composer(state);
+        // Not on the report that comes before a session is restored.
+        if was_signed_in {
+            threads::reset_composer(state);
+        }
         state.tasks.1.set(Vec::new());
         state.agents.1.set(Vec::new());
         state.memories.1.set(Vec::new());
