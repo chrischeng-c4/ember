@@ -88,22 +88,7 @@ fn bootstrap_workspace(state: WorkspaceState) {
         }
         state.auth_ready.1.set(true);
 
-        bridge::on_auth_change(move |user| {
-            let signed_in = user.is_some();
-            state.auth_user.1.set(user);
-            if signed_in {
-                state.clear_error();
-                refresh_all(state);
-                setup_collection_subscriptions(state);
-            } else {
-                state.threads.1.set(Vec::new());
-                state.messages.1.set(Vec::new());
-                threads::reset_composer(state);
-                state.tasks.1.set(Vec::new());
-                state.agents.1.set(Vec::new());
-                state.memories.1.set(Vec::new());
-            }
-        });
+        bridge::on_auth_change(move |user| apply_auth_user(state, user));
     });
 
     // Subscribe to active thread messages whenever the selected thread changes.
@@ -128,6 +113,23 @@ fn bootstrap_workspace(state: WorkspaceState) {
                 *active_sub.borrow_mut() = handle;
             }
         });
+    }
+}
+
+fn apply_auth_user(state: WorkspaceState, user: Option<bridge::AuthUser>) {
+    let signed_in = user.is_some();
+    state.auth_user.1.set(user);
+    if signed_in {
+        state.clear_error();
+        refresh_all(state);
+        setup_collection_subscriptions(state);
+    } else {
+        state.threads.1.set(Vec::new());
+        state.messages.1.set(Vec::new());
+        threads::reset_composer(state);
+        state.tasks.1.set(Vec::new());
+        state.agents.1.set(Vec::new());
+        state.memories.1.set(Vec::new());
     }
 }
 
@@ -166,5 +168,28 @@ mod tests {
         assert!(html.contains("Ember Hub"));
         assert!(html.contains("ember-header"));
         assert!(html.contains("ember-body"));
+    }
+
+    #[test]
+    fn a_deep_link_stays_open_until_a_signed_in_user_signs_out() {
+        let state = WorkspaceState::new();
+        state.conversation_open.1.set(true);
+        // The first report, before the saved session is restored.
+        apply_auth_user(state, None);
+        assert!(state.conversation_open.0.get_untracked());
+
+        apply_auth_user(
+            state,
+            Some(bridge::AuthUser {
+                uid: "user-a".into(),
+                email: String::new(),
+                display_name: String::new(),
+                is_demo: false,
+            }),
+        );
+        state.composer_text.1.set("draft".into());
+        apply_auth_user(state, None);
+        assert!(!state.conversation_open.0.get_untracked());
+        assert_eq!(state.composer_text.0.get_untracked(), "");
     }
 }
