@@ -329,6 +329,10 @@
   cursor: pointer;
 }
 
+.ember-copy-id {
+  height: 48px;
+}
+
 .ember-reload svg {
   width: 18px;
   height: 18px;

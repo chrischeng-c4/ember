@@ -10,11 +10,11 @@ use weave_surface::{
 use super::confirm::{open_confirm, render_confirm};
 use super::icons::{self, outline};
 use super::shared::{
-    failure_message, form_alert, form_dialog, format_timestamp, new_button, parse_csv_list,
-    screen_header,
+    failure_message, form_alert, form_dialog, new_button, parse_csv_list, screen_header,
 };
 use super::state::{AgentErrors, ConfirmKind, IssuedKeyBanner, Tab, Ticket, WorkspaceState};
 use super::threads::{empty_state, load_failure, skeleton};
+use super::time::time_view;
 use crate::bridge::{self, ApiError};
 use crate::reactive::reactive_slot;
 
@@ -470,10 +470,10 @@ fn render_agent_card(state: WorkspaceState, agent: AgentProfile) -> View {
     } else {
         View::Empty
     };
-    let polled = agent
-        .last_polled_at
-        .map(|ts| format!("Last polled: {}", format_timestamp(ts)))
-        .unwrap_or_else(|| "Never polled".to_owned());
+    let polled = agent.last_polled_at.map_or_else(
+        || view! { <>"Never polled"</> },
+        |ts| view! { <>"Last polled: "{time_view(ts)}</> },
+    );
     let caps: Vec<View> = agent
         .capabilities
         .iter()
@@ -497,11 +497,11 @@ fn render_agent_card(state: WorkspaceState, agent: AgentProfile) -> View {
             {description}
             <div class="ember-tags">
                 <span class="ember-tag ember-tag-mono">{format!("Key: {}...", agent.key_prefix)}</span>
-                <span class="ember-tag">{polled}</span>
+                <span class="ember-tag"><span>{polled}</span></span>
             </div>
             <div class="ember-tags">{caps}</div>
             <div class="ember-item-foot">
-                <span class="ember-timestamp">{format_timestamp(agent.created_at)}</span>
+                <span class="ember-timestamp">{time_view(agent.created_at)}</span>
                 {actions}
             </div>
         </article>
@@ -726,5 +726,16 @@ mod tests {
         assert!(out.contains("New Agent"), "{out}");
         assert!(out.contains("<dialog"), "{out}");
         assert!(out.contains("aria-label=\"Close\""), "{out}");
+    }
+
+    #[test]
+    fn agent_times_are_time_elements() {
+        let state = WorkspaceState::new();
+        let mut polled = agent("a1", "Bot", AgentStatus::Active);
+        polled.last_polled_at = Some(polled.created_at);
+        let out = html(render_agent_card(state, polled));
+        assert!(out.contains("Last polled: <time "), "{out}");
+        assert_eq!(out.matches("<time ").count(), 2, "{out}");
+        assert!(!out.contains("UTC"), "{out}");
     }
 }

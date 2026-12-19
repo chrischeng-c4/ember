@@ -203,7 +203,7 @@
 /* Badges */
 .ember-status,
 .ember-approval-action,
-.ember-task-meta span {
+.ember-task-meta > span {
   display: inline-flex;
   align-items: center;
   gap: 4px;
@@ -235,7 +235,7 @@
 }
 
 .ember-status-queued,
-.ember-task-meta span {
+.ember-task-meta > span {
   background: var(--md-sys-color-surface-container-highest);
   color: var(--md-sys-color-on-surface-variant);
 }

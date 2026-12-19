@@ -7,6 +7,7 @@
 use std::fmt;
 use std::future::Future;
 
+use chrono::{DateTime, FixedOffset, Offset, Utc};
 use ember_domain::{ApiErrorBody, ArtifactMeta, ClientConfig};
 use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
@@ -568,6 +569,94 @@ pub fn click_count(event: &weave::Event) -> i32 {
         let _ = event;
         0
     }
+}
+
+/// The browser's clock.
+pub fn now() -> DateTime<Utc> {
+    #[cfg(target_arch = "wasm32")]
+    {
+        DateTime::from_timestamp_millis(js_sys::Date::now() as i64).unwrap_or_default()
+    }
+    #[cfg(not(target_arch = "wasm32"))]
+    Utc::now()
+}
+
+/// The browser's offset from UTC at `ts`. The server never reads its own time
+/// zone: what it renders would differ from what the browser renders.
+pub fn utc_offset_at(ts: DateTime<Utc>) -> FixedOffset {
+    #[cfg(target_arch = "wasm32")]
+    {
+        let date = js_sys::Date::new(&(ts.timestamp_millis() as f64).into());
+        // Minutes, positive west of Greenwich.
+        let west = date.get_timezone_offset() as i32;
+        FixedOffset::west_opt(west * 60).unwrap_or_else(|| Utc.fix())
+    }
+    #[cfg(not(target_arch = "wasm32"))]
+    {
+        let _ = ts;
+        Utc.fix()
+    }
+}
+
+/// Gives each `<time>` on the page the text that `text` makes from its `datetime`.
+pub fn rewrite_times(text: impl Fn(&str) -> Option<String>) {
+    #[cfg(target_arch = "wasm32")]
+    {
+        use wasm_bindgen::JsCast;
+        let Some(times) = web_sys::window()
+            .and_then(|w| w.document())
+            .and_then(|d| d.query_selector_all("time.ember-time").ok())
+        else {
+            return;
+        };
+        for index in 0..times.length() {
+            let Some(time) = times
+                .get(index)
+                .and_then(|n| n.dyn_into::<web_sys::Element>().ok())
+            else {
+                continue;
+            };
+            if let Some(shown) = time.get_attribute("datetime").and_then(|at| text(&at))
+                && let Some(short) = time.first_element_child()
+                && short.text_content().as_deref() != Some(shown.as_str())
+            {
+                short.set_text_content(Some(&shown));
+            }
+        }
+    }
+    #[cfg(not(target_arch = "wasm32"))]
+    let _ = text;
+}
+
+/// Runs `task` once a minute for as long as the page is open.
+pub fn every_minute(task: fn()) {
+    #[cfg(target_arch = "wasm32")]
+    if let Some(window) = web_sys::window() {
+        use wasm_bindgen::JsCast;
+        let tick = wasm_bindgen::closure::Closure::<dyn FnMut()>::new(task);
+        let set = window.set_interval_with_callback_and_timeout_and_arguments_0(
+            tick.as_ref().unchecked_ref(),
+            60_000,
+        );
+        if set.is_ok() {
+            tick.forget();
+        }
+    }
+    #[cfg(not(target_arch = "wasm32"))]
+    let _ = task;
+}
+
+/// The width at which the styles switch to the phone layout.
+pub fn is_phone() -> bool {
+    #[cfg(target_arch = "wasm32")]
+    {
+        web_sys::window()
+            .and_then(|w| w.inner_width().ok())
+            .and_then(|w| w.as_f64())
+            .is_some_and(|w| w <= 860.0)
+    }
+    #[cfg(not(target_arch = "wasm32"))]
+    false
 }
 
 /// The id of the element that has the focus, if it has one.

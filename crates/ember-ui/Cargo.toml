@@ -41,5 +41,6 @@ web-sys = { workspace = true, features = [
     "Location",
     "MouseEvent",
     "Navigator",
+    "NodeList",
     "Window",
 ] }
