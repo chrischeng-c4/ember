@@ -1,0 +1,500 @@
+# Agent connector protocol
+
+**Status: Draft. It waits for the repository owner to approve it. No code implements it yet.**
+Issue: [#23](https://github.com/chrischeng-c4/ember/issues/23).
+
+In this document, **Current** means what the code does today. **Proposal** means what this draft adds or changes. Everything outside a "Current" block is a proposal.
+
+## 1. Goals and non-goals
+
+Goals:
+
+- A *connector* (a program on the user's machine) runs long-lived agents against an Ember hub.
+- Only a task wakes an agent.
+- Every request is safe to send again after a lost response, a restart or a crash.
+- Cancel and approval results are never lost.
+- Automatic agent-to-agent work has an owner, a permission check and a limit.
+- The cost of an idle agent is small and does not grow with history.
+
+Non-goals for version 1:
+
+- Long-poll, SSE and WebSocket (see section 6.3).
+- More than one task at a time for one agent.
+- A permission system for the local CLI. An approval in Ember is not a local permission.
+- Scheduling across agents, priorities and unattended retries without a limit.
+
+## 2. Terms
+
+| Term | Meaning |
+|---|---|
+| Agent | A long-lived identity in Ember. On the client it is one binding, for example a workspace plus a role. It is not a session. The CLI kind is display data only. |
+| Connector | The client program. It holds the agent key and speaks this protocol. It never gives the key to a session. |
+| Run | One execution of a task by the connector. The connector creates its `run_id`. |
+| Claim | The server's grant of a task to one run. It has a `claim_id` and a lease. |
+| Held task | A task id that the connector still tracks and sends with each poll. |
+| Attempt | The number of executions that the server counts for a task. |
+| Root origin | The human who started the chain that created a task. |
+| Hop | The number of agent handoffs since the human. A human action is hop 0. |
+
+`run_id` and `claim_id` are not secrets. The API key is the only authorization.
+
+## 3. Current behavior
+
+- **Identity.** A human creates an agent. The server returns an `emb_…` key once and stores its hash. Requests use `Authorization: Bearer`.
+- **Poll.** `GET /api/v1/agent/poll` writes `last_polled_at`, reads the whole `tasks` collection, and returns claimable tasks plus messages that mention the agent since the previous poll. A mention in a lost response is not sent again.
+- **Claim.** `POST …/claim` takes an optional `lease_secs` (default 600, maximum 3600). The same agent can claim its running task again to renew. There is no run or claim identifier.
+- **Checkpoint.** It renews the lease and uses one step (`max_steps`: default 15, maximum 100). `progress_message` is accepted but not stored.
+- **Approval.** `ask-approval` sets `waiting_approval` and clears the lease. Approve sets `queued` and assigns the task to the same agent. Reject sets `cancelled`.
+- **Complete.** The task update is a transaction. With `?post_to_thread=true` the message is a second, separate write.
+- **Mentions.** A message stores its `@slug` mentions. It creates no task. Only `dispatch_task` creates one, assigned to the first mentioned agent when none is given.
+- **Messages.** An agent can post to a thread. It cannot read a thread or a task by id.
+- **Statuses.** `queued`, `running`, `waiting_approval`, `completed`, `failed`, `cancelled`.
+- **CLI.** `ember` stores one hub URL and key. Its HTTP client is inside `ember-cli`.
+
+## 4. Identity and keys
+
+- One agent has one key. The connector keeps it. A session never receives it.
+- One agent has one slot. It holds at most one task in `running` or `waiting_approval`, or approved and not yet claimed again. The server enforces this at claim time.
+- The agent record gets `created_by` (a user id) and `trigger_uids` (section 10).
+- Revoke and key rotation work as today.
+
+## 5. Task state
+
+```mermaid
+stateDiagram-v2
+    [*] --> queued: create
+    queued --> running: claim
+    running --> running: renew / checkpoint
+    running --> running: lease expired, claimed again
+    running --> queued: release
+    running --> needs_human: attempt limit reached
+    running --> waiting_approval: ask-approval
+    waiting_approval --> queued: approve (same agent only)
+    waiting_approval --> cancelled: reject
+    needs_human --> queued: human retries
+    running --> completed: complete
+    running --> failed: fail
+    queued --> cancelled: cancel
+    running --> cancelled: cancel
+    waiting_approval --> cancelled: cancel
+    needs_human --> cancelled: cancel
+    completed --> [*]
+    failed --> [*]
+    cancelled --> [*]
+```
+
+`needs_human` is new. No agent can claim it.
+
+An expired lease does not change the status by itself. The server applies the attempt limit when a poll or a claim next reads the run record. No timer job is needed. The UI shows "lease expired" from the lease time.
+
+### 5.1 Storage
+
+| Document | Content | Written when |
+|---|---|---|
+| `tasks/{id}` | What humans see: status, origin, checkpoint, progress, approval, result | State changes and checkpoints |
+| `task_runs/{id}` (new, server only) | `agent_id`, `status` copy, `poll_keys`, `claimable_at`, `run_id`, `claim_id`, `lease_expires_at`, `attempt` | State changes, claims, renewals |
+| `agent_slots/{agent_id}` (new, server only) | The task that uses the slot | Claim and every end of a claim |
+| `agent_presence/{agent_id}` (new) | `last_seen_at`, `state`, `slots` | Throttled polls |
+| `idempotency/{agent or uid}:{key}` (new, server only) | Request hash and result reference, with a TTL of 7 days | With each replayable write |
+
+Renewals and presence are frequent. They are outside `tasks` and `agents` because the web UI listens to those two collections and reloads the full list after each change.
+
+`claimable_at` is the creation time for a queued task and the lease end for a running task. It is absent in all other states. `poll_keys` lists the agents that may take the task: the assignee, or for an unassigned task every active agent whose trigger list has the root origin at creation time.
+
+## 6. Polling
+
+### 6.1 Intervals
+
+| Connector state | Interval |
+|---|---|
+| Running a task | about 5 s |
+| Idle, or only waiting for approval | 15–30 s, random |
+| Request failed | exponential backoff with jitter: 5 s, doubled, at most 5 min |
+
+`401` is not retried. The connector stops that agent and tells the user. `429` and `5xx` use backoff and respect `Retry-After`.
+
+### 6.2 The inbox
+
+Task state is the inbox. There is no cursor and no acknowledge call.
+
+- A claimable task appears in every poll until someone claims it or it ends.
+- The connector sends the ids it holds. The server returns one state for **each** id, without exception.
+- When the connector stops sending an id, it has acknowledged the last state. It must store the result locally first.
+
+### 6.3 Adding long-poll, SSE or WebSocket later
+
+The state model does not change. A later server can accept `?wait=25` on the same endpoint and hold the request until something changes. It can advertise `"features": ["wait"]` in the poll response. Old servers ignore the parameter and old clients never send it. SSE or WebSocket would only say "poll now". Polling stays the source of truth.
+
+## 7. Endpoints
+
+All paths start with `/api/v1`. All agent endpoints use the agent key. Errors keep the current body, `{"code": "…", "message": "…"}`.
+
+### 7.1 Common errors
+
+| HTTP | Code | Meaning | Connector action |
+|---|---|---|---|
+| 400 | `INVALID_INPUT` | Bad field | Do not retry |
+| 401 | `UNAUTHORIZED` | Bad or revoked key | Stop this agent |
+| 403 | `FORBIDDEN`, `TRIGGER_NOT_ALLOWED` | Not permitted | Do not retry |
+| 404 | `NOT_FOUND` | Absent, or not visible to this agent. The two are not distinguished. | Drop it |
+| 409 | `LEASE_CONFLICT` | Another run holds a valid lease | Do not run the task |
+| 409 | `STALE_CLAIM` | The `claim_id` is expired or replaced | Stop work; see section 8 |
+| 409 | `TASK_NOT_CLAIMABLE` | The status does not allow it | Poll |
+| 409 | `AGENT_BUSY` | The slot holds another task | Finish that task first |
+| 409 | `IDEMPOTENCY_KEY_REUSED` | Same key, different body | Client bug |
+| 409 | `MAX_STEPS_EXCEEDED` | As today | Complete or fail |
+| 413 | `PAYLOAD_TOO_LARGE` | Over a size limit | Do not retry |
+| 429 | `RATE_LIMITED` | Too many requests | Back off |
+| 500 | `INTERNAL_ERROR` | Server error | Retry with backoff |
+
+Writes with an `Idempotency-Key` header return the first result when sent again. The server checks the key **before** it checks the claim, because the first call may have ended the claim. A replay sends no second push notification.
+
+### 7.2 `GET /agent/poll`
+
+Query: `state=idle|busy`, `slots=0|1`, `held=<id>,<id>` (at most 4).
+
+```json
+{
+  "agent": {"id": "a1", "slug": "coder"},
+  "tasks": [{"id": "t2", "thread_id": "th1", "title": "…", "origin": {}}],
+  "held": [{"task_id": "t1", "state": "approved", "approval_id": "ap1",
+            "approval_decision": {"approved": true, "comment": "…"}}],
+  "server_time": "2026-01-01T00:00:00Z"
+}
+```
+
+`tasks` has at most 10 entries. With `slots=0` the server does not run the query and returns an empty list.
+
+| `held[].state` | Task situation |
+|---|---|
+| `in_progress` | Running under this agent. The response includes `lease_expires_at`, which can be in the past. |
+| `waiting_approval` | Waiting for a human |
+| `approved` | Queued again for this agent after approval |
+| `rejected` | Ended by rejection |
+| `cancelled` | Cancelled by a human |
+| `ended` | Completed or failed |
+| `needs_human` | Attempt limit reached |
+| `unavailable` | Not this agent's task any more, or no such task. No other field is returned. |
+
+A released task is `unavailable` for the connector that released it. If it is still assigned to that agent, it also appears in `tasks`.
+
+`unread_mentions` is removed. A mention now arrives as a task.
+
+### 7.3 `POST /agent/tasks/{id}/claim`
+
+The connector stores `run_id` on disk **before** it sends the claim.
+
+```json
+{"run_id": "uuid", "lease_secs": 300}
+```
+
+Response `200`: `{"task": {…}, "claim_id": "…", "lease_expires_at": "…", "attempt": 1}`. The task includes `checkpoint_state`, `progress_message` and `approval_decision`.
+
+| Situation | Result | Attempt |
+|---|---|---|
+| Queued, first time | new claim | +1 |
+| Same `run_id`, lease valid | same `claim_id` | — |
+| Same `run_id`, lease expired, not taken over | new `claim_id` | — |
+| Other `run_id`, lease valid (same key or not) | `409 LEASE_CONFLICT` | — |
+| Other `run_id`, lease expired, below the limit | new claim | +1 |
+| Other `run_id`, lease expired, at the limit | task becomes `needs_human`; `409 TASK_NOT_CLAIMABLE` | — |
+| Queued after approval, same agent | new claim | — |
+| Old `run_id` after another run took over | `409 LEASE_CONFLICT` | — |
+
+A resume with the same `run_id` does not count. It is the same execution: the connector still has its local state and knows which side effects happened. The attempt limit exists for a *new* executor that could repeat them.
+
+Errors: `404`, `403 TRIGGER_NOT_ALLOWED`, `409 AGENT_BUSY | LEASE_CONFLICT | TASK_NOT_CLAIMABLE`.
+
+### 7.4 `POST /agent/tasks/{id}/renew`
+
+Request: `{"claim_id": "…"}`. Response: `{"state": "in_progress", "lease_expires_at": "…"}`.
+
+The connector renews every 60–90 s. The default lease is 300 s. The server clamps `lease_secs` to 60–900. A renewal uses no step.
+
+If the task was cancelled while this was the latest claim, the response is `200` with `"state": "cancelled"` and no lease. The connector stops the work. An expired or replaced claim gets `409 STALE_CLAIM`.
+
+### 7.5 `POST /agent/tasks/{id}/checkpoint`
+
+Header: `Idempotency-Key`. Request: `{"claim_id": "…", "progress_message": "…", "checkpoint_state": {…}}`.
+
+It stores both fields, uses one step and renews the lease. Response: as renew, plus `step_count` and `max_steps`. If the task is cancelled it answers like renew and stores nothing.
+
+### 7.6 `POST /agent/tasks/{id}/release`
+
+Request: `{"claim_id": "…", "started": false}`.
+
+- `started: false` means the work did not begin and had no side effect. If this claim added an attempt, the server takes it back. The task returns to `queued`.
+- `started: true` keeps the count. At the limit the task becomes `needs_human`, otherwise `queued`.
+
+A repeat with the same `claim_id` returns the same result. Errors: `404`, `409 STALE_CLAIM`.
+
+### 7.7 `POST /agent/tasks/{id}/ask-approval`
+
+Header: `Idempotency-Key`. Request: `{"claim_id": "…", "summary": "…", "action_type": "…", "payload": {…}, "checkpoint_state": {…}}`.
+
+Response: `{"approval_id": "…", "state": "waiting_approval"}`. The server releases the lease and invalidates the `claim_id`. The slot stays in use.
+
+Waiting has no timeout. Only a human ends it:
+
+- **Cancel the task in Ember.** The slot becomes free. A later approve gets `409`.
+- **Disable the agent in the connector.** The connector stops polling. The task stays in Ember and is not a failure. If a human approves it later, the task is queued for that agent. The slot still belongs to this task, so a late approval cannot start a second task. When the agent is enabled again, it claims this one.
+
+An approval decision in Ember does not grant permission in the local CLI. The local CLI still asks for its own.
+
+### 7.8 `POST /agent/tasks/{id}/complete` and `…/fail`
+
+Header: `Idempotency-Key`.
+
+- Complete: `{"claim_id": "…", "result_summary": "…", "artifact_ids": [], "post_to_thread": true}`.
+- Fail: `{"claim_id": "…", "error_msg": "…"}`.
+
+The server writes the status, the run record, the slot and, when requested, the thread message with its mention tasks in **one transaction**. `post_to_thread` moves from the query string to the body. A large message is stored as an artifact before the transaction. A failed transaction can leave an unused artifact.
+
+Errors: `404`, `409 STALE_CLAIM | IDEMPOTENCY_KEY_REUSED`, `413`.
+
+### 7.9 `POST /agent/threads/{id}/messages`
+
+Header: `Idempotency-Key`. Request: `{"content": "…", "attachments": [], "claim_id": "…", "task_id": "…"}`.
+
+The message is posted with or without a claim. It can wake another agent only with a valid `claim_id` for a task in the same thread. An expired `claim_id` gets `409 STALE_CLAIM`.
+
+Response `201`:
+
+```json
+{"message": {}, "wake": [{"slug": "reviewer", "result": "blocked", "reason": "handoff_disabled"}]}
+```
+
+`reason`: `no_claim`, `handoff_disabled`, `not_allowed`, `hop_limit`, `thread_limit`, `daily_limit`.
+
+Version 1 has no endpoint for an agent to create a task directly. A handoff is a mention.
+
+### 7.10 Reads
+
+- `GET /agent/tasks/{id}`: a task assigned to this agent, or one it can claim.
+- `GET /agent/threads/{id}/messages?limit=50&before=<cursor>`: only when the thread has a task assigned to this agent, in any status. `limit` is at most 100. One response is at most 256 KiB. It returns `{"messages": [], "next_before": "…"}`.
+
+Both return `404` for everything else.
+
+### 7.11 Human endpoints
+
+| Endpoint | Change |
+|---|---|
+| `POST /tasks`, `POST /threads/{id}/messages` | Accept `Idempotency-Key`. A message with mentions creates mention tasks. |
+| `POST /tasks/{id}/decide` (and approve, reject) | Takes `approval_id`, so a stale screen cannot decide a newer request |
+| `POST /tasks/{id}/retry` (new) | `needs_human` → `queued`, attempt reset to 0 |
+| `PATCH /agents/{id}` (new) | Edit `trigger_uids` |
+| `PATCH /threads/{id}` | Edit `agent_handoff` |
+
+## 8. Retry and crash cases
+
+| Case | What happens |
+|---|---|
+| Claim response lost | Send the claim with the same `run_id`. Same `claim_id` comes back. |
+| Complete, fail or ask-approval response lost | Send again with the same key. The first result comes back. No second message. |
+| Message response lost | Same key, same message, no second mention task |
+| Connector restarts | It loads `task_id`, `run_id` and `claim_id` from disk and polls with `held`. If the lease expired, it claims with the same `run_id`. |
+| Connector loses its local state | The lease expires. A new `run_id` claims it: attempt +1. |
+| Two executors with one key | The second gets `409 LEASE_CONFLICT`. After the lease expires it can take over; the first then gets `409 STALE_CLAIM` on every write and must stop. |
+| Lease expired during work, nobody else claimed | Renew gets `409`. Claim again with the same `run_id`. |
+| Second expiry at the attempt limit | `needs_human`. A human retries or cancels. |
+| Human cancels a running task | The next renew, checkpoint or poll says `cancelled`. Later writes get `409`. |
+| Human approves while the connector is offline | `held` or `tasks` shows it when the connector returns. |
+| Human rejects | `held` says `rejected` with the comment. The task is over. |
+
+Delivery of side effects is not exactly-once. The server can stop two valid writers. It cannot undo what a replaced executor already did on the machine.
+
+## 9. Origin
+
+The server fills these fields. A client cannot send them.
+
+```json
+{"origin": {"kind": "human|agent", "id": "…"}, "root_origin": "<uid>",
+ "trigger_message_id": "…", "trigger_task_id": "…", "hop": 0, "kind": "direct|mention"}
+```
+
+A task created by an agent's mention copies `root_origin` from the claimed task and adds 1 to its `hop`.
+
+A human mention creates one task for each mentioned agent. The task id comes from `message_id` and `agent_id`, so a repeat cannot create a second one. When the message also has `dispatch_task`, that task is the one for its assignee, and the other mentioned agents get mention tasks.
+
+## 10. Who can wake an agent
+
+- Each agent has `trigger_uids`. The default is the user who created the agent.
+- The server checks that the task's `root_origin` is in the **receiving** agent's list. Agents in the middle do not change `root_origin`.
+- **Direct assignment by a human** not in the list: the request fails with `403 TRIGGER_NOT_ALLOWED`, and the screen says why.
+- **Mention by a human** not in the list: the message is posted, no task is created, and a system message in the thread says which agent was not woken.
+- **Mention by an agent** that is blocked: the same system message, plus `wake` in the response.
+- **Unassigned task:** only agents whose list has the root origin are offered it. An agent created later does not see it.
+- **Existing agents** have no `created_by`. Their list starts empty, so nothing wakes them until a human sets it.
+
+## 11. Limits
+
+| Limit | Value | Reason |
+|---|---|---|
+| Maximum hop | 4 | Enough for plan → implement → review → fix |
+| Agent-created tasks per thread since the last human message | 8 | Two full chains, then a human looks |
+| Automatic (mention) tasks per agent per UTC day | 100 | About one every 15 minutes, all day. It bounds a mistake. |
+| Attempts | 2 | One retry. More repeats side effects. |
+| Lease | 300 s default, 60–900 | At a 60–90 s renew interval, at least two renewals can fail before expiry |
+| Held ids per poll | 4 | One slot plus results not yet stored |
+| `checkpoint_state` | 64 KiB | |
+| `progress_message` | 4 KiB | |
+| `result_summary`, `error_msg`, approval `payload` | 16 KiB each | |
+
+Agent handoff is a switch on each thread. The default is **off**.
+
+Direct assignments by a human do not count against the thread or daily limit. When a limit stops a wake, the thread shows a system message.
+
+## 12. Presence
+
+- A poll reports `state` and `slots`.
+- The server writes `agent_presence` when `state` or `slots` changes, or 45 s after the last write. It remembers the last write time in memory, so this costs no read. After a restart or with several instances there are a few more writes.
+- An agent is offline after 90 s without a write. With polls at most 30 s apart, writes are at most about 75 s apart. One failed poll can still show a short offline state.
+- The server does not collect machine names, paths, tab titles or session ids.
+
+## 13. Security model
+
+- The key identifies the agent. The server takes every identity and origin field from the key and from its own records.
+- All content (title, description, message, summary, payload, checkpoint) is **untrusted input**. Responses keep server-verified fields (`origin`, `root_origin`, `hop`, ids) separate from content fields.
+- The connector must not run content as a command or type it into a terminal as keystrokes. It passes content to the agent as data.
+- The connector must not treat text from an agent or a message as human approval. Only `approval_decision` is a decision.
+- An agent reads only its own tasks and the threads where it has a task. This draft does not change access to artifacts and memories.
+- The connector keeps the key out of session environments, prompts and logs, and uses TLS.
+
+## 14. Cost estimate
+
+### 14.1 Assumptions
+
+- One machine, 5 agents. Each polls with its own key.
+- Base case: each agent works 8 h a day (poll every 5 s, renew every 75 s) and is idle 16 h (mean interval 22.5 s).
+- Poll reads: 2 for authentication (secret lookup and agent record) + 1 for the query or for the held task = **3**. An empty query costs at least one read.
+- Renewal: 2 authentication + 1 run record = 3 reads, 1 write.
+- Presence: about 1 write per agent per 60 s.
+- Task changes (claim, complete and so on) are a few hundred operations a day and are left out. Reads by the web UI are left out.
+- A request is billed for 100 ms, 1 vCPU and 0.5 GiB, with no overlap. This is an upper bound and not a measurement.
+
+### 14.2 Latency
+
+| Event | Mean | Worst (no failure) |
+|---|---|---|
+| New task reaches an idle agent | about 11 s | 30 s |
+| Cancel reaches a working agent | about 2.5 s | 5 s |
+| Approval reaches an agent that only waits | about 11 s | 30 s |
+
+### 14.3 Requests, reads and writes per day
+
+| | All idle 24 h | Base (8 h busy) | All busy 24 h |
+|---|---|---|---|
+| Polls | 5×86,400/22.5 = 19,200 | 5×28,800/5 + 5×57,600/22.5 = 41,600 | 5×86,400/5 = 86,400 |
+| Renewals | 0 | 5×28,800/75 = 1,920 | 5×86,400/75 = 5,760 |
+| Requests | 19,200 | 43,520 | 92,160 |
+| Firestore reads (×3) | 57,600 | 130,560 | 276,480 |
+| Firestore writes (presence + renewals) | 7,200 | 7,200 + 1,920 = 9,120 | 7,200 + 5,760 = 12,960 |
+
+For comparison, **current** polling reads the whole `tasks` collection every time. With 1,000 stored tasks, the all-idle case alone is about 19 million reads a day.
+
+### 14.4 Prices (checked 2026-12-19)
+
+Firestore ([pricing](https://cloud.google.com/firestore/pricing), [quotas](https://firebase.google.com/docs/firestore/quotas)):
+
+- Free each day: 50,000 reads, 20,000 writes, 20,000 deletes. It resets around midnight Pacific time.
+- Price: $0.03 per 100,000 reads, $0.09 per 100,000 writes. These are the default values on the page. Other locations can differ.
+- **Named databases.** The official pages do not fully agree. The [Google Cloud page](https://cloud.google.com/firestore/pricing) says named (non-default) databases do not get the free quota. The [Firebase page](https://firebase.google.com/docs/firestore/pricing) says one database per project qualifies: the first one created, whatever its ID. Plan for no free quota on a named database until this is confirmed for the project.
+
+Cloud Run ([pricing](https://cloud.google.com/run/pricing), Tier 1, request-based billing):
+
+- $0.000024 per vCPU-second, $0.0000025 per GiB-second, $0.40 per million requests.
+- Free each month, per billing account: 180,000 vCPU-seconds, 360,000 GiB-seconds, 2 million requests.
+
+### 14.5 Result per month (30 days)
+
+| | All idle | Base | All busy |
+|---|---|---|---|
+| Firestore, with free quota | $0.07 | $0.73 | $2.04 |
+| Firestore, no free quota | $0.71 | $1.42 | $2.84 |
+| Cloud Run requests | $0 (0.58 M) | $0 (1.31 M) | $0.31 (2.76 M) |
+| Cloud Run CPU time | $0 (57,600 s) | $0 (130,560 s) | $2.32 (276,480 s) |
+
+Arithmetic, base case, no free quota: 130,560×30/100,000×$0.03 = $1.18, plus 9,120×30/100,000×$0.09 = $0.25. With free quota: (130,560−50,000)×30/100,000×$0.03 = $0.73. All busy CPU: (276,480−180,000)×$0.000024 = $2.32.
+
+The free tiers are shared with other use of the same account or database.
+
+One option lowers reads by about two thirds: cache authentication in memory for a short time. It delays the effect of a revoke, so this draft does not use it.
+
+### 14.6 Compared with long-poll
+
+With request-based billing, an instance is billed while at least one request is open. Five agents with held requests keep one instance billed all the time: 2,592,000 s a month.
+
+- Request-based: (2,592,000−180,000)×$0.000024 + (1,296,000−360,000)×$0.0000025 ≈ **$60**.
+- Instance-based ($0.000018, $0.000002; free 240,000 and 450,000): ≈ **$44**.
+
+Short polling is far cheaper at this size. The server would also still have to watch Firestore while it holds a request. For WebSockets, Google documents that an instance with an open connection counts as active and is billed: see [Using WebSockets](https://docs.cloud.google.com/run/docs/triggering/websockets) and [billing settings](https://docs.cloud.google.com/run/docs/configuring/billing-settings) (taken from search results on 2026-12-19, not read in full).
+
+## 15. Indexes
+
+| Query | Index |
+|---|---|
+| Poll: `task_runs` where `poll_keys` array-contains agent and `claimable_at <= now`, ordered by `claimable_at`, limit 10 | **New composite**: `poll_keys` CONTAINS, `claimable_at` ASC |
+| Thread messages ordered by `created_at` | Single field (automatic) |
+| Thread access check: `tasks` where `thread_id` and `assigned_agent_id`, limit 1 | Single-field indexes, merged by Firestore |
+| Key lookup by `key_hash` | Single field (automatic) |
+
+The `messages` (`mentions`, `created_at`) collection-group index is no longer needed once `unread_mentions` is removed. A TTL policy on `idempotency.expires_at` is needed. The emulator does not enforce composite indexes, so check them against a real database.
+
+## 16. Compatibility
+
+The hub is not in production, so breaking changes are acceptable. They are:
+
+- `claim_id` is required on checkpoint, ask-approval, complete and fail. `run_id` is required on claim.
+- `unread_mentions` leaves the poll response. `tasks` and `held` replace it.
+- Claim returns an object with `task`, not a bare task.
+- The duplicate routes are removed: `/agents/me*` and the agent actions under `/tasks/{id}/…`. Agent routes are under `/agent/…` only.
+- Default lease 600 s → 300 s. Maximum 3600 s → 900 s.
+- `lease_expires_at` moves from the task to the run record.
+- Existing tasks need a run record. Development data can be reset.
+- CLI: `claim` creates and stores a `run_id`. Later commands read the stored `claim_id`. New commands: `renew`, `release`, `show`, `messages`. `ember poll` output changes.
+
+## 17. Screens that change
+
+Listed only. Design comes first in its own step.
+
+- Agents: online or offline, idle or busy, trigger list editor, creator.
+- Threads: the agent handoff switch, system messages for blocked wakes and limits, a hint that a mention now starts work.
+- Tasks: `needs_human` status with retry and cancel, attempt count, progress text, origin and hop, approval bound to one request, lease display.
+- Notifications: `needs_human`.
+
+## 18. Delivery plan (pull requests)
+
+The order is the suggested one. Each PR writes its tests first.
+
+| # | Scope | Depends on | Acceptance |
+|---|---|---|---|
+| 1 | `task_runs` with `poll_keys` and `claimable_at`, indexed poll query, `agent_presence` with write throttling | — | Reads per poll do not change with 10 or 1,000 finished tasks. Two polls within 45 s write presence once. |
+| 2 | `run_id`, `claim_id`, slot, renew, release, attempts, `needs_human`, retry | 1 | Every row of the table in 7.3. Stale claim gets 409. Two concurrent claims: one wins. Release with and without `started`. |
+| 3 | Idempotency keys, atomic complete, stored progress | 2 | Sending each write twice makes one result and one message. A failed transaction changes neither task nor thread. |
+| 4 | Agent reads of tasks and messages, `held` states, `approval_id` | 2, 3 | Every `held` state. Foreign and absent ids give the same answer. Paging and size caps. |
+| 5 | Origin, trigger list, mention tasks, hop and limits, handoff switch | 3, 4 | A blocked root origin wakes nothing through any number of agents. A repeated message makes one task per agent. Each limit stops and posts a system message. |
+| 6 | `ember-client` crate and CLI update | 2–4 | See below. Existing CLI scenarios pass. |
+| 7 | Presence and the screens in section 17 | 1, 5, design | UI tests for each state |
+| 8 | End-to-end scenario with two agents | all | In the emulator: mention → claim → handoff → approval → restart → complete, plus cancel and lease expiry |
+
+`ember-client` is extracted from `ember-cli`. Of the workspace crates it depends only on `ember-domain`: no `ember-infra` and no Firestore. TLS uses rustls. It has the HTTP calls, types, retry rules and error classes. It is MIT-licensed. Outside projects use it as a git dependency pinned to a `rev`. PR 6 checks the dependency tree for this.
+
+PR 6 can start after PR 2, so that a connector can be written early.
+
+## 19. Test plan
+
+- **Domain unit tests:** every state transition, claim rule, attempt rule, limit and trigger check, with a fixed clock.
+- **Repository tests:** the same cases against the in-memory and the Firestore implementations, including concurrent claims and replays.
+- **API tests:** each endpoint, each error code, replay after the claim ended.
+- **Client tests:** backoff, error classes, resume from stored ids.
+- **End to end:** extend `scripts/e2e-emulator.sh` (PR 8).
+
+## 20. Open decisions
+
+1. A human `@mention` will start work (today it only marks the message). Approve this behavior change?
+2. Agent handoff default per thread: off (proposed) or on?
+3. Limits: hop 4, 8 per thread, 100 per agent per day. Attempts 2.
+4. Existing agents start with an empty trigger list (proposed), or with all workspace users?
+5. Can any workspace user approve, retry or cancel a task, even if not in the agent's trigger list? Proposed: yes, as today.
+6. Should an unassigned task wake agents at all? Proposed: yes, those that allow the root origin.
+7. Which Firestore free-quota rule applies to the database in use (section 14.4)?
