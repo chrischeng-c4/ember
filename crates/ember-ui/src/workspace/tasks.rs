@@ -335,7 +335,14 @@ fn render_task_card(state: WorkspaceState, task: Task) -> View {
     };
     let (status_label, status_class) = task_status_badge(task.status);
     let step_text = format!("Steps: {} / {}", task.step_count, task.max_steps);
-    let lease_text = format_lease_status(&task);
+    // The agents may arrive after the tasks.
+    let lease_of = task.clone();
+    let lease_text = move || {
+        state
+            .agents
+            .0
+            .with(|agents| format_lease_status(&lease_of, agents))
+    };
     let title_id = format!("task-title-{}", task.id);
     let approval = render_approval_box(state, &task);
     let cancel = if task.status.is_terminal() {
@@ -545,8 +552,14 @@ fn task_status_badge(status: TaskStatus) -> (&'static str, &'static str) {
     }
 }
 
-fn format_lease_status(task: &Task) -> String {
-    match (&task.claimed_by_agent_id, task.lease_expires_at) {
+fn format_lease_status(task: &Task, agents: &[AgentProfile]) -> String {
+    let agent = task.claimed_by_agent_id.as_ref().map(|id| {
+        agents
+            .iter()
+            .find(|a| &a.id == id)
+            .map_or(id.as_str(), |a| a.slug.as_str())
+    });
+    match (agent, task.lease_expires_at) {
         (Some(agent), Some(exp)) => {
             format!("Leased by {agent} until {}", exp.format("%H:%M UTC"))
         }
