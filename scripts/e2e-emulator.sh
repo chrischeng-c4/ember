@@ -511,6 +511,8 @@ echo "PASS [Memories]: own and shared memories via ember CLI"
 # Memory access rules against the Firestore repository, including concurrent writes.
 (cd "${ROOT_DIR}" && cargo test -p ember-api --test api_contract --locked -- --ignored)
 echo "PASS [Memories]: access rules on Firestore"
+(cd "${ROOT_DIR}" && cargo test -p ember-infra --test firestore_database --locked -- --ignored)
+echo "PASS [Database]: subcollections and collection group queries use the configured database"
 
 # -----------------------------------------------------------------------------
 # Scenario 10: Task completion & key revocation

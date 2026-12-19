@@ -43,6 +43,8 @@ struct FileConfigOverlay {
     #[serde(default)]
     artifact_bucket: Option<String>,
     #[serde(default)]
+    firestore_database: Option<String>,
+    #[serde(default)]
     allowed_uids: Option<Vec<String>>,
     #[serde(default)]
     demo_users: Option<Vec<DemoUser>>,
@@ -92,6 +94,32 @@ fn non_blank<'a>(entries: impl Iterator<Item = &'a str>) -> Vec<String> {
         .filter(|s| !s.is_empty())
         .map(str::to_owned)
         .collect()
+}
+
+/// Accepts `(default)` and the IDs Firestore allows for a named database:
+/// <https://firebase.google.com/docs/firestore/manage-databases#database_id>.
+fn validate_database_id(id: &str) -> Result<(), DomainError> {
+    let bytes = id.as_bytes();
+    let allowed = (4..=63).contains(&bytes.len())
+        && bytes[0].is_ascii_lowercase()
+        && !id.ends_with('-')
+        && bytes
+            .iter()
+            .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || *b == b'-')
+        && !looks_like_uuid(id);
+    if allowed || id == DEFAULT_FIRESTORE_DATABASE {
+        return Ok(());
+    }
+    Err(DomainError::InvalidInput(format!(
+        "invalid Firestore database ID {id:?}: use {DEFAULT_FIRESTORE_DATABASE}, or 4-63 \
+         lowercase letters, digits and hyphens that start with a letter, do not end with a \
+         hyphen and are not shaped like a UUID"
+    )))
+}
+
+fn looks_like_uuid(id: &str) -> bool {
+    id.split('-').map(str::len).eq([8, 4, 4, 4, 12])
+        && id.bytes().all(|b| b == b'-' || b.is_ascii_hexdigit())
 }
 
 fn format_emulator_url(host: &str) -> String {
@@ -162,6 +190,16 @@ impl EmberRuntimeConfig {
         let firestore_emulator_host = env_non_empty("FIRESTORE_EMULATOR_HOST");
         let firebase_auth_emulator_host = env_non_empty("FIREBASE_AUTH_EMULATOR_HOST");
 
+        let firestore_database = env_non_empty("EMBER_FIRESTORE_DATABASE")
+            .or_else(|| {
+                overlay
+                    .firestore_database
+                    .map(|v| v.trim().to_owned())
+                    .filter(|v| !v.is_empty())
+            })
+            .unwrap_or_else(|| DEFAULT_FIRESTORE_DATABASE.to_owned());
+        validate_database_id(&firestore_database)?;
+
         let port = env_non_empty("EMBER_PORT")
             .or_else(|| env_non_empty("PORT"))
             .and_then(|s| s.parse::<u16>().ok())
@@ -205,7 +243,7 @@ impl EmberRuntimeConfig {
             app_check_project_number,
             app_check_site_key,
             firestore_emulator_host,
-            firestore_database: DEFAULT_FIRESTORE_DATABASE.to_owned(),
+            firestore_database,
             firebase_auth_emulator_host,
             port,
             firebase_api_key,
@@ -235,7 +273,7 @@ impl EmberRuntimeConfig {
                 .as_deref()
                 .map(format_emulator_url),
             firestore_emulator_host: self.firestore_emulator_host.clone(),
-            firestore_database: DEFAULT_FIRESTORE_DATABASE.to_owned(),
+            firestore_database: self.firestore_database.clone(),
             demo_users: self.demo_users.clone(),
         }
     }
@@ -250,6 +288,7 @@ impl EmberRuntimeConfig {
         } else {
             info!(
                 project_id = %self.project_id,
+                database = %self.firestore_database,
                 emulator = ?self.firestore_emulator_host,
                 "Connecting FirestoreRepository"
             );

@@ -430,6 +430,10 @@ pub struct DemoUser {
 /// Name Firestore gives the database used when no other one is configured.
 pub const DEFAULT_FIRESTORE_DATABASE: &str = "(default)";
 
+fn default_firestore_database() -> String {
+    DEFAULT_FIRESTORE_DATABASE.to_owned()
+}
+
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ClientConfig {
     pub firebase_api_key: String,
@@ -446,7 +450,7 @@ pub struct ClientConfig {
     pub auth_emulator_url: Option<String>,
     #[serde(default)]
     pub firestore_emulator_host: Option<String>,
-    #[serde(default)]
+    #[serde(default = "default_firestore_database")]
     pub firestore_database: String,
     #[serde(default)]
     pub demo_users: Vec<DemoUser>,

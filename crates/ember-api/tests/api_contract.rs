@@ -8,7 +8,7 @@ use axum::http::{Method, Request, StatusCode};
 use chrono::Utc;
 use ember_api::{AppState, router};
 use ember_domain::{
-    AgentProfile, AgentStatus, ArtifactMeta, ClientConfig, CreateAgentResponse, DeviceRegistration,
+    AgentProfile, AgentStatus, ArtifactMeta, ClientConfig, CreateAgentResponse,
     INLINE_CONTENT_LIMIT_BYTES, MemoryEntry, MemoryScope, Message, PollResponse, RotateKeyResponse,
     Task, TaskStatus, Thread,
 };
@@ -843,66 +843,6 @@ async fn artifact_download_ignores_query_string_credentials() {
 /// The database the Firestore tests run against.
 fn test_database() -> String {
     std::env::var("EMBER_FIRESTORE_DATABASE").unwrap_or_else(|_| "(default)".to_owned())
-}
-
-/// Subcollections and collection group queries, which the E2E script does not all reach,
-/// stay in the configured database.
-#[tokio::test]
-#[ignore = "needs the Firestore emulator"]
-async fn firestore_named_database_is_the_only_one_used() {
-    let host = std::env::var("FIRESTORE_EMULATOR_HOST").expect("FIRESTORE_EMULATOR_HOST");
-    let project_id = format!("demo-db-{}", &Uuid::new_v4().simple().to_string()[..12]);
-    let connect = |database: &'static str| {
-        FirestoreRepository::connect(project_id.clone(), database, Some(&host))
-    };
-    let named = connect("named-db").await.expect("connect to named-db");
-    let default = connect("(default)").await.expect("connect to (default)");
-
-    let thread: Thread = serde_json::from_value(json!({
-        "id": "t1", "title": "T", "status": "active", "created_by": "demo-user-a",
-        "created_at": Utc::now(), "updated_at": Utc::now(),
-    }))
-    .expect("thread");
-    named.create_thread(thread).await.expect("create thread");
-    let message: Message = serde_json::from_value(json!({
-        "id": "m1", "thread_id": "t1", "role": "human", "author_id": "demo-user-a",
-        "author_name": "A", "content": "@bot hi", "mentions": ["bot"],
-        "created_at": Utc::now(),
-    }))
-    .expect("message");
-    named.append_message(message, &[]).await.expect("append");
-    let device: DeviceRegistration = serde_json::from_value(json!({
-        "id": "d1", "uid": "demo-user-a", "fcm_token": "token-1", "platform": "web",
-        "last_seen_at": Utc::now(),
-    }))
-    .expect("device");
-    named.upsert_device(device).await.expect("upsert device");
-
-    let uids = ["demo-user-a".to_owned()];
-    assert_eq!(named.list_messages("t1", 10).await.unwrap().len(), 1);
-    let mentions = named.list_recent_mentions("bot", None, 10).await.unwrap();
-    assert_eq!(mentions.len(), 1);
-    assert_eq!(named.list_devices_for_users(&uids).await.unwrap().len(), 1);
-
-    assert!(default.list_threads().await.unwrap().is_empty());
-    let mentions = default.list_recent_mentions("bot", None, 10).await.unwrap();
-    assert!(mentions.is_empty());
-    assert!(
-        default
-            .list_devices_for_users(&uids)
-            .await
-            .unwrap()
-            .is_empty()
-    );
-
-    named.delete_device_by_token("token-1").await.unwrap();
-    assert!(
-        named
-            .list_devices_for_users(&uids)
-            .await
-            .unwrap()
-            .is_empty()
-    );
 }
 
 /// A Firestore-backed harness in its own emulator project, so tests do not share data.

@@ -93,6 +93,7 @@ async function fetchClientConfig() {
       app_check_site_key: null,
       auth_emulator_url: null,
       firestore_emulator_host: null,
+      firestore_database: "(default)",
       allowed_uids: [],
       demo_users: [],
     };
@@ -151,7 +152,7 @@ async function init() {
           }
         }
 
-        state.db = firestoreMod.getFirestore(state.app);
+        state.db = firestoreMod.getFirestore(state.app, cfg.firestore_database || "(default)");
         if (cfg.firestore_emulator_host) {
           try {
             const { host, port } = parseHostPort(cfg.firestore_emulator_host);
