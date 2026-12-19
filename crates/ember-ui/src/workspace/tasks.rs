@@ -1,8 +1,9 @@
 //! Tasks and approvals screen.
 
 #[cfg(test)]
-use ember_domain::ApprovalRequest;
-use ember_domain::{DecideApprovalRequest, Task, TaskStatus};
+use ember_domain::{AgentStatus, ApprovalRequest};
+
+use ember_domain::{AgentProfile, DecideApprovalRequest, Task, TaskStatus};
 use weave::{View, el, memo, view};
 use weave_surface::{TextFieldOptions, WeaveHandler, text_field};
 
@@ -886,5 +887,28 @@ mod tests {
         };
         apply_action(state, "t1", TaskAction::Cancel, Err(conflict));
         assert_eq!(state.tasks_requested.0.get_untracked(), before + 1);
+    }
+
+    #[test]
+    fn a_lease_names_the_agent_when_it_is_known() {
+        let mut claimed = task("t1", "Deploy", TaskStatus::Running);
+        claimed.claimed_by_agent_id = Some("id-1".into());
+        let state = loaded(vec![claimed]);
+        assert!(list(state).contains("Claimed by id-1"));
+
+        state.agents.1.set(vec![AgentProfile {
+            id: "id-1".into(),
+            name: "Deploy Helper".into(),
+            slug: "deploy-helper".into(),
+            description: String::new(),
+            capabilities: Vec::new(),
+            status: AgentStatus::Active,
+            key_prefix: String::new(),
+            last_polled_at: None,
+            created_at: chrono::Utc::now(),
+            updated_at: chrono::Utc::now(),
+            revoked_at: None,
+        }]);
+        assert!(list(state).contains("Claimed by deploy-helper"));
     }
 }
