@@ -745,7 +745,7 @@ All allowlisted users can see this. The agent list is already visible to all of 
 
 ### 14.6 Compatibility and order
 
-- Existing agents have no `machine_id` and no `created_by`. They need no machine record and use no place. **This design changes nothing for them.** From connector PR 5 on, its section 10 applies: they get no more work, and their owner revokes them and creates new ones, by registration or in the web UI. Nobody can claim an old agent afterwards by setting `created_by`.
+- Existing agents have no `machine_id` and no `created_by`. They need no machine record and use no place. **This design changes nothing for them.** From connector PR 5 on, its section 10 applies: they get no more work, and a person revokes them and creates new ones, by registration or in the web UI. Nobody can claim an old agent afterwards by setting `created_by`.
 - Old CLI versions and `ember init` keep working.
 - Creating an agent in the web UI stays. It now stores `created_by`.
 - Existing agents have no `agent_slugs` document. Creation therefore also checks `agents` by slug.
