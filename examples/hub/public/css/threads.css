@@ -938,3 +938,8 @@
 .ember-composer-box .sm-text-field__label {
   z-index: 1;
 }
+
+/* Takes the focus when the screen opens; it is not a control, so it gets no ring. */
+.ember-panel-header h2:focus {
+  outline: none;
+}

@@ -1,6 +1,7 @@
 # Firestore 寫入衝突的重試
 
-適用於記憶的寫入和刪除（`put_memory`、`delete_memory`）。相關 issue：#27。
+適用於記憶的寫入和刪除（`put_memory`、`delete_memory`），以及 agent 金鑰的換發和撤銷
+（`rotate_agent_key`、`revoke_agent`，見 [agent 資料更新](agent-updates.md)）。相關 issue：#27。
 
 ## 為什麼會衝突
 
@@ -14,6 +15,14 @@
 
 只重試 Firestore 回報的衝突：`ABORTED`、`ALREADY_EXISTS`、`FAILED_PRECONDITION`。
 後兩者表示寫入前文件已被別人改變，重讀一次就能得到正確結果。
+
+交易因為鎖競爭而被關閉後，下一個請求可能回 `INVALID_ARGUMENT`
+（`Transaction is invalid or closed`）。這也是衝突，什麼都沒寫入。
+
+查詢缺少索引時 Firestore 也回 `FAILED_PRECONDITION`。那是部署問題，不是衝突，回 500。
+
+伺服器存取 Firestore 被拒（`PERMISSION_DENIED`、`UNAUTHENTICATED`）也是部署問題：
+回 500 `internal error` 並記 log，不回 403 或 401。
 
 權限規則的拒絕（例如 id 已被別人使用）不是衝突，不重試。
 其他錯誤也不重試。

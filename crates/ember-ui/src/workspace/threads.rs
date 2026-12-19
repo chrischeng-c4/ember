@@ -24,7 +24,7 @@ use crate::reactive::reactive_slot;
 
 const COMPOSER_ID: &str = "ember-composer";
 const FILE_INPUT_ID: &str = "ember-file-input";
-const BACK_ID: &str = "ember-back";
+pub(super) const BACK_ID: &str = "ember-back";
 const MENTION_LIST_ID: &str = "ember-mention-list";
 
 pub(super) fn load_threads(state: WorkspaceState) {
@@ -254,7 +254,7 @@ pub(super) fn render_threads_tab(state: WorkspaceState) -> View {
         <div class=layout>
             <aside class="ember-thread-sidebar" aria-label="Thread list">
                 <div class="ember-panel-header">
-                    <h2>"Threads"</h2>
+                    <h2 id="ember-screen-title" tabindex="-1">"Threads"</h2>
                     {icon_only("ember-refresh", "ember-icon-btn", "Refresh threads", icons::REFRESH, move || {
                         state.threads_loaded.1.set(false);
                         load_threads(state);

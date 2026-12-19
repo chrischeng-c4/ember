@@ -30,10 +30,7 @@ async fn a_named_database_is_the_only_one_used() {
         "created_at": Utc::now(),
     }))
     .expect("message");
-    named
-        .append_message(message.clone(), &[])
-        .await
-        .expect("append");
+    named.append_message(message, &[]).await.expect("append");
     let device: DeviceRegistration = serde_json::from_value(json!({
         "id": "d1", "uid": "demo-user-a", "fcm_token": "token-1", "platform": "web_pwa",
         "last_seen_at": Utc::now(),
@@ -49,18 +46,7 @@ async fn a_named_database_is_the_only_one_used() {
     let devices = default.list_devices_for_users(&uids).await.unwrap();
     assert!(devices.is_empty());
 
-    // Collection group query. The document is at the root of `messages`, which
-    // the query reaches whether or not it also searches subcollections.
-    named
-        .db()
-        .fluent()
-        .insert()
-        .into("messages")
-        .document_id("root")
-        .object(&message)
-        .execute::<Message>()
-        .await
-        .expect("insert a root message");
+    // Collection group query, which reaches the subcollection of the thread.
     let mentions = named.list_recent_mentions("bot", None, 10).await.unwrap();
     assert_eq!(mentions.len(), 1);
     let mentions = default.list_recent_mentions("bot", None, 10).await.unwrap();

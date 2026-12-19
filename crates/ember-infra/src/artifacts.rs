@@ -26,6 +26,9 @@ pub trait ArtifactStore: Send + Sync {
 
     async fn get(&self, artifact_id: &str) -> Result<(ArtifactMeta, Vec<u8>), DomainError>;
 
+    /// The stored metadata, without reading the bytes.
+    async fn meta(&self, artifact_id: &str) -> Result<ArtifactMeta, DomainError>;
+
     async fn signed_download_url(&self, artifact_id: &str) -> Result<Option<String>, DomainError>;
 }
 
@@ -101,7 +104,7 @@ impl ArtifactStore for LocalArtifactStore {
         Ok(meta)
     }
 
-    async fn get(&self, artifact_id: &str) -> Result<(ArtifactMeta, Vec<u8>), DomainError> {
+    async fn meta(&self, artifact_id: &str) -> Result<ArtifactMeta, DomainError> {
         validate_artifact_id(artifact_id)?;
         let meta_bytes =
             fs::read(self.meta_path(artifact_id))
@@ -112,8 +115,12 @@ impl ArtifactStore for LocalArtifactStore {
                     }
                     _ => DomainError::Internal(format!("read artifact meta: {e}")),
                 })?;
-        let meta: ArtifactMeta = serde_json::from_slice(&meta_bytes)
-            .map_err(|e| DomainError::Internal(format!("parse artifact meta: {e}")))?;
+        serde_json::from_slice(&meta_bytes)
+            .map_err(|e| DomainError::Internal(format!("parse artifact meta: {e}")))
+    }
+
+    async fn get(&self, artifact_id: &str) -> Result<(ArtifactMeta, Vec<u8>), DomainError> {
+        let meta = self.meta(artifact_id).await?;
         let bytes = fs::read(self.bin_path(artifact_id))
             .await
             .map_err(|e| match e.kind() {
@@ -327,14 +334,19 @@ impl ArtifactStore for GcsArtifactStore {
         Ok(meta)
     }
 
-    async fn get(&self, artifact_id: &str) -> Result<(ArtifactMeta, Vec<u8>), DomainError> {
+    async fn meta(&self, artifact_id: &str) -> Result<ArtifactMeta, DomainError> {
         validate_artifact_id(artifact_id)?;
         let token = self.access_token().await?;
         let meta_bytes = self
             .download_object(&token, &Self::meta_object_name(artifact_id), artifact_id)
             .await?;
-        let meta: ArtifactMeta = serde_json::from_slice(&meta_bytes)
-            .map_err(|e| DomainError::Internal(format!("parse gcs artifact meta: {e}")))?;
+        serde_json::from_slice(&meta_bytes)
+            .map_err(|e| DomainError::Internal(format!("parse gcs artifact meta: {e}")))
+    }
+
+    async fn get(&self, artifact_id: &str) -> Result<(ArtifactMeta, Vec<u8>), DomainError> {
+        let meta = self.meta(artifact_id).await?;
+        let token = self.access_token().await?;
         let bytes = self
             .download_object(&token, &Self::bin_object_name(artifact_id), artifact_id)
             .await?;
