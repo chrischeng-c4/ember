@@ -2186,4 +2186,48 @@ mod tests {
         ];
         assert_eq!(count_pending_approvals(&tasks), 2);
     }
+
+    fn assert_download_button(html: &str, label: &str) {
+        assert!(html.contains(label), "{html}");
+        assert!(
+            html.contains("<button type=\"button\" class=\"ember-attachment-link\""),
+            "{html}"
+        );
+        assert!(!html.contains("/api/v1/artifacts"), "{html}");
+        assert!(!html.contains("<a "), "{html}");
+    }
+
+    #[test]
+    fn message_attachments_are_download_buttons_not_links() {
+        let state = WorkspaceState::new();
+        state.messages.1.set(vec![Message {
+            id: "m1".into(),
+            thread_id: "thread-1".into(),
+            role: MessageRole::Human,
+            author_id: "user-a".into(),
+            author_name: "Alice".into(),
+            content: "see file".into(),
+            mentions: Vec::new(),
+            task_id: None,
+            attachments: vec![ember_domain::AttachmentRef {
+                artifact_id: "a1".into(),
+                filename: "報告.txt".into(),
+                content_type: "text/plain".into(),
+                size_bytes: 512,
+                gcs_uri: None,
+            }],
+            content_offloaded: false,
+            created_at: Utc::now(),
+        }]);
+        let html = weave::render(render_message_stream(state)).html;
+        assert_download_button(&html, "報告.txt (512 B)");
+    }
+
+    #[test]
+    fn task_artifacts_are_download_buttons_not_links() {
+        let mut task = sample_task(TaskStatus::Completed);
+        task.artifact_ids = vec!["a1".into()];
+        let view = render_single_task_card(WorkspaceState::new(), task);
+        assert_download_button(&weave::render(view).html, "Artifact a1");
+    }
 }

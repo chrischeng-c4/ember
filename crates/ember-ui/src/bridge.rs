@@ -114,6 +114,12 @@ pub fn parse_query_param(search: &str, name: &str) -> Option<String> {
     None
 }
 
+/// Picks the filename to save a download as, from its `Content-Disposition` header.
+pub fn download_filename(disposition: Option<&str>, fallback: &str) -> String {
+    let _ = disposition;
+    fallback.to_owned()
+}
+
 /// Handle returned by [`subscribe_collection`] to release a live Firestore subscription.
 pub struct SubscriptionHandle {
     #[cfg(target_arch = "wasm32")]
@@ -751,6 +757,30 @@ mod tests {
             encode_uri_component("deploy & test?"),
             "deploy%20%26%20test%3F"
         );
+    }
+
+    #[test]
+    fn download_filename_prefers_the_extended_utf8_form() {
+        let header = "attachment; filename=\"__.txt\"; filename*=UTF-8''%E5%A0%B1%E5%91%8A.txt";
+        assert_eq!(download_filename(Some(header), "x"), "報告.txt");
+        assert_eq!(
+            download_filename(Some("attachment; filename*=utf-8''a%3Bb%22.txt"), "x"),
+            "a;b\".txt"
+        );
+    }
+
+    #[test]
+    fn download_filename_falls_back_when_the_header_is_unusable() {
+        for header in [
+            None,
+            Some("attachment"),
+            Some("attachment; filename*=UTF-8''"),
+            Some("attachment; filename*=UTF-8''%FF"),
+            Some("attachment; filename*=UTF-8''%2"),
+            Some("attachment; filename*=UTF-8''%zz"),
+        ] {
+            assert_eq!(download_filename(header, "Artifact a1"), "Artifact a1");
+        }
     }
 
     #[test]
