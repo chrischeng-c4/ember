@@ -16,9 +16,10 @@ use super::composer::{
     mention_matches,
 };
 use super::icons::{self, outline};
-use super::shared::{format_bytes, format_timestamp, render_attachment_button};
+use super::shared::{format_bytes, render_attachment_button};
 use super::state::{Tab, WorkspaceState};
 use super::tasks::load_tasks;
+use super::time::{full_time, time_view};
 use crate::bridge;
 use crate::reactive::reactive_slot;
 
@@ -412,7 +413,7 @@ fn render_thread_list(state: WorkspaceState) -> View {
                 .last_message_preview
                 .clone()
                 .unwrap_or_else(|| "No messages yet".to_owned());
-            let time_str = format_timestamp(thread.last_message_at.unwrap_or(thread.updated_at));
+            let time = time_view(thread.last_message_at.unwrap_or(thread.updated_at));
 
             view! {
                 <button
@@ -431,7 +432,7 @@ fn render_thread_list(state: WorkspaceState) -> View {
                         }}
                     </span>
                     <span class="ember-thread-preview">{preview}</span>
-                    <span class="ember-timestamp">{time_str}</span>
+                    <span class="ember-timestamp">{time}</span>
                 </button>
             }
         })
@@ -503,6 +504,7 @@ fn render_active_thread(state: WorkspaceState) -> View {
 
     let title_id = thread_id.clone();
     let reload_id = thread_id.clone();
+    let copy_id = thread_id.clone();
 
     view! {
         <div class="ember-stage-header">
@@ -517,8 +519,16 @@ fn render_active_thread(state: WorkspaceState) -> View {
                     let title = title.unwrap_or_else(|| title_id.clone());
                     view! { <span>{title}</span> }
                 })}
-                <span class="ember-mono ember-muted">{thread_id.clone()}</span>
             </div>
+            <button
+                type="button"
+                class="ember-reload ember-copy-id"
+                aria-label="Copy thread ID"
+                on:click=move |_| copy_thread_id(state, copy_id.clone())
+            >
+                {outline(icons::COPY)}
+                <span>"Copy ID"</span>
+            </button>
             <button
                 type="button"
                 class="ember-reload"
@@ -576,7 +586,6 @@ fn render_message_stream(state: WorkspaceState) -> View {
 }
 
 fn render_message(state: WorkspaceState, msg: Message, uid: &str) -> View {
-    let ts = format_timestamp(msg.created_at);
     let agent_task = msg.role != MessageRole::Human;
     let task_badge = msg.task_id.as_ref().map_or(View::Empty, |tid| {
         let label = format!("Task {tid}");
@@ -612,8 +621,9 @@ fn render_message(state: WorkspaceState, msg: Message, uid: &str) -> View {
 
     if msg.role == MessageRole::System {
         return view! {
-            <div class="ember-msg-system" title=ts>
+            <div class="ember-msg-system" title=full_time(msg.created_at)>
                 <span>{msg.content}</span>
+                <span class="ember-sr-only">{full_time(msg.created_at)}</span>
                 {task_badge}
                 {attachments}
             </div>
@@ -647,7 +657,7 @@ fn render_message(state: WorkspaceState, msg: Message, uid: &str) -> View {
                 <span class="ember-msg-author">{msg.author_name}</span>
                 <span class="ember-role">{role_label}</span>
                 {task_badge}
-                <span class="ember-timestamp">{ts}</span>
+                <span class="ember-timestamp">{time_view(msg.created_at)}</span>
             </div>
             <div class="ember-bubble">
                 <div class="ember-msg-body">{msg.content}</div>
@@ -661,6 +671,35 @@ fn render_message(state: WorkspaceState, msg: Message, uid: &str) -> View {
 // -----------------------------------------------------------------------------
 // Composer
 // -----------------------------------------------------------------------------
+
+/// What the copy button says afterwards.
+fn report_copy(state: WorkspaceState, worked: bool) {
+    state.clear_error();
+    state.notice_banner.1.set(None);
+    if worked {
+        state.set_notice("Thread ID copied.");
+    } else {
+        state.set_error("Could not copy the thread ID.");
+    }
+}
+
+fn copy_thread_id(state: WorkspaceState, thread_id: String) {
+    let session = state.session.0.get_untracked();
+    bridge::spawn_local(async move {
+        let worked = bridge::copy_text(&thread_id).await.is_ok();
+        if session == state.session.0.get_untracked() {
+            report_copy(state, worked);
+        }
+    });
+}
+
+fn composer_placeholder(phone: bool) -> &'static str {
+    if phone {
+        "Write a message... Use @agent-slug"
+    } else {
+        "Write a message... Use @agent-slug to mention an agent."
+    }
+}
 
 fn render_composer(state: WorkspaceState) -> View {
     let text = draft_text(state, &selected_untracked(state));
@@ -701,7 +740,7 @@ fn render_composer(state: WorkspaceState) -> View {
                     aria-controls=MENTION_LIST_ID
                     aria-expanded=expanded
                     aria-activedescendant=active
-                    placeholder="Write a message... Use @agent-slug to mention an agent."
+                    placeholder=composer_placeholder(bridge::is_phone())
                     on:input=move |ev| on_composer_input(state, &ev)
                     on:keydown=move |ev| on_composer_key(state, &ev)
                     on:keyup=move |ev| track_caret(state, &ev)
@@ -1621,5 +1660,57 @@ mod tests {
         assert!(state.error_banner.0.get_untracked().is_none());
         assert!(state.notice_banner.0.get_untracked().is_none());
         assert!(state.messages_for.0.get_untracked().is_none());
+    }
+
+    fn assert_local_time(out: &str) {
+        assert!(out.contains("<time "), "{out}");
+        assert!(!out.contains("UTC"), "{out}");
+    }
+
+    #[test]
+    fn thread_and_message_times_are_time_elements() {
+        let state = signed_in();
+        state.threads.1.set(vec![thread("t1", false)]);
+        state.threads_loaded.1.set(true);
+        assert_local_time(&html(render_thread_list(state)));
+        let msg = message("m1", MessageRole::Human, "user-a", "hi");
+        assert_local_time(&html(render_message(state, msg, "user-a")));
+    }
+
+    #[test]
+    fn thread_id_is_copied_by_a_button_and_not_shown() {
+        let state = signed_in();
+        state.threads.1.set(vec![thread("thread-9", false)]);
+        state.selected_thread_id.1.set(Some("thread-9".into()));
+        let out = html(render_active_thread(state));
+        assert!(out.contains("aria-label=\"Copy thread ID\""), "{out}");
+        assert!(out.contains("Copy ID"), "{out}");
+        assert!(!out.contains("ember-mono"), "{out}");
+    }
+
+    #[test]
+    fn copying_the_thread_id_says_whether_it_worked() {
+        let state = signed_in();
+        report_copy(state, true);
+        let notice = state.notice_banner.0.get_untracked();
+        assert_eq!(notice.as_deref(), Some("Thread ID copied."));
+        report_copy(state, false);
+        let error = state.error_banner.0.get_untracked();
+        assert_eq!(error.as_deref(), Some("Could not copy the thread ID."));
+        assert!(state.notice_banner.0.get_untracked().is_none());
+        report_copy(state, true);
+        assert!(state.error_banner.0.get_untracked().is_none());
+    }
+
+    #[test]
+    fn phones_get_a_placeholder_that_fits_one_line() {
+        assert_eq!(
+            composer_placeholder(true),
+            "Write a message... Use @agent-slug"
+        );
+        assert_eq!(
+            composer_placeholder(false),
+            "Write a message... Use @agent-slug to mention an agent."
+        );
     }
 }

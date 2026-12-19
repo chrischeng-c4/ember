@@ -1,6 +1,5 @@
 //! Widgets and formatters used by more than one screen.
 
-use chrono::{DateTime, Utc};
 use weave::{View, el, view};
 use weave_surface::{ButtonAction, ButtonOptions, MaterialSymbol, WeaveHandler, button};
 
@@ -169,10 +168,6 @@ pub fn format_bytes(bytes: u64) -> String {
     } else {
         format!("{bytes} B")
     }
-}
-
-pub(super) fn format_timestamp(ts: DateTime<Utc>) -> String {
-    ts.format("%Y-%m-%d %H:%M UTC").to_string()
 }
 
 #[cfg(test)]
