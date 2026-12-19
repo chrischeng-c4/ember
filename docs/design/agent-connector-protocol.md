@@ -105,7 +105,7 @@ An expired lease does not change the status by itself, and **a poll never change
 
 Renewals and presence are frequent. They are outside `tasks` and `agents` because the web UI listens to those two collections and reloads the full list after each change.
 
-`claimable_at` is the creation time for a queued task and the lease end for a running task. It is absent in all other states. `poll_keys` lists the agents that may take the task: the assignee, or for an unassigned task every active agent whose trigger list has the root origin at creation time. Section 10 says how it changes later. The run record also keeps `root_origin` and the last released `run_id`.
+`claimable_at` is the creation time for a queued task and the lease end for a running task. It is absent in all other states. `poll_keys` lists the agents that may take the task: the assignee, or for an unassigned task every active agent whose trigger list has the root origin at creation time. Section 10 says how it changes later. The run record also keeps `root_origin` and the last ended `run_id` (release, ask-approval or human retry).
 
 ### 5.2 The slot
 
@@ -140,9 +140,12 @@ Nothing else releases it. Ask-approval, approval and lease expiry keep it.
 | Running a task | about 5 s |
 | Idle, or only waiting for approval | 15–30 s, random |
 | No task running, but the session cannot take work now | 15–30 s, random |
+| No open session for this agent (`no_session`) | 15–30 s, random |
 | Request failed | exponential backoff with jitter: 5 s, doubled, at most 5 min |
 
 **A session that cannot take work.** With no task running, a session can still be unable to take one for a while, for example because the user is using it or it waits at a question. The connector then reports `state=busy` and `slots=0` and uses the idle interval. Tasks assigned to the agent stay `queued`, with no time limit. A human can cancel them.
+
+**No open session.** The connector is online but the agent has no open session. It reports `state=no_session`, normally with `slots=1`. The server returns tasks as usual, so the connector knows that it must open a session. It does not claim until the session can take the work.
 
 `401` is not retried. The connector stops that agent and tells the user. `429` and `5xx` use backoff and respect `Retry-After`.
 
@@ -175,7 +178,7 @@ All paths start with `/api/v1`. All agent endpoints use the agent key. Errors ke
 | 409 | `STALE_CLAIM` | The `claim_id` is expired or replaced | Stop work; see section 8 |
 | 409 | `TASK_NOT_CLAIMABLE` | The status does not allow it | Poll |
 | 409 | `AGENT_BUSY` | The slot holds another task | Finish that task first |
-| 409 | `IDEMPOTENCY_KEY_REUSED` | Same key, different body | Client bug |
+| 409 | `IDEMPOTENCY_KEY_REUSED` | Same key, different body | The first write succeeded. Confirm with `held`; do not send a changed body. |
 | 409 | `MAX_STEPS_EXCEEDED` | As today | Complete or fail |
 | 413 | `PAYLOAD_TOO_LARGE` | Over a size limit | Do not retry |
 | 429 | `RATE_LIMITED` | Too many requests | Back off |
@@ -183,9 +186,16 @@ All paths start with `/api/v1`. All agent endpoints use the agent key. Errors ke
 
 Writes with an `Idempotency-Key` header return the first result when sent again. The server checks the key **before** it checks the claim, because the first call may have ended the claim. A replay sends no second push notification.
 
+Rules for keys:
+
+- Only a **successful** result is stored under a key, in the same transaction as the write. A validation failure, a `409` or a `5xx` without a commit does not use up the key.
+- The body comparison leaves out `claim_id`. A resume with the same `run_id` after lease expiry gets a new one.
+- One key per logical write. Each checkpoint (progress) and each message call has its own key. A run has one key each for complete, fail and ask-approval.
+- If a resent complete has different content, it gets `409 IDEMPOTENCY_KEY_REUSED`. That means the first one succeeded. The connector confirms it with `held`.
+
 ### 7.2 `GET /agent/poll`
 
-Query: `state=idle|busy`, `slots=0|1`, `held=<id>,<id>` (at most 4), `recover=1`.
+Query: `state=idle|busy|no_session`, `slots=0|1`, `held=<id>,<id>` (at most 4), `recover=1`.
 
 The connector sends `recover=1` on its first poll after a start and on the poll after `409 AGENT_BUSY`. The response then has `"slot": {"task_id": "…", "state": "…", "lease_expires_at": "…"}`, or `null`. It costs one more read, so it is not on every poll. In `held`, `approval_decision` also has `author_in_trigger_list` (7.10), because a user outside the list can reject with a comment.
 
@@ -200,6 +210,8 @@ The connector sends `recover=1` on its first poll after a start and on the poll 
 ```
 
 `tasks` has at most 10 entries. With `slots=0` the server does not run the query and returns an empty list.
+
+PR 2 delivers `in_progress`, `ended`, `cancelled`, `needs_human` and `unavailable`. PR 4 adds `waiting_approval`, `approved`, `rejected` and `approval_id`. Between the two, a task that waits for approval, or is queued again after approval, is `unavailable`. It comes back in `tasks` once approved, the slot keeps the agent from taking other work, and the claim returns the decision. A rejected task is `cancelled`. The minimal client does not send ask-approval.
 
 | `held[].state` | Task situation |
 |---|---|
@@ -238,9 +250,9 @@ Response `200`: `{"task": {…}, "claim_id": "…", "lease_expires_at": "…", "
 | Other `run_id`, lease expired, at the limit | task becomes `needs_human`; `409 TASK_NOT_CLAIMABLE` | — |
 | Queued after approval, same agent | new claim | — |
 | Old `run_id` after another run took over | `409 LEASE_CONFLICT` | — |
-| `run_id` that was released (or ended by a human retry) | `409 TASK_NOT_CLAIMABLE` | — |
+| `run_id` that was released, or ended by ask-approval or a human retry | `409 TASK_NOT_CLAIMABLE` | — |
 
-A release ends the run. Otherwise a delayed or repeated claim request could start again a task that the connector gave back. To take the task again, the connector creates a new `run_id`.
+A release ends the run. Otherwise a delayed or repeated claim request could start again a task that the connector gave back. Ask-approval ends the run too, which also keeps one ask-approval key per run. To take the task again, the connector creates a new `run_id`.
 
 A resume with the same `run_id` does not count. It is the same execution: the connector still has its local state and knows which side effects happened. The attempt limit exists for a *new* executor that could repeat them.
 
@@ -252,7 +264,7 @@ Errors: `404`, `403 TRIGGER_NOT_ALLOWED`, `409 AGENT_BUSY | LEASE_CONFLICT | TAS
 
 Request: `{"claim_id": "…"}`. Response: `{"state": "in_progress", "lease_expires_at": "…"}`.
 
-The connector renews every 60–90 s. The default lease is 300 s. The server clamps `lease_secs` to 60–900. A renewal uses no step.
+The connector renews every 60–90 s. The default lease is 300 s. The server clamps `lease_secs` to 60–900. A renewal uses no step. There is **no limit on the total time**: a task can run for hours while the connector keeps renewing.
 
 If the task was cancelled while this was the latest claim, the response is `200` with `"state": "cancelled"` and no lease. The connector stops the work. An expired or replaced claim gets `409 STALE_CLAIM`.
 
@@ -261,6 +273,8 @@ If the task was cancelled while this was the latest claim, the response is `200`
 Header: `Idempotency-Key`. Request: `{"claim_id": "…", "progress_message": "…", "checkpoint_state": {…}}`.
 
 It stores both fields, uses one step and renews the lease. Response: as renew, plus `step_count` and `max_steps`. If the task is cancelled it answers like renew and stores nothing.
+
+At the step limit a checkpoint gets `409 MAX_STEPS_EXCEEDED`. Renew, complete, fail and release still work.
 
 ### 7.6 `POST /agent/tasks/{id}/release`
 
@@ -358,6 +372,7 @@ Both return `404` for everything else.
 |---|---|
 | Claim response lost | Send the claim with the same `run_id`. Same `claim_id` comes back. |
 | Complete, fail or ask-approval response lost | Send again with the same key. The first result comes back. No second message. |
+| Complete resent with changed content | `409 IDEMPOTENCY_KEY_REUSED`. The connector confirms with `held`. |
 | Message response lost | Same key, same message, no second mention task |
 | Connector restarts | It loads `task_id`, `run_id` and `claim_id` from disk and polls with `held`. If the lease expired, it claims with the same `run_id`. |
 | Connector loses its local state | It polls with `recover=1` and sees its slot task. After the lease expires, a new `run_id` claims it: attempt +1. |
@@ -426,6 +441,7 @@ Direct assignments by a human do not count against the thread or daily limit. Wh
 
 - A poll reports `state` and `slots`.
 - `state=busy` with `slots=0` and no running task (section 6.1) is shown as **busy**. It is not offline and not an error.
+- `state=no_session` is shown as **no session open**. It is not "ready now", not offline and not an error.
 - The server writes `agent_presence` when `state` or `slots` changes, or 45 s after the last write. It remembers the last write time in memory, so this costs no read. After a restart or with several instances there are a few more writes.
 - An agent is offline after 120 s without a write. With polls at most 30 s apart, writes are at most about 75 s apart, so one failed poll does not show an agent as offline.
 - The server does not collect machine names, paths, tab titles or session ids.
@@ -547,6 +563,7 @@ Listed only. Design comes first in its own step.
 - Threads: the agent handoff switch, system messages for blocked wakes and limits, a hint that a mention now starts work.
 - Tasks: `needs_human` status with retry and cancel, attempt count, progress text, origin and hop, approval bound to one request, lease display, "lease expired" with cancel and retry, the `needs_human` reason and the connector's note, approve and retry disabled for users outside the trigger list.
 - Tasks and agents: a queued task of a busy agent says that it waits for the agent to be free, and offers cancel. The agent shows as busy, not offline or in error.
+- Agents: **no session open**, different from ready, offline and error.
 - Notifications: `needs_human`.
 
 ## 18. Delivery plan (pull requests)
@@ -558,13 +575,13 @@ The order is the suggested one: 1, 2, 6a, **milestone M1**, then 3, 4, 5, 6b, 7,
 | # | Scope | Depends on | Acceptance |
 |---|---|---|---|
 | 1 | `task_runs` with `poll_keys` and `claimable_at`, indexed poll query, `agent_presence` with write throttling | — | Reads per poll do not change with 10 or 1,000 finished tasks. Two polls within 45 s write presence once. |
-| 2 | `run_id`, `claim_id`, slot, renew, release, attempts, `needs_human`, retry | 1 | Every row of the table in 7.3. A poll after lease expiry at the limit changes nothing and the same `run_id` resumes. Every release case in 5.2 frees the slot and no other event does. A human retries or cancels an expired lease. Stale claim gets 409. Two concurrent claims: one wins. Release with and without `started`. Release with `needs_human` goes to `needs_human`, frees the slot and is not offered again; without `started` or `reason`, or with a `reason` over 1 KiB, it is rejected. The existing CLI is changed just enough that the current scenarios still pass. |
+| 2 | `run_id`, `claim_id`, slot, renew, release, attempts, `needs_human`, retry, `held` (five states) | 1 | Every row of the table in 7.3. A poll after lease expiry at the limit changes nothing and the same `run_id` resumes. Every release case in 5.2 frees the slot and no other event does. A human retries or cancels an expired lease. Stale claim gets 409. Two concurrent claims: one wins. Release with and without `started`. Release with `needs_human` goes to `needs_human`, frees the slot and is not offered again; without `started` or `reason`, or with a `reason` over 1 KiB, it is rejected. The existing CLI is changed just enough that the current scenarios still pass. Each of the five `held` states; waiting and approved tasks are `unavailable` and a rejected one is `cancelled`. Renew has no total time limit. At the step limit, renew, complete, fail and release still work. |
 | 6a | Minimal `ember-client`: poll, claim, renew, release, complete, fail | 2 | Stored `run_id` and `claim_id` resume after a restart. Backoff and error classes. The dependency check below. |
-| 3 | Idempotency keys, atomic complete, stored progress | 2 | Sending each write twice makes one result and one message. A failed transaction changes neither task nor thread. Fail with `post_to_thread` behaves like complete. |
-| 4 | Agent reads of tasks and messages, `held` states, `approval_id` | 2, 3 | Every `held` state. `recover=1` returns the slot task. Foreign and absent ids give the same answer. Paging and size caps. Every message has the author kind, id and name from the server. |
+| 3 | Idempotency keys, atomic complete, stored progress | 2 | Sending each write twice makes one result and one message. A failed transaction changes neither task nor thread. Fail with `post_to_thread` behaves like complete. A failed request does not use up its key. A resend with a new `claim_id` returns the first result. |
+| 4 | Agent reads of tasks and messages, the other `held` states, `approval_id` | 2, 3 | `waiting_approval`, `approved` and `rejected`, with `approval_id`. `recover=1` returns the slot task. Foreign and absent ids give the same answer. Paging and size caps. Every message has the author kind, id and name from the server. |
 | 5 | Origin, trigger list, mention tasks, hop and limits, handoff switch | 3, 4 | A blocked root origin wakes nothing through any number of agents. A repeated message makes one task per agent. Each limit stops and posts a system message. A trigger list change removes the agent from open tasks, or moves them to `needs_human`. `author_in_trigger_list` for each row of the table in 7.10. Approve and retry outside the list get 403, cancel and reject work, and the unassigned retry rule holds. Only a user in the receiver's list resets the thread limit. A user who is not the creator gets 403 `NOT_AGENT_OWNER` on a list change or a key rotation, and the list and the key do not change. Revoke still works for them. |
 | 6b | The rest of `ember-client` and the CLI update | 6a, 3, 4 | Every endpoint of section 7 for agents. Writes use idempotency keys. Existing CLI scenarios pass. |
-| 7 | Presence and the screens in section 17 | 1, 5, design | UI tests for each state. Offline after 120 s. An agent with `state=busy`, `slots=0` and no running task shows as busy, not offline or in error; its queued task stays queued with no time limit, says that it waits for the agent, and can be cancelled. |
+| 7 | Presence and the screens in section 17 | 1, 5, design | UI tests for each state. Offline after 120 s. An agent with `state=busy`, `slots=0` and no running task shows as busy, not offline or in error; its queued task stays queued with no time limit, says that it waits for the agent, and can be cancelled. `no_session` shows as no session open, not as ready, offline or error. |
 | 8 | End-to-end scenario with two agents | all | In the emulator: mention → claim → handoff → approval → restart → complete, plus cancel and lease expiry |
 
 `ember-client` is extracted from `ember-cli`. Of the workspace crates it depends only on `ember-domain`: no `ember-infra` and no Firestore. TLS uses rustls. It has the HTTP calls, types, retry rules and error classes. It is MIT-licensed. Outside projects use it as a git dependency pinned to a `rev`. PR 6a checks the dependency tree for this.
@@ -581,7 +598,7 @@ Acceptance:
 **Limit at M1.** PR 3 is not done, so posting the result is today's behavior (`?post_to_thread=true`):
 
 - The message is a second write, not in the same transaction. A task can be `completed` with no message in the thread.
-- Complete cannot be resent safely. After a lost response, a resend gets `409`. The client treats the outcome as unknown, does not redo the work and tells the user.
+- Complete cannot be resent safely. After a lost response, a resend gets `409`. The client does not redo the work. It checks the task with `held`. `ended` does **not** guarantee that the result message was posted.
 
 Mention tasks, handoff, limits and screens all come after M1.
 
