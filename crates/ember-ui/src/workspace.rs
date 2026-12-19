@@ -26,7 +26,7 @@ pub use shared::{format_bytes, parse_csv_list};
 pub use shell::{count_pending_approvals, count_unread_threads};
 pub use state::{MemoryScopeFilter, Tab, TaskFilter};
 
-use access::{check_access, recheck, render_access};
+use access::{check_access, focus_title, recheck, render_access};
 use agents::{load_agents, reset_agents};
 use auth::render_auth_gate;
 use confirm::reset_confirm;
@@ -134,10 +134,12 @@ fn apply_auth_user(state: WorkspaceState, user: Option<bridge::AuthUser>) {
     adopt_user(state, user);
     state.clear_error();
     // The workspace loads only after the server has let the account in.
-    if state.access.0.get_untracked() == Access::Allowed {
-        refresh_all(state);
-    } else if !state.access_checking.0.get_untracked() {
-        check_access(state);
+    match state.access.0.get_untracked() {
+        Access::Allowed => refresh_all(state),
+        Access::Checking if !state.access_checking.0.get_untracked() => check_access(state),
+        Access::Checking => {}
+        // Already answered. This report has drawn the card again, without the focus.
+        Access::Denied | Access::Failed { .. } => focus_title(),
     }
 }
 

@@ -253,3 +253,14 @@ fn a_deep_link_waits_for_the_check() {
         Some("t1")
     );
 }
+
+#[test]
+fn the_same_account_reported_again_is_not_checked_again() {
+    for reply in [denied(), error(500, "INTERNAL_ERROR")] {
+        let state = signed_in(Err(reply));
+        let before = access(state);
+        apply_auth_user(state, Some(user("u1")));
+        assert!(!state.access_checking.0.get_untracked(), "{before:?}");
+        assert_eq!(access(state), before);
+    }
+}
