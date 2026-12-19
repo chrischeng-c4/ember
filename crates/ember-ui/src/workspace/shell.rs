@@ -16,7 +16,7 @@ use super::memories::render_memories_tab;
 use super::state::{Access, Tab, WorkspaceState};
 use super::tasks::render_tasks_tab;
 use super::threads::render_threads_tab;
-use crate::bridge;
+use crate::bridge::{self, AuthUser};
 use crate::reactive::reactive_slot;
 
 pub(super) fn render_header(app_name: String, state: WorkspaceState) -> View {
@@ -54,8 +54,18 @@ fn render_header_actions(state: WorkspaceState) -> View {
     } else {
         "Enable Push"
     };
-    let name = user.label().to_owned();
-    let email = user.email.clone();
+    let (name, email) = account_lines(&user);
+    let name_title = email.is_none().then(|| name.clone());
+    let pill_email = email.clone().map_or(View::Empty, |email| {
+        let title = email.clone();
+        view! { <span class="ember-user-email" title=title>{email}</span> }
+    });
+    let pill_name = match name_title {
+        Some(title) => {
+            view! { <span class="ember-user-name" title=title>{name.clone()}</span> }
+        }
+        None => view! { <span class="ember-user-name">{name.clone()}</span> },
+    };
 
     let push = button(
         ButtonOptions::new(
@@ -82,19 +92,17 @@ fn render_header_actions(state: WorkspaceState) -> View {
         ButtonAction::Command(WeaveHandler::noop()),
     ));
     let account = trigger.and_then(|trigger| {
-        // The name and email are disabled items, so keyboard focus skips them.
+        // The account lines are disabled items, so keyboard focus skips them.
+        let mut options = MenuOptions::new("ember-account", trigger)
+            .label("Account")
+            .placement(MenuPlacement::BottomEnd);
+        for line in std::iter::once(&name).chain(email.as_ref()) {
+            options = options.item(
+                MenuItem::new(line, MenuItemAction::Command(WeaveHandler::noop())).disabled(true),
+            );
+        }
         menu(
-            MenuOptions::new("ember-account", trigger)
-                .label("Account")
-                .placement(MenuPlacement::BottomEnd)
-                .item(
-                    MenuItem::new(&name, MenuItemAction::Command(WeaveHandler::noop()))
-                        .disabled(true),
-                )
-                .item(
-                    MenuItem::new(&email, MenuItemAction::Command(WeaveHandler::noop()))
-                        .disabled(true),
-                )
+            options
                 .divider()
                 .item(
                     MenuItem::new(
@@ -119,12 +127,25 @@ fn render_header_actions(state: WorkspaceState) -> View {
         <div class="ember-actions-wide">
             {push}
             <div class="ember-user-pill">
-                <span class="ember-user-name">{name.clone()}</span>
-                <span class="ember-user-email">{email.clone()}</span>
+                {pill_name}
+                {pill_email}
             </div>
             {out}
         </div>
         <div class="ember-actions-phone">{account}</div>
+    }
+}
+
+/// The name, and the email when it says something the name does not.
+fn account_lines(user: &AuthUser) -> (String, Option<String>) {
+    let name = user.display_name.trim();
+    let email = user.email.trim();
+    if email.is_empty() {
+        (user.label().to_owned(), None)
+    } else if name.is_empty() || name.eq_ignore_ascii_case(email) {
+        (email.to_owned(), None)
+    } else {
+        (name.to_owned(), Some(email.to_owned()))
     }
 }
 
@@ -413,7 +434,8 @@ mod tests {
             "owner@example.test",
             "Sign Out",
         ] {
-            assert_eq!(out.matches(text).count(), 2, "{text}: {out}");
+            let shown = out.replace(&format!("title=\"{text}\""), "");
+            assert_eq!(shown.matches(text).count(), 2, "{text}: {out}");
         }
     }
 

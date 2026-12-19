@@ -11,11 +11,11 @@ use super::agents::load_agents;
 use super::confirm::{open_confirm, render_confirm};
 use super::icons::{self, outline};
 use super::shared::{
-    failure_message, form_alert, form_dialog, format_timestamp, new_button, parse_csv_list,
-    screen_header,
+    failure_message, form_alert, form_dialog, new_button, parse_csv_list, screen_header,
 };
 use super::state::{ConfirmKind, MemoryErrors, MemoryScopeFilter, SignalPair, Tab, WorkspaceState};
 use super::threads::{empty_state, load_failure, skeleton};
+use super::time::time_view;
 use crate::bridge::{self, ApiError, encode_uri_component};
 use crate::reactive::reactive_slot;
 
@@ -515,7 +515,7 @@ fn render_memory_card(state: WorkspaceState, memory: MemoryEntry) -> View {
             <p class="ember-item-text">{memory.summary}</p>
             <div class="ember-tags">{author}{tags}</div>
             <div class="ember-item-foot">
-                <span class="ember-timestamp">{format_timestamp(memory.updated_at)}</span>
+                <span class="ember-timestamp">{time_view(memory.updated_at)}</span>
                 {View::from(delete)}
             </div>
         </article>

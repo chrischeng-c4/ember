@@ -1,7 +1,9 @@
 //! Times in the viewer's time zone. See `docs/ui/polish.md`.
 
-use chrono::{DateTime, FixedOffset, Utc};
-use weave::View;
+use chrono::{DateTime, Datelike, FixedOffset, Utc};
+use weave::{View, view};
+
+use crate::bridge;
 
 /// One moment, ready to show.
 pub(super) struct TimeText {
@@ -11,19 +13,69 @@ pub(super) struct TimeText {
 
 /// `offset_at` gives the viewer's offset at a moment: it changes with daylight saving.
 pub(super) fn time_text(
-    _ts: DateTime<Utc>,
-    _now: DateTime<Utc>,
-    _offset_at: impl Fn(DateTime<Utc>) -> FixedOffset,
+    ts: DateTime<Utc>,
+    now: DateTime<Utc>,
+    offset_at: impl Fn(DateTime<Utc>) -> FixedOffset,
 ) -> TimeText {
+    let offset = offset_at(ts);
+    let local = ts.with_timezone(&offset);
+    let today = now.with_timezone(&offset_at(now)).date_naive();
+    let short = if local.date_naive() == today {
+        local.format("%H:%M")
+    } else if local.year() == today.year() {
+        local.format("%b %-d %H:%M")
+    } else {
+        local.format("%b %-d, %Y %H:%M")
+    };
     TimeText {
-        short: String::new(),
-        full: String::new(),
+        short: short.to_string(),
+        full: format!(
+            "{} {}",
+            local.format("%A, %B %-d, %Y at %H:%M:%S"),
+            zone_name(offset)
+        ),
     }
 }
 
+fn zone_name(offset: FixedOffset) -> String {
+    let minutes = offset.local_minus_utc() / 60;
+    if minutes == 0 {
+        return "GMT".to_owned();
+    }
+    let sign = if minutes < 0 { '-' } else { '+' };
+    let (hours, rest) = (minutes.abs() / 60, minutes.abs() % 60);
+    if rest == 0 {
+        format!("GMT{sign}{hours}")
+    } else {
+        format!("GMT{sign}{hours}:{rest:02}")
+    }
+}
+
+/// The full text alone, for a place that has no room for a time.
+pub(super) fn full_time(ts: DateTime<Utc>) -> String {
+    time_text(ts, bridge::now(), bridge::utc_offset_at).full
+}
+
 /// A `<time>` element: the short text on screen, the full one for hover and screen readers.
-pub(super) fn time_view(_ts: DateTime<Utc>) -> View {
-    View::Empty
+pub(super) fn time_view(ts: DateTime<Utc>) -> View {
+    let text = time_text(ts, bridge::now(), bridge::utc_offset_at);
+    let iso = ts.format("%Y-%m-%dT%H:%M:%SZ").to_string();
+    let title = text.full.clone();
+    view! {
+        <time class="ember-time" datetime=iso title=title>
+            <span aria-hidden="true">{text.short}</span>
+            <span class="ember-sr-only">{text.full}</span>
+        </time>
+    }
+}
+
+/// Writes the short times on the page again: "today" ends at midnight. Only the
+/// text changes, so lists, focus and scroll stay as they are.
+pub(super) fn refresh_times() {
+    bridge::rewrite_times(|datetime| {
+        let ts = DateTime::parse_from_rfc3339(datetime).ok()?;
+        Some(time_text(ts.to_utc(), bridge::now(), bridge::utc_offset_at).short)
+    });
 }
 
 #[cfg(test)]

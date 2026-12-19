@@ -9,9 +9,10 @@ use weave::{View, el, memo, view};
 use weave_surface::{TextFieldOptions, WeaveHandler, text_field};
 
 use super::icons::{self, outline};
-use super::shared::{format_timestamp, render_attachment_button};
+use super::shared::render_attachment_button;
 use super::state::{TaskAction, TaskFilter, WorkspaceState};
 use super::threads::{empty_state, load_failure, skeleton};
+use super::time::time_view;
 use crate::bridge;
 use crate::reactive::reactive_slot;
 
@@ -400,7 +401,11 @@ fn render_task_card(state: WorkspaceState, task: Task) -> View {
         state
             .agents
             .0
-            .with(|agents| format_lease_status(&lease_of, agents))
+            .with(|agents| lease_status(&lease_of, agents))
+    };
+    let lease_end = match (&task.claimed_by_agent_id, task.lease_expires_at) {
+        (Some(_), Some(end)) => time_view(end),
+        _ => View::Empty,
     };
     let title_id = format!("task-title-{}", task.id);
     let full_id = task.id.clone();
@@ -469,10 +474,10 @@ fn render_task_card(state: WorkspaceState, task: Task) -> View {
                 {attachments}
                 <div class="ember-task-meta">
                     <span>{step_text}</span>
-                    <span>{lease_text}</span>
+                    <span>{lease_text}{lease_end}</span>
                 </div>
                 <div class="ember-task-foot">
-                    <span class="ember-timestamp">{format_timestamp(task.updated_at)}</span>
+                    <span class="ember-timestamp">{time_view(task.updated_at)}</span>
                     {cancel}
                 </div>
             </div>
@@ -615,7 +620,8 @@ fn task_status_badge(status: TaskStatus) -> (&'static str, &'static str) {
     }
 }
 
-fn format_lease_status(task: &Task, agents: &[AgentProfile]) -> String {
+/// Who holds the task. With a lease, its end follows as a time.
+fn lease_status(task: &Task, agents: &[AgentProfile]) -> String {
     let agent = task.claimed_by_agent_id.as_ref().map(|id| {
         agents
             .iter()
@@ -623,9 +629,7 @@ fn format_lease_status(task: &Task, agents: &[AgentProfile]) -> String {
             .map_or(id.as_str(), |a| a.slug.as_str())
     });
     match (agent, task.lease_expires_at) {
-        (Some(agent), Some(exp)) => {
-            format!("Leased by {agent} until {}", exp.format("%H:%M UTC"))
-        }
+        (Some(agent), Some(_)) => format!("Leased by {agent} until "),
         (Some(agent), None) => format!("Claimed by {agent}"),
         (None, _) => "Unclaimed".to_owned(),
     }

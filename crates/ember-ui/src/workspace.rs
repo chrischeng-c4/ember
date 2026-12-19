@@ -70,6 +70,8 @@ pub fn workspace_view(app_name: String) -> View {
 }
 
 fn bootstrap_workspace(state: WorkspaceState) {
+    bridge::every_minute(time::refresh_times);
+
     // Deep links from push notification clicks (`/?thread=...&task=...`).
     if let Some(task_id) = bridge::query_param("task")
         && !task_id.is_empty()

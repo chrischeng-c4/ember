@@ -10,11 +10,11 @@ use weave_surface::{
 use super::confirm::{open_confirm, render_confirm};
 use super::icons::{self, outline};
 use super::shared::{
-    failure_message, form_alert, form_dialog, format_timestamp, new_button, parse_csv_list,
-    screen_header,
+    failure_message, form_alert, form_dialog, new_button, parse_csv_list, screen_header,
 };
 use super::state::{AgentErrors, ConfirmKind, IssuedKeyBanner, Tab, Ticket, WorkspaceState};
 use super::threads::{empty_state, load_failure, skeleton};
+use super::time::time_view;
 use crate::bridge::{self, ApiError};
 use crate::reactive::reactive_slot;
 
@@ -470,10 +470,10 @@ fn render_agent_card(state: WorkspaceState, agent: AgentProfile) -> View {
     } else {
         View::Empty
     };
-    let polled = agent
-        .last_polled_at
-        .map(|ts| format!("Last polled: {}", format_timestamp(ts)))
-        .unwrap_or_else(|| "Never polled".to_owned());
+    let polled = agent.last_polled_at.map_or_else(
+        || view! { <>"Never polled"</> },
+        |ts| view! { <>"Last polled: "{time_view(ts)}</> },
+    );
     let caps: Vec<View> = agent
         .capabilities
         .iter()
@@ -501,7 +501,7 @@ fn render_agent_card(state: WorkspaceState, agent: AgentProfile) -> View {
             </div>
             <div class="ember-tags">{caps}</div>
             <div class="ember-item-foot">
-                <span class="ember-timestamp">{format_timestamp(agent.created_at)}</span>
+                <span class="ember-timestamp">{time_view(agent.created_at)}</span>
                 {actions}
             </div>
         </article>

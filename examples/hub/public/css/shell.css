@@ -74,6 +74,14 @@
   background: var(--md-sys-color-surface-container);
 }
 
+.ember-user-name,
+.ember-user-email {
+  max-width: 256px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
 .ember-user-name {
   font-size: 14px;
   font-weight: 500;
