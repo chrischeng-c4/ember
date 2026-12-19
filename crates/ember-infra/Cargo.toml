@@ -28,3 +28,5 @@ weave-firebase = { workspace = true, features = ["ssr"] }
 [dev-dependencies]
 # 測試時產生 RSA key 來簽 ID token；repo 裡不放私鑰。
 aws-lc-rs = "1"
+# 重試的測試用假時鐘。
+tokio = { workspace = true, features = ["test-util"] }

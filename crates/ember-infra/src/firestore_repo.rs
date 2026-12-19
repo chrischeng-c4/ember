@@ -1291,3 +1291,78 @@ impl Repository for FirestoreRepository {
         Ok(())
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use std::sync::Mutex;
+    use std::sync::atomic::{AtomicU32, Ordering};
+    use std::time::Duration as StdDuration;
+
+    use tokio::time::Instant;
+
+    use super::*;
+
+    fn lost() -> DomainError {
+        DomainError::Conflict("Aborted: Transaction lock timeout.".into())
+    }
+
+    /// Runs an attempt that fails `failures` times, then returns `then`.
+    async fn run(failures: u32, then: Result<(), DomainError>) -> (Result<(), DomainError>, u32) {
+        let calls = AtomicU32::new(0);
+        let outcome = retry_contention(|| {
+            let call = calls.fetch_add(1, Ordering::SeqCst);
+            let then = then.clone();
+            async move { if call < failures { Err(lost()) } else { then } }
+        })
+        .await;
+        (outcome, calls.into_inner())
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn contention_is_retried() {
+        let (outcome, calls) = run(2, Ok(())).await;
+        assert_eq!(outcome, Ok(()));
+        assert_eq!(calls, 3);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn other_errors_are_not_retried() {
+        let broken = DomainError::Internal("broken".into());
+        let (outcome, calls) = run(0, Err(broken.clone())).await;
+        assert_eq!(outcome, Err(broken));
+        assert_eq!(calls, 1);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn giving_up_says_retry_later_and_not_that_the_id_is_taken() {
+        let started = Instant::now();
+        let (outcome, calls) = run(u32::MAX, Ok(())).await;
+        let error = outcome.expect_err("never succeeds");
+        assert_eq!((error.status_code(), error.error_code()), (503, "BUSY"));
+        assert!((2..=8).contains(&calls), "{calls} attempts");
+        assert!(started.elapsed() <= StdDuration::from_secs(2));
+    }
+
+    /// Two writers that the store aborts whenever their transactions overlap, as
+    /// the emulator does. Equal waits keep them in step until both give up.
+    #[tokio::test(start_paused = true)]
+    async fn writers_that_collide_do_not_stay_in_step() {
+        const TRANSACTION: StdDuration = StdDuration::from_millis(2);
+        let started_at: Mutex<[Option<Instant>; 2]> = Mutex::new([None; 2]);
+        let writer = |me: usize| {
+            let started_at = &started_at;
+            retry_contention(move || async move {
+                let now = Instant::now();
+                started_at.lock().unwrap()[me] = Some(now);
+                tokio::time::sleep(TRANSACTION).await;
+                let other = started_at.lock().unwrap()[1 - me];
+                match other {
+                    Some(other) if other.max(now) - other.min(now) < TRANSACTION => Err(lost()),
+                    _ => Ok(()),
+                }
+            })
+        };
+        let (first, second) = tokio::join!(writer(0), writer(1));
+        assert_eq!((first, second), (Ok(()), Ok(())));
+    }
+}
