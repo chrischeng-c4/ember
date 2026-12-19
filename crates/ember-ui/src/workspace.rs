@@ -1112,6 +1112,34 @@ fn render_agent_mention_chips(state: WorkspaceState) -> View {
     }
 }
 
+/// A button, not a link: the download needs an `Authorization` header.
+fn render_attachment_button(
+    state: WorkspaceState,
+    artifact_id: String,
+    fallback_name: String,
+    label: String,
+) -> View {
+    view! {
+        <button
+            type="button"
+            class="ember-attachment-link"
+            on:click=move |_| download_artifact(state, artifact_id.clone(), fallback_name.clone())
+        >
+            {label}
+        </button>
+    }
+}
+
+fn download_artifact(state: WorkspaceState, artifact_id: String, fallback_name: String) {
+    state.clear_error();
+    bridge::spawn_local(async move {
+        let path = format!("/api/v1/artifacts/{}", encode_uri_component(&artifact_id));
+        if let Err(err) = bridge::api_download(&path, &fallback_name).await {
+            state.set_error(format!("Download failed: {err}"));
+        }
+    });
+}
+
 fn render_message_stream(state: WorkspaceState) -> View {
     let messages = state.messages.0.get();
     if messages.is_empty() {
@@ -1161,18 +1189,13 @@ fn render_message_stream(state: WorkspaceState) -> View {
                     .attachments
                     .iter()
                     .map(|att| {
-                        let href = format!("/api/v1/artifacts/{}", att.artifact_id);
                         let label = format!("{} ({})", att.filename, format_bytes(att.size_bytes));
-                        view! {
-                            <a
-                                class="ember-attachment-link"
-                                href=href
-                                target="_blank"
-                                rel="noopener noreferrer"
-                            >
-                                {label}
-                            </a>
-                        }
+                        render_attachment_button(
+                            state,
+                            att.artifact_id.clone(),
+                            att.filename.clone(),
+                            label,
+                        )
                     })
                     .collect();
                 view! { <div class="ember-attachments">{links}</div> }
@@ -1443,13 +1466,8 @@ fn render_single_task_card(state: WorkspaceState, task: Task) -> View {
             .artifact_ids
             .iter()
             .map(|aid| {
-                let href = format!("/api/v1/artifacts/{aid}");
                 let label = format!("Artifact {aid}");
-                view! {
-                    <a class="ember-attachment-link" href=href target="_blank" rel="noopener noreferrer">
-                        {label}
-                    </a>
-                }
+                render_attachment_button(state, aid.clone(), label.clone(), label)
             })
             .collect();
         view! { <div class="ember-attachments">{links}</div> }
@@ -2185,5 +2203,49 @@ mod tests {
             sample_task(TaskStatus::WaitingApproval),
         ];
         assert_eq!(count_pending_approvals(&tasks), 2);
+    }
+
+    fn assert_download_button(html: &str, label: &str) {
+        assert!(html.contains(label), "{html}");
+        assert!(
+            html.contains("<button type=\"button\" class=\"ember-attachment-link\""),
+            "{html}"
+        );
+        assert!(!html.contains("/api/v1/artifacts"), "{html}");
+        assert!(!html.contains("<a "), "{html}");
+    }
+
+    #[test]
+    fn message_attachments_are_download_buttons_not_links() {
+        let state = WorkspaceState::new();
+        state.messages.1.set(vec![Message {
+            id: "m1".into(),
+            thread_id: "thread-1".into(),
+            role: MessageRole::Human,
+            author_id: "user-a".into(),
+            author_name: "Alice".into(),
+            content: "see file".into(),
+            mentions: Vec::new(),
+            task_id: None,
+            attachments: vec![ember_domain::AttachmentRef {
+                artifact_id: "a1".into(),
+                filename: "報告.txt".into(),
+                content_type: "text/plain".into(),
+                size_bytes: 512,
+                gcs_uri: None,
+            }],
+            content_offloaded: false,
+            created_at: Utc::now(),
+        }]);
+        let html = weave::render(render_message_stream(state)).html;
+        assert_download_button(&html, "報告.txt (512 B)");
+    }
+
+    #[test]
+    fn task_artifacts_are_download_buttons_not_links() {
+        let mut task = sample_task(TaskStatus::Completed);
+        task.artifact_ids = vec!["a1".into()];
+        let view = render_single_task_card(WorkspaceState::new(), task);
+        assert_download_button(&weave::render(view).html, "Artifact a1");
     }
 }

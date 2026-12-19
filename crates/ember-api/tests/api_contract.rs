@@ -3,7 +3,7 @@ use std::sync::Arc;
 
 use axum::Router;
 use axum::body::{Body, to_bytes};
-use axum::http::header::{AUTHORIZATION, CONTENT_TYPE};
+use axum::http::header::{AUTHORIZATION, CONTENT_TYPE, HeaderValue};
 use axum::http::{Method, Request, StatusCode};
 use chrono::Utc;
 use ember_api::{AppState, router};
@@ -13,8 +13,8 @@ use ember_domain::{
     Task, TaskStatus, Thread,
 };
 use ember_infra::{
-    AgentAuth, EmberInfra, EmberRuntimeConfig, HumanAuth, InMemoryRepository, LocalArtifactStore,
-    RecordingNotifier,
+    AgentAuth, ArtifactStore, EmberInfra, EmberRuntimeConfig, HumanAuth, InMemoryRepository,
+    LocalArtifactStore, RecordingNotifier,
 };
 use serde::de::DeserializeOwned;
 use serde_json::{Value, json};
@@ -666,4 +666,144 @@ async fn full_task_dispatch_poll_double_claim_max_steps_approval_push_complete_a
     )
     .await;
     assert_eq!(status, StatusCode::NO_CONTENT);
+}
+
+async fn upload(h: &TestHarness, filename: &str, content_type: &str, body: &[u8]) -> ArtifactMeta {
+    let req = Request::builder()
+        .method(Method::POST)
+        .uri("/api/v1/artifacts")
+        .header(AUTHORIZATION, format!("Bearer {}", h.allowed_token))
+        .header(
+            "x-filename",
+            HeaderValue::from_bytes(filename.as_bytes()).expect("filename header"),
+        )
+        .header(CONTENT_TYPE, content_type)
+        .body(Body::from(body.to_vec()))
+        .expect("upload request");
+    let resp = h.app.clone().oneshot(req).await.expect("upload");
+    assert_eq!(resp.status(), StatusCode::CREATED);
+    let bytes = to_bytes(resp.into_body(), 1024 * 1024).await.unwrap();
+    parse_json(&bytes)
+}
+
+/// Downloads with the `Authorization` header and with `?token=`, asserting both
+/// responses are inert attachments with identical bytes. Returns `Content-Disposition`.
+async fn assert_safe_download(h: &TestHarness, id: &str, expected: &[u8]) -> String {
+    let mut dispositions = Vec::new();
+    for (uri, bearer) in [
+        (format!("/api/v1/artifacts/{id}"), Some(&h.allowed_token)),
+        (
+            format!("/api/v1/artifacts/{id}?token={}", h.allowed_token),
+            None,
+        ),
+    ] {
+        let mut builder = Request::builder().method(Method::GET).uri(uri);
+        if let Some(tok) = bearer {
+            builder = builder.header(AUTHORIZATION, format!("Bearer {tok}"));
+        }
+        let req = builder.body(Body::empty()).expect("download request");
+        let resp = h.app.clone().oneshot(req).await.expect("download");
+        assert_eq!(resp.status(), StatusCode::OK);
+        let header = |name: &str| {
+            resp.headers()
+                .get(name)
+                .and_then(|v| v.to_str().ok())
+                .unwrap_or_default()
+                .to_owned()
+        };
+        assert_eq!(header("content-type"), "application/octet-stream");
+        assert_eq!(header("x-content-type-options"), "nosniff");
+        assert_eq!(
+            header("content-security-policy"),
+            "default-src 'none'; sandbox"
+        );
+        let disposition = header("content-disposition");
+        assert!(disposition.starts_with("attachment; "), "{disposition}");
+        dispositions.push(disposition);
+        let body = to_bytes(resp.into_body(), 1024 * 1024).await.unwrap();
+        assert_eq!(&body[..], expected);
+    }
+    assert_eq!(dispositions[0], dispositions[1]);
+    dispositions.swap_remove(0)
+}
+
+#[tokio::test]
+async fn artifact_downloads_are_never_renderable_documents() {
+    let h = build_harness();
+    let cases: [(&str, &str, &[u8]); 7] = [
+        ("a.html", "text/html", b"<script>alert(1)</script>"),
+        ("b.html", "TEXT/HTML; charset=UTF-8", b"<b>hi</b>"),
+        (
+            "c.svg",
+            "image/svg+xml",
+            b"<svg xmlns=\"http://www.w3.org/2000/svg\" onload=\"alert(1)\"/>",
+        ),
+        ("d.xhtml", "Application/XHTML+XML", b"<html/>"),
+        ("e.txt", "text/plain; charset=utf-8", b"plain text"),
+        (
+            "f.bin",
+            "application/octet-stream",
+            &[0, 159, 146, 150, 255],
+        ),
+        ("g.pdf", "application/pdf", b"%PDF-1.7"),
+    ];
+    for (name, content_type, body) in cases {
+        let meta = upload(&h, name, content_type, body).await;
+        let disposition = assert_safe_download(&h, &meta.id, body).await;
+        assert_eq!(
+            disposition,
+            format!("attachment; filename=\"{name}\"; filename*=UTF-8''{name}")
+        );
+    }
+}
+
+#[tokio::test]
+async fn artifact_download_filenames_are_escaped() {
+    let h = build_harness();
+
+    let meta = upload(&h, "季度 報告.txt", "text/plain", b"q4").await;
+    assert_eq!(meta.filename, "季度 報告.txt");
+    assert_eq!(
+        assert_safe_download(&h, &meta.id, b"q4").await,
+        "attachment; filename=\"__ __.txt\"; \
+         filename*=UTF-8''%E5%AD%A3%E5%BA%A6%20%E5%A0%B1%E5%91%8A.txt"
+    );
+
+    // Quotes, backslashes and newlines can only be stored below the HTTP layer.
+    let store = LocalArtifactStore::new(&h.data_dir);
+    let meta = store
+        .put("a\"b\\c\r\nd;e.txt", "text/html\r\nx: y", b"x", "test")
+        .await
+        .expect("put artifact");
+    assert_eq!(
+        assert_safe_download(&h, &meta.id, b"x").await,
+        "attachment; filename=\"a_b_cd;e.txt\"; filename*=UTF-8''a%22b%5Ccd%3Be.txt"
+    );
+
+    let meta = store
+        .put("\r\n", "text/plain", b"y", "test")
+        .await
+        .expect("put artifact");
+    assert_eq!(
+        assert_safe_download(&h, &meta.id, b"y").await,
+        "attachment; filename=\"artifact.bin\"; filename*=UTF-8''artifact.bin"
+    );
+}
+
+#[tokio::test]
+async fn artifact_download_rejects_missing_or_disallowed_callers() {
+    let h = build_harness();
+    let meta = upload(&h, "a.txt", "text/plain", b"a").await;
+    let uri = format!("/api/v1/artifacts/{}", meta.id);
+
+    let (status, _) = send_json(&h.app, Method::GET, &uri, None, None).await;
+    assert_eq!(status, StatusCode::UNAUTHORIZED);
+
+    let token = Some(h.disallowed_token.as_str());
+    let (status, _) = send_json(&h.app, Method::GET, &uri, token, None).await;
+    assert_eq!(status, StatusCode::FORBIDDEN);
+
+    let uri = format!("{uri}?token={}", h.disallowed_token);
+    let (status, _) = send_json(&h.app, Method::GET, &uri, None, None).await;
+    assert_eq!(status, StatusCode::FORBIDDEN);
 }

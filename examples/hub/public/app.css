@@ -534,7 +534,14 @@ h1, h2, h3, p {
   border: 1px solid var(--border-strong);
   color: var(--ember-400);
   text-decoration: none;
+  font-family: inherit;
   font-size: 0.82rem;
+  cursor: pointer;
+}
+
+.ember-attachment-link:focus-visible {
+  outline: 2px solid var(--ember-500);
+  outline-offset: 2px;
 }
 
 .ember-attachment-link:hover {

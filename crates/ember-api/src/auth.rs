@@ -118,7 +118,7 @@ pub async fn verify_dual_bearer(
 }
 
 /// Verifies caller credentials for `GET /artifacts/{id}`, checking `Authorization` header first
-/// and allowing an optional `?token=<bearer>` query parameter fallback for browser `<a href>` links.
+/// and allowing an optional `?token=<bearer>` query parameter fallback.
 pub async fn verify_artifact_caller(
     state: &AppState,
     headers: &HeaderMap,
