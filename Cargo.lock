@@ -2858,7 +2858,7 @@ dependencies = [
 [[package]]
 name = "weave"
 version = "0.2.0"
-source = "git+https://github.com/faberline/weave.git?rev=76cebfb3ce54c37362dda5feb79614dcbdfe97e0#76cebfb3ce54c37362dda5feb79614dcbdfe97e0"
+source = "git+https://github.com/chrischeng-c4/weave?rev=35bbcf58f08c2ae491e2444f611aa86ea0065ff5#35bbcf58f08c2ae491e2444f611aa86ea0065ff5"
 dependencies = [
  "axum",
  "base64 0.23.1",
@@ -2879,7 +2879,7 @@ dependencies = [
 [[package]]
 name = "weave-build"
 version = "0.2.0"
-source = "git+https://github.com/faberline/weave.git?rev=76cebfb3ce54c37362dda5feb79614dcbdfe97e0#76cebfb3ce54c37362dda5feb79614dcbdfe97e0"
+source = "git+https://github.com/chrischeng-c4/weave?rev=35bbcf58f08c2ae491e2444f611aa86ea0065ff5#35bbcf58f08c2ae491e2444f611aa86ea0065ff5"
 dependencies = [
  "syn 3.0.10",
 ]
@@ -2887,7 +2887,7 @@ dependencies = [
 [[package]]
 name = "weave-firebase"
 version = "0.2.0"
-source = "git+https://github.com/faberline/weave.git?rev=76cebfb3ce54c37362dda5feb79614dcbdfe97e0#76cebfb3ce54c37362dda5feb79614dcbdfe97e0"
+source = "git+https://github.com/chrischeng-c4/weave?rev=35bbcf58f08c2ae491e2444f611aa86ea0065ff5#35bbcf58f08c2ae491e2444f611aa86ea0065ff5"
 dependencies = [
  "axum",
  "js-sys",
@@ -2904,7 +2904,7 @@ dependencies = [
 [[package]]
 name = "weave-macros"
 version = "0.2.0"
-source = "git+https://github.com/faberline/weave.git?rev=76cebfb3ce54c37362dda5feb79614dcbdfe97e0#76cebfb3ce54c37362dda5feb79614dcbdfe97e0"
+source = "git+https://github.com/chrischeng-c4/weave?rev=35bbcf58f08c2ae491e2444f611aa86ea0065ff5#35bbcf58f08c2ae491e2444f611aa86ea0065ff5"
 dependencies = [
  "proc-macro2",
  "quote",
@@ -2915,12 +2915,12 @@ dependencies = [
 [[package]]
 name = "weave-reactive"
 version = "0.2.0"
-source = "git+https://github.com/faberline/weave.git?rev=76cebfb3ce54c37362dda5feb79614dcbdfe97e0#76cebfb3ce54c37362dda5feb79614dcbdfe97e0"
+source = "git+https://github.com/chrischeng-c4/weave?rev=35bbcf58f08c2ae491e2444f611aa86ea0065ff5#35bbcf58f08c2ae491e2444f611aa86ea0065ff5"
 
 [[package]]
 name = "weave-view"
 version = "0.2.0"
-source = "git+https://github.com/faberline/weave.git?rev=76cebfb3ce54c37362dda5feb79614dcbdfe97e0#76cebfb3ce54c37362dda5feb79614dcbdfe97e0"
+source = "git+https://github.com/chrischeng-c4/weave?rev=35bbcf58f08c2ae491e2444f611aa86ea0065ff5#35bbcf58f08c2ae491e2444f611aa86ea0065ff5"
 dependencies = [
  "serde",
  "serde_json",
