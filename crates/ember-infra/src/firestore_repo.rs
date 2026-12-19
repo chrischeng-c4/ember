@@ -381,7 +381,8 @@ fn map_fs_err(err: FirestoreError) -> DomainError {
                 || code.contains("FAILEDPRECONDITION")
                 // A transaction that lost a lock may only be reported as
                 // closed by its next request, as an invalid argument.
-                || db_err.details.contains("Transaction is invalid or closed")
+                || (code.contains("INVALIDARGUMENT")
+                    && db_err.details.contains("Transaction is invalid or closed"))
             {
                 DomainError::Conflict
             } else if code.contains("INVALIDARGUMENT") {
