@@ -1,6 +1,6 @@
 //! State shared by every workspace screen.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 use ember_domain::{AgentProfile, ClientConfig, MemoryEntry, Message, Task, TaskStatus, Thread};
 use weave::{ReadSignal, WriteSignal, signal};
@@ -78,7 +78,8 @@ pub(super) struct WorkspaceState {
     pub(super) messages: SignalPair<Vec<Message>>,
     pub(super) new_thread_title: SignalPair<String>,
     pub(super) new_thread_nonce: SignalPair<u64>,
-    pub(super) composer_text: SignalPair<String>,
+    /// Each thread's unsent text, by thread id.
+    pub(super) composer_texts: SignalPair<BTreeMap<String, String>>,
     pub(super) dispatch_as_task: SignalPair<bool>,
     pub(super) dispatch_max_steps: SignalPair<String>,
     pub(super) dispatch_agent_id: SignalPair<String>,
@@ -88,7 +89,8 @@ pub(super) struct WorkspaceState {
     pub(super) threads_loaded: SignalPair<bool>,
     /// The thread whose messages are in `messages`.
     pub(super) messages_for: SignalPair<Option<String>>,
-    pub(super) sending: SignalPair<bool>,
+    /// Threads with a message on its way.
+    pub(super) sending: SignalPair<BTreeSet<String>>,
     pub(super) staged: SignalPair<Vec<Staged>>,
     pub(super) next_staged_key: SignalPair<u64>,
     /// Caret in the message field, as a UTF-16 offset.
@@ -140,7 +142,7 @@ impl WorkspaceState {
             messages: signal(Vec::new()),
             new_thread_title: signal(String::new()),
             new_thread_nonce: signal(0),
-            composer_text: signal(String::new()),
+            composer_texts: signal(BTreeMap::new()),
             dispatch_as_task: signal(false),
             dispatch_max_steps: signal("15".to_owned()),
             dispatch_agent_id: signal(String::new()),
@@ -148,7 +150,7 @@ impl WorkspaceState {
             conversation_open: signal(false),
             threads_loaded: signal(false),
             messages_for: signal(None),
-            sending: signal(false),
+            sending: signal(BTreeSet::new()),
             staged: signal(Vec::new()),
             next_staged_key: signal(0),
             composer_caret: signal(0),

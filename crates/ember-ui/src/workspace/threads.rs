@@ -83,19 +83,59 @@ fn mark_thread_read(state: WorkspaceState, thread_id: String) {
 }
 
 fn select_thread(state: WorkspaceState, thread_id: String) {
+    if state.selected_thread_id.0.get_untracked().as_ref() != Some(&thread_id) {
+        // Where the caret was and what to dispatch belong to the thread being left.
+        state.composer_caret.1.set(0);
+        state.mention_index.1.set(0);
+        state.mention_dismissed.1.set(None);
+        state.dispatch_as_task.1.set(false);
+        state.dispatch_max_steps.1.set("15".to_owned());
+        state.dispatch_agent_id.1.set(String::new());
+    }
     state.selected_thread_id.1.set(Some(thread_id));
 }
 
-fn draft_text(state: WorkspaceState, _thread_id: &str) -> String {
-    state.composer_text.0.get_untracked()
+fn selected_untracked(state: WorkspaceState) -> String {
+    state
+        .selected_thread_id
+        .0
+        .get_untracked()
+        .unwrap_or_default()
 }
 
-fn set_draft_text(state: WorkspaceState, _thread_id: &str, text: String) {
-    state.composer_text.1.set(text);
+fn draft_text(state: WorkspaceState, thread_id: &str) -> String {
+    state
+        .composer_texts
+        .0
+        .with(|texts| texts.get(thread_id).cloned())
+        .unwrap_or_default()
 }
 
-fn set_sending(state: WorkspaceState, _thread_id: &str, sending: bool) {
-    state.sending.1.set(sending);
+fn set_draft_text(state: WorkspaceState, thread_id: &str, text: String) {
+    state.composer_texts.1.update(|texts| {
+        if text.is_empty() {
+            texts.remove(thread_id);
+        } else {
+            texts.insert(thread_id.to_owned(), text);
+        }
+    });
+}
+
+/// The files in one thread's draft.
+fn staged_of(state: WorkspaceState, thread_id: &str) -> Vec<Staged> {
+    let mut list = state.staged.0.get();
+    list.retain(|s| s.thread_id == thread_id);
+    list
+}
+
+fn set_sending(state: WorkspaceState, thread_id: &str, sending: bool) {
+    state.sending.1.update(|threads| {
+        if sending {
+            threads.insert(thread_id.to_owned());
+        } else {
+            threads.remove(thread_id);
+        }
+    });
 }
 
 /// What a post that succeeded leaves of the draft.
@@ -103,8 +143,10 @@ fn apply_sent(state: WorkspaceState, thread_id: &str, raw: &str, sent_keys: &[u6
     let current = draft_text(state, thread_id);
     let rest = composer::text_after_send(&current, raw);
     let end = rest.encode_utf16().count();
-    bridge::set_textarea(COMPOSER_ID, &rest, end);
-    state.composer_caret.1.set(end);
+    if selected_untracked(state) == thread_id {
+        bridge::set_textarea(COMPOSER_ID, &rest, end);
+        state.composer_caret.1.set(end);
+    }
     set_draft_text(state, thread_id, rest);
     for key in sent_keys {
         bridge::drop_file(*key);
@@ -116,7 +158,7 @@ fn apply_sent(state: WorkspaceState, thread_id: &str, raw: &str, sent_keys: &[u6
 }
 
 fn open_thread(state: WorkspaceState, thread_id: String) {
-    state.selected_thread_id.1.set(Some(thread_id.clone()));
+    select_thread(state, thread_id.clone());
     state.conversation_open.1.set(true);
     // Phones hide the list, so move the focus along; hidden on desktop.
     bridge::focus(BACK_ID);
@@ -137,7 +179,8 @@ pub(super) fn reset_composer(state: WorkspaceState) {
         bridge::drop_file(item.key);
     }
     state.staged.1.set(Vec::new());
-    state.composer_text.1.set(String::new());
+    state.composer_texts.1.update(|texts| texts.clear());
+    state.sending.1.update(|threads| threads.clear());
     state.conversation_open.1.set(false);
     state.messages_for.1.set(None);
     state.threads_loaded.1.set(false);
@@ -495,7 +538,7 @@ fn render_message(state: WorkspaceState, msg: Message, uid: &str) -> View {
 // -----------------------------------------------------------------------------
 
 fn render_composer(state: WorkspaceState) -> View {
-    let text = state.composer_text.0.get_untracked();
+    let text = draft_text(state, &selected_untracked(state));
     let expanded = move || {
         if open_mentions(state).is_some() {
             "true"
@@ -580,7 +623,7 @@ fn render_agent_mention_chips(state: WorkspaceState) -> View {
                     type="button"
                     class="ember-chip"
                     on:click=move |_| {
-                        let mut text = state.composer_text.0.get_untracked();
+                        let mut text = draft_text(state, &selected_untracked(state));
                         if !text.is_empty() && !text.ends_with(' ') && !text.ends_with('\n') {
                             text.push(' ');
                         }
@@ -606,13 +649,19 @@ fn replace_composer(state: WorkspaceState, text: String, caret: usize) {
     let utf16 = text[..caret].encode_utf16().count();
     bridge::set_textarea(COMPOSER_ID, &text, utf16);
     state.composer_caret.1.set(utf16);
-    state.composer_text.1.set(text);
+    set_draft_text(state, &selected_untracked(state), text);
     bridge::focus(COMPOSER_ID);
 }
 
 /// The `@word` at the caret, whether or not its list was closed.
 fn caret_query(state: WorkspaceState) -> Option<MentionQuery> {
-    let text = state.composer_text.0.get();
+    let thread_id = state.selected_thread_id.0.get()?;
+    let text = state
+        .composer_texts
+        .0
+        .get()
+        .remove(&thread_id)
+        .unwrap_or_default();
     let caret = byte_offset(&text, state.composer_caret.0.get());
     composer::mention_query(&text, caret)
 }
@@ -664,7 +713,7 @@ fn render_mention_list(state: WorkspaceState) -> View {
 }
 
 fn pick_mention(state: WorkspaceState, query: &MentionQuery, slug: &str) {
-    let text = state.composer_text.0.get_untracked();
+    let text = draft_text(state, &selected_untracked(state));
     let (text, caret) = composer::insert_mention(&text, query, slug);
     replace_composer(state, text, caret);
 }
@@ -686,7 +735,7 @@ fn track_caret(state: WorkspaceState, ev: &weave::Event) {
 
 fn on_composer_input(state: WorkspaceState, ev: &weave::Event) {
     if let Some(v) = ev.target_value() {
-        state.composer_text.1.set(v);
+        set_draft_text(state, &selected_untracked(state), v);
         state.mention_index.1.set(0);
         track_caret(state, ev);
     }
@@ -728,7 +777,7 @@ fn stage_picked_files(state: WorkspaceState) {
     for file in picked {
         let item = Staged {
             key: file.key,
-            thread_id: String::new(),
+            thread_id: selected_untracked(state),
             name: file.name,
             size_bytes: file.size_bytes,
             status: composer::initial_status(file.size_bytes),
@@ -787,10 +836,8 @@ fn remove_staged(state: WorkspaceState, key: u64) {
 
 fn render_staged(state: WorkspaceState) -> View {
     bridge::keep_focus();
-    let items: Vec<View> = state
-        .staged
-        .0
-        .get()
+    let thread_id = state.selected_thread_id.0.get().unwrap_or_default();
+    let items: Vec<View> = staged_of(state, &thread_id)
         .into_iter()
         .map(|item| render_staged_file(state, item))
         .collect();
@@ -905,7 +952,7 @@ fn render_dispatch_options(state: WorkspaceState) -> View {
 
 fn render_send_row(state: WorkspaceState, thread_id: String) -> View {
     bridge::keep_focus();
-    if state.sending.0.get() {
+    if state.sending.0.get().contains(&thread_id) {
         let spinner = circular_progress(ProgressIndicatorOptions::circular(
             "ember-sending",
             "Posting message",
@@ -919,7 +966,7 @@ fn render_send_row(state: WorkspaceState, thread_id: String) -> View {
         };
     }
     // Only the attachments can hold a message back before the user tries.
-    let waiting = composer::send_blocker("-", &state.staged.0.get(), false);
+    let waiting = composer::send_blocker("-", &staged_of(state, &thread_id), false);
     let held = if waiting.is_some() { "true" } else { "false" };
     let reason = waiting.unwrap_or_default();
     view! {
@@ -939,11 +986,12 @@ fn render_send_row(state: WorkspaceState, thread_id: String) -> View {
 }
 
 fn send_message(state: WorkspaceState, thread_id: String) {
-    if state.sending.0.get_untracked() {
+    if state.sending.0.get_untracked().contains(&thread_id) {
         return;
     }
-    let raw = state.composer_text.0.get_untracked();
-    let staged = state.staged.0.get_untracked();
+    let raw = draft_text(state, &thread_id);
+    let mut staged = state.staged.0.get_untracked();
+    staged.retain(|s| s.thread_id == thread_id);
     let as_task = state.dispatch_as_task.0.get_untracked();
     if let Some(reason) = composer::send_blocker(&raw, &staged, as_task) {
         // A reason about the files already shows next to the button.
@@ -1191,6 +1239,7 @@ mod tests {
     #[test]
     fn staged_files_show_progress_failure_and_removal() {
         let state = signed_in();
+        select_thread(state, "t1".into());
         state.staged.1.set(vec![
             staged(1, "up.bin", UploadStatus::Uploading(60)),
             staged(2, "bad.bin", UploadStatus::Failed("network error".into())),

@@ -191,9 +191,12 @@ mod tests {
                 is_demo: false,
             }),
         );
-        state.composer_text.1.set("draft".into());
+        state
+            .composer_texts
+            .1
+            .update(|t| drop(t.insert("t1".into(), "draft".into())));
         apply_auth_user(state, None);
         assert!(!state.conversation_open.0.get_untracked());
-        assert_eq!(state.composer_text.0.get_untracked(), "");
+        assert!(state.composer_texts.0.get_untracked().is_empty());
     }
 }
