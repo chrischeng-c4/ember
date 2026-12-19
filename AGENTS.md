@@ -17,6 +17,7 @@ Finish one step before you start the next one.
 5. **Review.** A person or session that did not write the code reviews the diff, the tests and the results of steps 1 to 4. Fix every problem the review finds.
    *Done when* the review has no open problems.
 6. **Merge.** Merge only when the required checks and the review pass, and the repo owner agrees.
+   *Done when* the pull request is merged into `main` with all required checks passing.
 
 A change that only touches docs skips step 4, but it still needs step 5.
 
@@ -52,7 +53,7 @@ bash -n scripts/dev-local.sh scripts/e2e-emulator.sh
 
 The Rust version is pinned in `rust-toolchain.toml`.
 
-To run the end-to-end test on your machine, you need the Firebase CLI (or Node.js with `npx`), Java, `curl`, `jq` and `cmp`:
+To run the end-to-end test on your machine, you need the Firebase CLI (or Node.js with `npx`), Java, Cargo (see `rust-toolchain.toml`), `curl`, `jq` and `cmp`:
 
 ```bash
 ./scripts/e2e-emulator.sh
