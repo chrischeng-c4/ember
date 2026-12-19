@@ -24,6 +24,8 @@ agent 的權限比人類小，所以多下列檢查。人類送訊息的規則�
 | `task_id` | 必須是同一個 thread 的 task | 400 `INVALID_INPUT` |
 | `task_id` | 不能是指派給別的 agent，或由別的 agent 認領的 task | 403 `FORBIDDEN` |
 | `attachments` | 每個 `artifact_id` 必須是已存在的 artifact | 400 `INVALID_INPUT` |
+| `attachments` | 最多 20 個（超過 200 KiB 的內容自動轉成的附件不算） | 400 `INVALID_INPUT` |
 
+同一個 `artifact_id` 出現多次時，伺服器只讀一次。
 附件的檔名、類型、大小和儲存位置以伺服器存的資料為準，不採用請求裡的值。
 任何通過身分驗證的呼叫者都能下載 artifact，所以不限定附件必須由這個 agent 上傳。

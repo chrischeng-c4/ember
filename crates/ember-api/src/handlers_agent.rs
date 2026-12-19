@@ -223,14 +223,26 @@ async fn check_message_task(
     Ok(())
 }
 
+const MAX_ATTACHMENTS: usize = 20;
+
 /// Each attachment must name a stored artifact, and is described by what is
 /// stored, not by what the agent sent.
 async fn stored_attachments(
     state: &AppState,
     requested: Vec<AttachmentRef>,
 ) -> Result<Vec<AttachmentRef>, DomainError> {
-    let mut stored = Vec::with_capacity(requested.len());
+    if requested.len() > MAX_ATTACHMENTS {
+        return Err(DomainError::InvalidInput(format!(
+            "at most {MAX_ATTACHMENTS} attachments are allowed"
+        )));
+    }
+    let mut stored: Vec<AttachmentRef> = Vec::with_capacity(requested.len());
     for attachment in requested {
+        let same = |a: &&AttachmentRef| a.artifact_id == attachment.artifact_id;
+        if let Some(read) = stored.iter().find(same) {
+            stored.push(read.clone());
+            continue;
+        }
         let meta = match state.artifacts.meta(&attachment.artifact_id).await {
             Ok(meta) => meta,
             Err(DomainError::NotFound(_)) => {
