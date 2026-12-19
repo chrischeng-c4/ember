@@ -398,7 +398,10 @@ fn map_fs_err(err: FirestoreError) -> DomainError {
         FirestoreError::InvalidParametersError(_) => DomainError::InvalidInput,
         _ => DomainError::Internal,
     };
-    let shown = kind("the store refused the request".to_owned());
+    let mut shown = kind("the store refused the request".to_owned());
+    if let DomainError::NotFound(what) = &mut shown {
+        "the requested item".clone_into(what);
+    }
     match shown {
         // Expected under concurrent writes; the caller retries or reports it.
         DomainError::Conflict(_) | DomainError::NotFound(_) => {
