@@ -1447,6 +1447,12 @@ mod tests {
         assert_eq!(error.status_code(), 500, "{error:?}");
     }
 
+    #[test]
+    fn a_missing_document_is_reported_in_plain_words() {
+        let shown = store_error("NotFound", "projects/some-project").to_api_body();
+        assert_eq!(shown.message, "not found: the requested item");
+    }
+
     fn lost() -> DomainError {
         DomainError::Conflict("Aborted: Transaction lock timeout.".into())
     }
