@@ -49,7 +49,9 @@ workflows belong in a separate private repository. The server reads its
 configuration from environment variables and from an optional JSON file at
 `EMBER_CONFIG_PATH`; see `crates/ember-infra/src/config.rs`.
 
-Set `EMBER_ALLOWED_UIDS` in production to the Firebase Auth UIDs that may use the hub.
+Set `EMBER_ALLOWED_UIDS` (comma-separated) or `allowed_uids` in the config file to the Firebase Auth UIDs that may use the hub. Without a list, every signed-in user gets `403 Forbidden` and the server writes a warning at startup. Only emulator mode works without a list. This also applies to a local run that does not use the Auth emulator.
+
+When `EMBER_CONFIG_PATH` is set, the file must exist and be valid JSON, or the server does not start.
 
 Do not set `FIREBASE_AUTH_EMULATOR_HOST` in production. It turns on emulator mode, where the server accepts unsigned tokens, so anybody can sign in as any user. The server refuses to start in emulator mode when the project ID does not start with `demo-`, or when it runs on Cloud Run or App Engine. It cannot detect other hosts, such as a virtual machine or Kubernetes, so keep this variable out of every production configuration.
 

@@ -24,3 +24,7 @@ tokio.workspace = true
 tracing.workspace = true
 uuid.workspace = true
 weave-firebase = { workspace = true, features = ["ssr"] }
+
+[dev-dependencies]
+# 測試時產生 RSA key 來簽 ID token；repo 裡不放私鑰。
+aws-lc-rs = "1"

@@ -83,15 +83,9 @@ pub struct EmberInfra {
     pub client_config: ClientConfig,
 }
 
-fn env_non_empty(key: &str) -> Option<String> {
-    std::env::var(key)
-        .ok()
-        .map(|v| v.trim().to_owned())
-        .filter(|v| !v.is_empty())
-}
-
-fn parse_csv_list(raw: &str) -> Vec<String> {
-    raw.split(',')
+/// Trims the entries and drops the blank ones.
+fn non_blank<'a>(entries: impl Iterator<Item = &'a str>) -> Vec<String> {
+    entries
         .map(str::trim)
         .filter(|s| !s.is_empty())
         .map(str::to_owned)
@@ -108,11 +102,22 @@ fn format_emulator_url(host: &str) -> String {
 
 impl EmberRuntimeConfig {
     /// Loads configuration from environment variables, merging an optional JSON file
-    /// at `EMBER_CONFIG_PATH` when present.
+    /// at `EMBER_CONFIG_PATH`. When that variable is set, the file must exist.
     pub fn from_env() -> Result<Self, DomainError> {
+        Self::from_vars(|key| std::env::var(key).ok())
+    }
+
+    /// [`Self::from_env`] with the variables read through `var`.
+    fn from_vars(var: impl Fn(&str) -> Option<String>) -> Result<Self, DomainError> {
+        let env_non_empty = |key: &str| {
+            var(key)
+                .map(|v| v.trim().to_owned())
+                .filter(|v| !v.is_empty())
+        };
+
         let config_path = env_non_empty("EMBER_CONFIG_PATH").map(PathBuf::from);
         let overlay = match &config_path {
-            Some(path) if path.exists() => {
+            Some(path) => {
                 let raw = std::fs::read_to_string(path).map_err(|e| {
                     DomainError::Internal(format!("read config {}: {e}", path.display()))
                 })?;
@@ -120,7 +125,7 @@ impl EmberRuntimeConfig {
                     DomainError::InvalidInput(format!("parse config {}: {e}", path.display()))
                 })?
             }
-            _ => FileConfigOverlay::default(),
+            None => FileConfigOverlay::default(),
         };
 
         let project_id = env_non_empty("EMBER_PROJECT_ID")
@@ -131,11 +136,15 @@ impl EmberRuntimeConfig {
 
         let region = env_non_empty("EMBER_REGION").unwrap_or_else(|| DEFAULT_REGION.to_owned());
 
-        let allowed_uids = env_non_empty("EMBER_ALLOWED_UIDS")
-            .or_else(|| env_non_empty("ALLOWED_USER_UIDS"))
-            .map(|s| parse_csv_list(&s))
-            .or(overlay.allowed_uids)
-            .unwrap_or_default();
+        // A variable with no UID in it (blank or only commas) counts as not set.
+        let allowed_uids = ["EMBER_ALLOWED_UIDS", "ALLOWED_USER_UIDS"]
+            .into_iter()
+            .filter_map(env_non_empty)
+            .map(|raw| non_blank(raw.split(',')))
+            .find(|uids| !uids.is_empty())
+            .unwrap_or_else(|| {
+                non_blank(overlay.allowed_uids.iter().flatten().map(String::as_str))
+            });
 
         let artifact_bucket = env_non_empty("EMBER_ARTIFACT_BUCKET").or(overlay.artifact_bucket);
 
@@ -223,7 +232,6 @@ impl EmberRuntimeConfig {
                 .as_deref()
                 .map(format_emulator_url),
             firestore_emulator_host: self.firestore_emulator_host.clone(),
-            allowed_uids: self.allowed_uids.clone(),
             demo_users: self.demo_users.clone(),
         }
     }
@@ -396,5 +404,97 @@ mod tests {
             .build_infra()
             .await
             .expect("production project starts without the emulator");
+    }
+
+    fn vars(pairs: &[(&str, &str)]) -> impl Fn(&str) -> Option<String> {
+        let map: std::collections::HashMap<String, String> = pairs
+            .iter()
+            .map(|(k, v)| ((*k).to_owned(), (*v).to_owned()))
+            .collect();
+        move |key| map.get(key).cloned()
+    }
+
+    /// Writes `contents` to a new config file and returns its path.
+    fn config_file(contents: &str) -> PathBuf {
+        let path = std::env::temp_dir().join(format!("ember-cfg-{}.json", uuid::Uuid::new_v4()));
+        std::fs::write(&path, contents).expect("write config file");
+        path
+    }
+
+    #[test]
+    fn config_file_values_are_read() {
+        let path = config_file(r#"{"project_id":"from-file","allowed_uids":["uid-a","uid-b"]}"#);
+        let cfg =
+            EmberRuntimeConfig::from_vars(vars(&[("EMBER_CONFIG_PATH", path.to_str().unwrap())]))
+                .expect("load config");
+        std::fs::remove_file(&path).unwrap();
+        assert_eq!(cfg.project_id, "from-file");
+        assert_eq!(cfg.allowed_uids, ["uid-a", "uid-b"]);
+    }
+
+    #[test]
+    fn config_file_with_bad_json_is_an_error() {
+        let path = config_file("{not json");
+        let result =
+            EmberRuntimeConfig::from_vars(vars(&[("EMBER_CONFIG_PATH", path.to_str().unwrap())]));
+        std::fs::remove_file(&path).unwrap();
+        assert!(matches!(result, Err(DomainError::InvalidInput(_))));
+    }
+
+    #[test]
+    fn missing_config_file_stops_startup() {
+        let path = std::env::temp_dir().join(format!("ember-none-{}.json", uuid::Uuid::new_v4()));
+        let err =
+            EmberRuntimeConfig::from_vars(vars(&[("EMBER_CONFIG_PATH", path.to_str().unwrap())]))
+                .expect_err("a configured file that does not exist must be an error");
+        assert!(
+            err.to_string().contains(path.to_str().unwrap()),
+            "unclear error: {err}"
+        );
+    }
+
+    #[test]
+    fn blank_allowlist_means_no_allowlist() {
+        for raw in ["", "   ", ",", " , ,"] {
+            let cfg = EmberRuntimeConfig::from_vars(vars(&[("EMBER_ALLOWED_UIDS", raw)]))
+                .expect("load config");
+            assert!(cfg.allowed_uids.is_empty(), "{raw:?}");
+        }
+
+        let path = config_file(r#"{"allowed_uids":["", "  ", " uid-a "]}"#);
+        let cfg =
+            EmberRuntimeConfig::from_vars(vars(&[("EMBER_CONFIG_PATH", path.to_str().unwrap())]))
+                .expect("load config");
+        std::fs::remove_file(&path).unwrap();
+        assert_eq!(cfg.allowed_uids, ["uid-a"]);
+    }
+
+    #[test]
+    fn blank_allowlist_variable_does_not_hide_the_next_source() {
+        let path = config_file(r#"{"allowed_uids":["uid-file"]}"#);
+        let file = path.to_str().unwrap();
+        let cfg = EmberRuntimeConfig::from_vars(vars(&[
+            ("EMBER_CONFIG_PATH", file),
+            ("EMBER_ALLOWED_UIDS", " , "),
+        ]))
+        .expect("load config");
+        assert_eq!(cfg.allowed_uids, ["uid-file"]);
+
+        let cfg = EmberRuntimeConfig::from_vars(vars(&[
+            ("EMBER_CONFIG_PATH", file),
+            ("EMBER_ALLOWED_UIDS", ","),
+            ("ALLOWED_USER_UIDS", "uid-legacy"),
+        ]))
+        .expect("load config");
+        std::fs::remove_file(&path).unwrap();
+        assert_eq!(cfg.allowed_uids, ["uid-legacy"]);
+    }
+
+    #[test]
+    fn client_config_does_not_carry_the_allowlist() {
+        let json =
+            serde_json::to_string(&in_memory_config("demo-ember", None).client_config()).unwrap();
+        assert!(!json.contains("allowed_uids"), "{json}");
+        assert!(!json.contains("uid-1"), "{json}");
     }
 }

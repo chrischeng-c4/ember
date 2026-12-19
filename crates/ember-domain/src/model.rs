@@ -444,8 +444,6 @@ pub struct ClientConfig {
     #[serde(default)]
     pub firestore_emulator_host: Option<String>,
     #[serde(default)]
-    pub allowed_uids: Vec<String>,
-    #[serde(default)]
     pub demo_users: Vec<DemoUser>,
 }
 
@@ -532,7 +530,6 @@ mod tests {
             app_check_site_key: None,
             auth_emulator_url: Some("http://127.0.0.1:9099".into()),
             firestore_emulator_host: Some("127.0.0.1:8080".into()),
-            allowed_uids: vec!["uid-1".into()],
             demo_users: vec![DemoUser {
                 uid: "uid-1".into(),
                 email: "alice@example.com".into(),
