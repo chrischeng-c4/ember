@@ -1440,6 +1440,12 @@ mod tests {
         assert_eq!((outcome, calls.into_inner()), (Ok(()), 2));
     }
 
+    #[test]
+    fn only_an_invalid_argument_reports_a_closed_transaction() {
+        let error = store_error("Internal", "Transaction is invalid or closed.");
+        assert_eq!(error.status_code(), 500, "{error:?}");
+    }
+
     fn lost() -> DomainError {
         DomainError::Conflict("Aborted: Transaction lock timeout.".into())
     }
