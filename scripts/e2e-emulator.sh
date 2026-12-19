@@ -405,6 +405,12 @@ echo "${AGENTS_AFTER_POLL}" | jq -e --arg id "${AGENT1_ID}" \
   '.[] | select(.id == $id) | .last_polled_at != null' >/dev/null
 echo "PASS [ember poll]: received task_id=${TASK_ID} and updated last_polled_at"
 
+echo "${POLL_JSON}" | jq -e --arg tid "${THREAD_ID}" \
+  '.unread_mentions | length == 1 and .[0].thread_id == $tid' >/dev/null ||
+  { echo "FAIL [ember poll]: the mention is missing: ${POLL_JSON}" >&2; exit 1; }
+"${EMBER_CLI}" --config "${AGENT1_CONFIG}" --json poll | jq -e '.unread_mentions == []' >/dev/null
+echo "PASS [ember poll]: the mention came once"
+
 # -----------------------------------------------------------------------------
 # Scenario 6: Task claim & concurrent double-claim conflict (HTTP 409)
 # -----------------------------------------------------------------------------
@@ -539,7 +545,8 @@ echo "PASS [Memories]: own and shared memories via ember CLI"
 # Memory access rules against the Firestore repository, including concurrent writes.
 (cd "${ROOT_DIR}" && cargo test -p ember-api --test api_contract --locked -- --ignored)
 echo "PASS [Memories]: access rules on Firestore"
-(cd "${ROOT_DIR}" && cargo test -p ember-infra --test firestore_database --locked -- --ignored)
+(cd "${ROOT_DIR}" && cargo test -p ember-infra --test firestore_database \
+  --test firestore_group_queries --locked -- --ignored)
 echo "PASS [Database]: subcollections and collection group queries use the configured database"
 
 # -----------------------------------------------------------------------------
