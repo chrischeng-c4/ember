@@ -170,15 +170,15 @@ mod tests {
         save_config(
             &path,
             &EmberConfig {
-                url: "http://file.local".into(),
+                url: "https://file.local".into(),
                 api_key: "emb_file".into(),
             },
         )
         .expect("save");
 
         let resolved =
-            resolve_credentials(Some("http://flag.local/"), None, Some(&path)).expect("resolve");
-        assert_eq!(resolved.url, "http://flag.local");
+            resolve_credentials(Some("https://flag.local/"), None, Some(&path)).expect("resolve");
+        assert_eq!(resolved.url, "https://flag.local");
         assert_eq!(resolved.api_key, "emb_file");
 
         let _ = fs::remove_dir_all(&dir);
