@@ -16,6 +16,9 @@
 只重試 Firestore 回報的衝突：`ABORTED`、`ALREADY_EXISTS`、`FAILED_PRECONDITION`。
 後兩者表示寫入前文件已被別人改變，重讀一次就能得到正確結果。
 
+交易因為鎖競爭而被關閉後，下一個請求可能回 `INVALID_ARGUMENT`
+（`Transaction is invalid or closed`）。這也是衝突，什麼都沒寫入。
+
 權限規則的拒絕（例如 id 已被別人使用）不是衝突，不重試。
 其他錯誤也不重試。
 
