@@ -497,7 +497,7 @@ fn render_agent_card(state: WorkspaceState, agent: AgentProfile) -> View {
             {description}
             <div class="ember-tags">
                 <span class="ember-tag ember-tag-mono">{format!("Key: {}...", agent.key_prefix)}</span>
-                <span class="ember-tag">{polled}</span>
+                <span class="ember-tag"><span>{polled}</span></span>
             </div>
             <div class="ember-tags">{caps}</div>
             <div class="ember-item-foot">
