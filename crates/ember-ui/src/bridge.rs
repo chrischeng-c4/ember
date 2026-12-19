@@ -433,6 +433,36 @@ pub fn click(id: &str) {
     let _ = id;
 }
 
+/// Milliseconds since the Unix epoch.
+pub fn now_ms() -> f64 {
+    #[cfg(target_arch = "wasm32")]
+    {
+        js_sys::Date::now()
+    }
+    #[cfg(not(target_arch = "wasm32"))]
+    {
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map_or(0.0, |d| d.as_secs_f64() * 1000.0)
+    }
+}
+
+/// The click count of a mouse event: 0 when a key made the click.
+pub fn click_count(event: &weave::Event) -> i32 {
+    #[cfg(target_arch = "wasm32")]
+    {
+        use wasm_bindgen::JsCast;
+        event
+            .dyn_ref::<web_sys::MouseEvent>()
+            .map_or(0, |mouse| mouse.detail())
+    }
+    #[cfg(not(target_arch = "wasm32"))]
+    {
+        let _ = event;
+        0
+    }
+}
+
 /// The id of the element that has the focus, if it has one.
 pub fn focused_id() -> Option<String> {
     #[cfg(target_arch = "wasm32")]

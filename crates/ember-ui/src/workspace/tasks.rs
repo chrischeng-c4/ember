@@ -3,6 +3,7 @@
 #[cfg(test)]
 use ember_domain::{AgentStatus, ApprovalRequest};
 
+use chrono::{DateTime, Utc};
 use ember_domain::{AgentProfile, DecideApprovalRequest, Task, TaskStatus};
 use weave::{View, el, memo, view};
 use weave_surface::{TextFieldOptions, WeaveHandler, text_field};
@@ -35,13 +36,27 @@ fn apply_tasks(state: WorkspaceState, seq: u64, reply: Result<Vec<Task>, bridge:
     }
     state.tasks_applied.1.set(seq);
     let failed = reply.is_err();
+    // The skeleton or the failure message coming or going moves the cards too.
+    let mut moved =
+        !state.tasks_loaded.0.get_untracked() || state.tasks_failed.0.get_untracked() != failed;
     match reply {
         Ok(list) => {
+            moved |= state
+                .tasks
+                .0
+                .with_untracked(|old| places_differ(old, &list));
             if state.tasks.0.with_untracked(|old| *old != list) {
+                if moved {
+                    note_move(state);
+                }
                 state.tasks.1.set(list);
             }
         }
         Err(err) => state.set_error(format!("Failed to load tasks: {err}")),
+    }
+    // Before the cards are drawn again, so no click slips in between.
+    if moved {
+        note_move(state);
     }
     if state.tasks_failed.0.get_untracked() != failed {
         state.tasks_failed.1.set(failed);
@@ -167,13 +182,24 @@ fn visible(state: WorkspaceState, waiting: bool) -> Vec<Task> {
         return Vec::new();
     }
     let filter = state.task_filter.0.get();
-    state.tasks.0.with(|list| {
+    let mut tasks: Vec<Task> = state.tasks.0.with(|list| {
         list.iter()
             .filter(|t| filter.matches(t))
             .filter(|t| (t.status == TaskStatus::WaitingApproval) == waiting)
             .cloned()
             .collect()
-    })
+    });
+    if waiting {
+        // Oldest first: a new request goes to the bottom and moves no card.
+        tasks.sort_by(|a, b| (requested_at(a), &a.id).cmp(&(requested_at(b), &b.id)));
+    }
+    tasks
+}
+
+fn requested_at(task: &Task) -> DateTime<Utc> {
+    task.approval_request
+        .as_ref()
+        .map_or(task.updated_at, |request| request.requested_at)
 }
 
 /// Loading, failure or nothing to show.
@@ -218,9 +244,26 @@ fn render_cards(state: WorkspaceState, tasks: Vec<Task>) -> View {
     )
 }
 
-// Stub for the tests.
-fn accepts_click(_detail: i32, _now: f64, _moved_at: f64) -> bool {
-    true
+/// How long pointer clicks are ignored after the cards change places.
+const SETTLE_MS: f64 = 800.0;
+
+/// Whether a click on a task button is meant for that task. A pointer may have
+/// been aimed at the card that was there a moment ago. `detail` is the click
+/// count, which is 0 for the keyboard and assistive technology.
+fn accepts_click(detail: i32, now: f64, moved_at: f64) -> bool {
+    detail == 0 || now - moved_at >= SETTLE_MS
+}
+
+fn note_move(state: WorkspaceState) {
+    state.tasks_moved_at.1.set(bridge::now_ms());
+}
+
+/// Whether `new` puts other cards, or the same ones elsewhere, than `old`.
+fn places_differ(old: &[Task], new: &[Task]) -> bool {
+    let places = |list: &[Task]| -> Vec<(String, TaskStatus)> {
+        list.iter().map(|t| (t.id.clone(), t.status)).collect()
+    };
+    places(old) != places(new)
 }
 
 /// The task's title with its id, for names that must tell tasks apart.
@@ -264,10 +307,16 @@ fn action_button(
         .attr("class", class)
         .attr("aria-label", format!("{spoken}: {}", task_name(task)))
         .attr("aria-disabled", disabled)
-        .on("click", move |_| match action {
-            TaskAction::Approve => decide_approval(state, task_id.clone(), true),
-            TaskAction::Reject => decide_approval(state, task_id.clone(), false),
-            TaskAction::Cancel => cancel_task(state, task_id.clone()),
+        .on("click", move |ev: weave::Event| {
+            let moved_at = state.tasks_moved_at.0.get_untracked();
+            if !accepts_click(bridge::click_count(&ev), bridge::now_ms(), moved_at) {
+                return;
+            }
+            match action {
+                TaskAction::Approve => decide_approval(state, task_id.clone(), true),
+                TaskAction::Reject => decide_approval(state, task_id.clone(), false),
+                TaskAction::Cancel => cancel_task(state, task_id.clone()),
+            }
         })
         .child(icon.map_or(View::Empty, outline))
         .child(label)
@@ -470,6 +519,8 @@ fn apply_action(
         pending.remove(task_id);
     });
 
+    // The card moves, or a message above the list pushes it.
+    note_move(state);
     match reply {
         Ok(task) => {
             // Lists asked for before this reply do not know about it.
@@ -923,8 +974,8 @@ mod tests {
             status: AgentStatus::Active,
             key_prefix: String::new(),
             last_polled_at: None,
-            created_at: chrono::Utc::now(),
-            updated_at: chrono::Utc::now(),
+            created_at: Utc::now(),
+            updated_at: Utc::now(),
             revoked_at: None,
         }]);
         assert!(list(state).contains("Claimed by deploy-helper"));
