@@ -11,7 +11,7 @@ pub struct Cli {
     pub url: Option<String>,
 
     /// Agent API key (e.g. emb_...).
-    #[arg(long, env = "EMBER_API_KEY", global = true)]
+    #[arg(long, env = "EMBER_API_KEY", hide_env_values = true, global = true)]
     pub api_key: Option<String>,
 
     /// Path to configuration file (default: ~/.config/ember/config.json).
