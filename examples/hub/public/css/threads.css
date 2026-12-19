@@ -424,6 +424,28 @@
   cursor: pointer;
 }
 
+.ember-task-chip {
+  gap: 4px;
+  min-width: 0;
+  max-width: 220px;
+}
+
+.ember-task-chip svg {
+  flex: none;
+  width: 14px;
+  height: 14px;
+}
+
+.ember-task-chip span {
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+/* A title reads as text; an id is in the fixed-width font. */
+.ember-task-chip:not(.ember-task-chip-unknown) {
+  font-family: inherit;
+}
+
 .ember-task-chip-agent {
   border-color: transparent;
   background: var(--md-sys-color-primary-container);
@@ -882,9 +904,17 @@
   }
 
   .ember-composer-box {
+    flex: 0 1 auto;
+    min-height: 0;
     gap: 8px;
     padding: 8px 12px;
+    overflow-y: auto;
   }
+
+  .ember-composer-box > * {
+    flex: none;
+  }
+
 
   .ember-mention-chips {
     flex-wrap: nowrap;
@@ -930,6 +960,32 @@
     flex: 1;
     width: auto;
     min-width: 0;
+  }
+}
+
+/* A short window, as with a keyboard open: the composer keeps the field and
+   Send, and typing "@" still lists the agents. */
+@media (max-width: 860px) and (max-height: 600px) {
+  .ember-composer-box .ember-mention-chips {
+    display: none;
+  }
+
+  .ember-composer-field textarea {
+    height: 48px;
+    padding-block: 10px;
+  }
+
+  .ember-composer-box .ember-send:has(.ember-send-status:not(:empty)) {
+    flex: 1;
+    flex-basis: 0;
+    flex-wrap: nowrap;
+  }
+
+  .ember-composer-box .ember-send-status:not(:empty) {
+    flex: 1;
+    flex-basis: 0;
+    font-size: 12px;
+    line-height: 16px;
   }
 }
 

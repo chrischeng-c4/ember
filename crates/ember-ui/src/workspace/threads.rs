@@ -17,8 +17,9 @@ use super::composer::{
 };
 use super::icons::{self, outline};
 use super::shared::{format_bytes, render_attachment_button};
+use super::shell::render_inline_banners;
 use super::state::{Tab, WorkspaceState};
-use super::tasks::load_tasks;
+use super::tasks::{load_tasks, short_id};
 use super::time::{full_time, time_view};
 use crate::bridge;
 use crate::reactive::reactive_slot;
@@ -544,6 +545,7 @@ fn render_active_thread(state: WorkspaceState) -> View {
             {reactive_slot("div", "ember-message-list", move || render_message_stream(state))}
         </div>
 
+        {render_inline_banners(state)}
         {render_composer(state)}
     }
 }
@@ -585,21 +587,64 @@ fn render_message_stream(state: WorkspaceState) -> View {
     view! { <>{items}{failure}</> }
 }
 
+/// The task of a message, by its title once the tasks are loaded.
+fn task_chip(state: WorkspaceState, task_id: String, agent: bool) -> View {
+    let id = task_id.clone();
+    let title = move || {
+        state.tasks.0.with(|tasks| {
+            tasks
+                .iter()
+                .find(|t| t.id == id && !t.title.trim().is_empty())
+                .map(|t| t.title.clone())
+        })
+    };
+    let kind = if agent {
+        "ember-task-chip ember-task-chip-agent"
+    } else {
+        "ember-task-chip"
+    };
+    let class = {
+        let title = title.clone();
+        move || match title() {
+            Some(_) => kind.to_owned(),
+            None => format!("{kind} ember-task-chip-unknown"),
+        }
+    };
+    let hint = {
+        let (title, id) = (title.clone(), task_id.clone());
+        move || match title() {
+            Some(title) => format!("{title} ({id})"),
+            None => format!("Task {id}"),
+        }
+    };
+    let spoken = {
+        let (title, id) = (title.clone(), task_id.clone());
+        move || {
+            let name = title().unwrap_or_else(|| short_id(&id).to_owned());
+            format!("Task: {name}")
+        }
+    };
+    let text = move || title().unwrap_or_else(|| format!("Task {}", short_id(&task_id)));
+    view! {
+        <button
+            type="button"
+            class=class
+            title=hint
+            aria-label=spoken
+            on:click=move |_| state.show_tab(Tab::Tasks)
+        >
+            {outline(icons::TASKS)}
+            <span>{text}</span>
+        </button>
+    }
+}
+
 fn render_message(state: WorkspaceState, msg: Message, uid: &str) -> View {
     let agent_task = msg.role != MessageRole::Human;
-    let task_badge = msg.task_id.as_ref().map_or(View::Empty, |tid| {
-        let label = format!("Task {tid}");
-        let cls = if agent_task {
-            "ember-task-chip ember-task-chip-agent"
-        } else {
-            "ember-task-chip"
-        };
-        view! {
-            <button type="button" class=cls on:click=move |_| state.active_tab.1.set(Tab::Tasks)>
-                {label}
-            </button>
-        }
-    });
+    let task_badge = msg
+        .task_id
+        .clone()
+        .map_or(View::Empty, |tid| task_chip(state, tid, agent_task));
     let attachments = if msg.attachments.is_empty() {
         View::Empty
     } else {
@@ -675,7 +720,7 @@ fn render_message(state: WorkspaceState, msg: Message, uid: &str) -> View {
 /// What the copy button says afterwards.
 fn report_copy(state: WorkspaceState, worked: bool) {
     state.clear_error();
-    state.notice_banner.1.set(None);
+    state.clear_notice();
     if worked {
         state.set_notice("Thread ID copied.");
     } else {

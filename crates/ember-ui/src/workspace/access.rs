@@ -96,7 +96,7 @@ fn remove_access(state: WorkspaceState) {
     forget_user(state);
     state.account.1.set(account);
     state.clear_error();
-    state.notice_banner.1.set(None);
+    state.clear_notice();
     show(state, Access::Denied);
 }
 

@@ -6,7 +6,7 @@ use ember_domain::{AgentProfile, ClientConfig, MemoryEntry, Message, Task, TaskS
 use weave::{ReadSignal, WriteSignal, signal};
 
 use super::composer::Staged;
-use crate::bridge::AuthUser;
+use crate::bridge::{self, AuthUser};
 
 /// What the access check said about the signed-in account.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -133,6 +133,11 @@ pub(super) struct WorkspaceState {
     pub(super) active_tab: SignalPair<Tab>,
     pub(super) error_banner: SignalPair<Option<String>>,
     pub(super) notice_banner: SignalPair<Option<String>>,
+    /// The success message stays until it is dismissed.
+    notice_lasts: SignalPair<bool>,
+    notice_holds: SignalPair<BTreeSet<Hold>>,
+    /// Number of the newest countdown; older ones close nothing.
+    notice_timer: SignalPair<u64>,
     pub(super) push_enabled: SignalPair<bool>,
 
     // Whether the signed-in account may use the workspace.
@@ -249,6 +254,9 @@ impl WorkspaceState {
             active_tab: signal(Tab::Threads),
             error_banner: signal(None),
             notice_banner: signal(None),
+            notice_lasts: signal(false),
+            notice_holds: signal(BTreeSet::new()),
+            notice_timer: signal(0),
             push_enabled: signal(false),
 
             access: signal(Access::Checking),
@@ -346,36 +354,94 @@ impl WorkspaceState {
             self.confirm_error.1.set(None);
             self.confirm.1.set(None);
         }
+        if old != tab {
+            self.release_banner();
+        }
         self.active_tab.1.set(tab);
     }
 
     pub(super) fn set_error(self, message: impl Into<String>) {
-        self.error_banner.1.set(Some(message.into()));
+        self.change_error(Some(message.into()));
     }
 
     pub(super) fn clear_error(self) {
-        self.error_banner.1.set(None);
+        self.change_error(None);
     }
 
+    fn change_error(self, error: Option<String>) {
+        if self.error_banner.0.get_untracked() != error {
+            self.error_banner.1.set(error);
+            // The banners are drawn again.
+            self.release_banner();
+        }
+    }
+
+    /// A success message, which closes by itself.
     pub(super) fn set_notice(self, message: impl Into<String>) {
-        self.notice_banner.1.set(Some(message.into()));
+        self.show_notice(Some(message.into()), false);
     }
 
     /// A success message that asks the user to do something: only Dismiss closes it.
     pub(super) fn set_lasting_notice(self, message: impl Into<String>) {
-        self.set_notice(message);
+        self.show_notice(Some(message.into()), true);
     }
 
     pub(super) fn clear_notice(self) {
-        self.notice_banner.1.set(None);
+        self.show_notice(None, false);
+    }
+
+    fn show_notice(self, message: Option<String>, lasting: bool) {
+        self.notice_lasts.1.set(lasting);
+        self.notice_banner.1.set(message);
+        self.release_banner();
     }
 
     /// Says that something keeps the success message open, or no longer does.
-    pub(super) fn hold_notice(self, _hold: Hold, _on: bool) {}
+    pub(super) fn hold_notice(self, hold: Hold, on: bool) {
+        if self.notice_holds.0.with_untracked(|h| h.contains(&hold)) == on {
+            return;
+        }
+        self.notice_holds.1.update(|holds| {
+            if on {
+                holds.insert(hold);
+            } else {
+                holds.remove(&hold);
+            }
+        });
+        self.restart_notice();
+    }
+
+    /// The banner that the pointer or the focus was on is gone, without an event.
+    fn release_banner(self) {
+        self.notice_holds
+            .1
+            .update(|holds| holds.retain(|hold| *hold == Hold::PageHidden));
+        self.restart_notice();
+    }
+
+    /// Gives the message its whole time again, unless something keeps it open.
+    fn restart_notice(self) {
+        let timer = self.notice_timer.0.get_untracked() + 1;
+        self.notice_timer.1.set(timer);
+        let stays = self.notice_banner.0.with_untracked(Option::is_none)
+            || self.notice_lasts.0.get_untracked()
+            || !self.notice_holds.0.with_untracked(BTreeSet::is_empty);
+        if stays {
+            return;
+        }
+        bridge::after(NOTICE_MS, move || {
+            if self.notice_timer.0.get_untracked() == timer {
+                self.clear_notice();
+            }
+        });
+    }
 }
 
+/// How long a success message stays.
+const NOTICE_MS: u32 = 6_000;
+
 /// What keeps a success message from closing by itself.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 pub(super) enum Hold {
     Pointer,
     Focus,

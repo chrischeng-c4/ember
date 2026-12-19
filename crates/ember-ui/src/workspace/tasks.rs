@@ -268,7 +268,7 @@ fn places_differ(old: &[Task], new: &[Task]) -> bool {
 }
 
 /// The first eight characters, as much of an id as people are shown.
-fn short_id(id: &str) -> &str {
+pub(super) fn short_id(id: &str) -> &str {
     id.char_indices().nth(8).map_or(id, |(end, _)| &id[..end])
 }
 

@@ -628,6 +628,27 @@ pub fn rewrite_times(text: impl Fn(&str) -> Option<String>) {
     let _ = text;
 }
 
+/// Tells whether the page is hidden, now and on every change.
+pub fn on_visibility(changed: impl Fn(bool) + 'static) {
+    #[cfg(target_arch = "wasm32")]
+    if let Some(document) = web_sys::window().and_then(|w| w.document()) {
+        use wasm_bindgen::JsCast;
+        changed(document.hidden());
+        let watched = document.clone();
+        let listener =
+            wasm_bindgen::closure::Closure::<dyn FnMut()>::new(move || changed(watched.hidden()));
+        let added = document.add_event_listener_with_callback(
+            "visibilitychange",
+            listener.as_ref().unchecked_ref(),
+        );
+        if added.is_ok() {
+            listener.forget();
+        }
+    }
+    #[cfg(not(target_arch = "wasm32"))]
+    let _ = changed;
+}
+
 /// Runs `task` once, `ms` milliseconds from now.
 pub fn after(ms: u32, task: impl FnOnce() + 'static) {
     #[cfg(target_arch = "wasm32")]

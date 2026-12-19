@@ -71,6 +71,7 @@ pub fn workspace_view(app_name: String) -> View {
 
 fn bootstrap_workspace(state: WorkspaceState) {
     bridge::every_minute(time::refresh_times);
+    bridge::on_visibility(move |hidden| state.hold_notice(state::Hold::PageHidden, hidden));
 
     // Deep links from push notification clicks (`/?thread=...&task=...`).
     if let Some(task_id) = bridge::query_param("task")
@@ -155,7 +156,7 @@ fn adopt_user(state: WorkspaceState, user: bridge::AuthUser) {
     if other {
         forget_user(state);
         state.clear_error();
-        state.notice_banner.1.set(None);
+        state.clear_notice();
     }
     state.account.1.set(Some(user.uid.clone()));
     state.auth_user.1.set(Some(user));

@@ -1,7 +1,7 @@
 //! Workspace frame: header, banners and navigation around the four screens.
 
 use ember_domain::{DevicePlatform, RegisterDeviceRequest, Task, TaskStatus, Thread};
-use weave::{View, view};
+use weave::{View, el, view};
 use weave_surface::{
     BannerOptions, BannerSeverity, ButtonAction, ButtonAppearance, ButtonOptions,
     IconButtonOptions, MaterialSymbol, MenuOptions, MenuPlacement, ProgressIndicatorOptions,
@@ -13,7 +13,7 @@ use weave_surface::{
 use super::agents::render_agents_tab;
 use super::icons::{self, logo, outline};
 use super::memories::render_memories_tab;
-use super::state::{Access, Tab, WorkspaceState};
+use super::state::{Access, Hold, Tab, WorkspaceState};
 use super::tasks::render_tasks_tab;
 use super::threads::render_threads_tab;
 use crate::bridge::{self, AuthUser};
@@ -192,24 +192,52 @@ fn trigger_enable_push(state: WorkspaceState) {
 }
 
 pub(super) fn render_banners(state: WorkspaceState) -> View {
+    banners(state, "ember")
+}
+
+/// The same messages between the conversation and its composer, where phones
+/// show them. The styles show one of the two places.
+pub(super) fn render_inline_banners(state: WorkspaceState) -> View {
+    reactive_slot("div", "ember-banners ember-banners-inline", move || {
+        banners(state, "ember-inline")
+    })
+}
+
+fn banners(state: WorkspaceState, prefix: &str) -> View {
     let mut nodes: Vec<View> = Vec::new();
     if let Some(err) = state.error_banner.0.get() {
         nodes.extend(dismissible(
-            "ember-error",
+            &format!("{prefix}-error"),
             &err,
             BannerSeverity::Error,
             move || state.clear_error(),
         ));
     }
     if let Some(msg) = state.notice_banner.0.get() {
-        nodes.extend(dismissible(
-            "ember-notice",
-            &msg,
-            BannerSeverity::Success,
-            move || state.notice_banner.1.set(None),
-        ));
+        nodes.extend(
+            dismissible(
+                &format!("{prefix}-notice"),
+                &msg,
+                BannerSeverity::Success,
+                move || state.clear_notice(),
+            )
+            .map(|banner| held_open(state, banner)),
+        );
     }
     View::Fragment(nodes)
+}
+
+/// Keeps the success message while the pointer or the focus is on it.
+fn held_open(state: WorkspaceState, banner: View) -> View {
+    let hold = move |what, on| move |_| state.hold_notice(what, on);
+    el("div")
+        .attr("class", "ember-banner-hold")
+        .on("pointerenter", hold(Hold::Pointer, true))
+        .on("pointerleave", hold(Hold::Pointer, false))
+        .on("focusin", hold(Hold::Focus, true))
+        .on("focusout", hold(Hold::Focus, false))
+        .child(banner)
+        .into()
 }
 
 fn dismissible(
