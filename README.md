@@ -57,4 +57,4 @@ Do not set `FIREBASE_AUTH_EMULATOR_HOST` in production. It turns on emulator mod
 
 ## License
 
-MIT
+[MIT](LICENSE)
