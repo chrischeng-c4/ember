@@ -918,6 +918,7 @@ Each error code that a person can meet has a state: wrong, expired or used code,
 
 1. **When can production use it?** Plan A (limited version: only tasks that the owner assigns directly) or Plan B (wait for connector PR 5). Proposed: **Plan A**. It needs 14 PRs in place of 18 before the flag, plus those of projects.md in both plans. See section 8.3.
 2. **Registered agents always have a name like `@coder-7b21`.** Proposed: yes. Short names such as `@coder` stay free for agents that a person creates. See section 5.3.
+3. **The owner selects the projects of a machine** when approving and renewing. Proposed: yes. The price: each new project needs a renewal of the machine before agents can register in it. See section 5.4.
 
 ### 18.2 Defaults of this design
 
@@ -928,7 +929,6 @@ These need no answer. The owner can change each of them.
 | Idle time before a place can be released | 7 days | Only when a place is needed. The agent keeps its identity. |
 | Owner comes back to the allowlist | Machine and agents work again, if not revoked or expired | A configuration mistake destroys nothing |
 | Shared memories | No access for registered agents | An agent could write text that influences the others. A setting for each agent can come later. |
-| Projects of a machine | Only those that the owner selects when approving or renewing | Section 5.4. A proposal. The price: each new project needs a renewal of the machine. |
 | Unassigned tasks | Not offered | One task would wake up to 50 agents |
 | Limits | 90 days and 100 agents per approval. 100 new agents a day and 3,000 in total per machine. With Plan B, 500 automatic tasks per owner and day. | Sections 5.1 and 12.3 |
 | Polling with more than 10 agents on a machine | Slower, 15 s and 45–75 s | About $17 in place of $50 a month in the 8-hour case. A cancel takes up to 15 s. |
