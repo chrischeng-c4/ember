@@ -1354,9 +1354,9 @@ mod tests {
         for code in [
             "NotFound",
             "Aborted",
-            "PERMISSION_DENIED",
-            "UNAUTHENTICATED",
-            "INVALID_ARGUMENT",
+            "PermissionDenied",
+            "Unauthenticated",
+            "InvalidArgument",
             "Unavailable",
         ] {
             let raw =
@@ -1387,6 +1387,55 @@ mod tests {
         assert!(matches!(closed, DomainError::Conflict(_)), "{closed:?}");
         let other = error("message: \"bad value\"");
         assert!(!matches!(other, DomainError::Conflict(_)), "{other:?}");
+    }
+
+    /// A store error as the crate reports it: the code is the `Debug` form of
+    /// the gRPC code, such as `FailedPrecondition`.
+    fn store_error(code: &str, details: &str) -> DomainError {
+        map_fs_err(FirestoreError::DatabaseError(
+            firestore::errors::FirestoreDatabaseError::new(
+                firestore::errors::FirestoreErrorPublicGenericDetails::new(code.to_owned()),
+                details.to_owned(),
+                false,
+            ),
+        ))
+    }
+
+    #[test]
+    fn codes_are_read_as_the_crate_spells_them() {
+        let status = |code| store_error(code, "").status_code();
+        assert_eq!(status("FailedPrecondition"), 409);
+        assert_eq!(status("AlreadyExists"), 409);
+        assert_eq!(status("Aborted"), 409);
+        assert_eq!(status("NotFound"), 404);
+        assert_eq!(status("InvalidArgument"), 400);
+        // The server's own access to the store, not the caller's.
+        assert_eq!(status("PermissionDenied"), 500);
+        assert_eq!(status("Unauthenticated"), 500);
+        // A query without its index is a deployment fault, not a lost write.
+        let missing = store_error("FailedPrecondition", "The query requires an index.");
+        assert_eq!(missing.status_code(), 500);
+        let missing = store_error(
+            "FailedPrecondition",
+            "The query requires a COLLECTION_GROUP_ASC index for collection messages.",
+        );
+        assert_eq!(missing.status_code(), 500);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_failed_precondition_is_retried() {
+        let calls = AtomicU32::new(0);
+        let outcome = retry_contention(|| {
+            let call = calls.fetch_add(1, Ordering::SeqCst);
+            async move {
+                match call {
+                    0 => Err(store_error("FailedPrecondition", "stale")),
+                    _ => Ok(()),
+                }
+            }
+        })
+        .await;
+        assert_eq!((outcome, calls.into_inner()), (Ok(()), 2));
     }
 
     fn lost() -> DomainError {
