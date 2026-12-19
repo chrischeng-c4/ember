@@ -264,3 +264,34 @@ fn the_same_account_reported_again_is_not_checked_again() {
         assert_eq!(access(state), before);
     }
 }
+
+#[test]
+fn check_again_clears_what_the_last_copy_said() {
+    let state = signed_in(Err(denied()));
+    state.uid_copied.1.set(Some(true));
+    begin_check(state);
+    assert_eq!(state.uid_copied.0.get_untracked(), None);
+}
+
+#[test]
+fn every_screen_has_a_title_that_can_take_the_focus() {
+    use super::super::agents::render_agents_tab;
+    use super::super::memories::render_memories_tab;
+    use super::super::tasks::render_tasks_tab;
+    use super::super::threads::render_threads_tab;
+
+    let screens: [fn(WorkspaceState) -> View; 4] = [
+        render_threads_tab,
+        render_tasks_tab,
+        render_agents_tab,
+        render_memories_tab,
+    ];
+    for render in screens {
+        let out = weave::render(render(WorkspaceState::new())).html;
+        assert_eq!(
+            out.matches("<h2 id=\"ember-screen-title\" tabindex=\"-1\"").count(),
+            1,
+            "{out}"
+        );
+    }
+}
