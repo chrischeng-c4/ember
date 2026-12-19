@@ -467,6 +467,26 @@ fn render_message_stream(state: WorkspaceState) -> View {
     View::Fragment(items)
 }
 
+fn render_composer(_state: WorkspaceState) -> View {
+    View::Empty
+}
+
+fn render_staged(_state: WorkspaceState) -> View {
+    View::Empty
+}
+
+fn render_mention_list(_state: WorkspaceState) -> View {
+    View::Empty
+}
+
+fn render_dispatch_options(_state: WorkspaceState) -> View {
+    View::Empty
+}
+
+fn render_send_row(_state: WorkspaceState, _thread_id: String) -> View {
+    View::Empty
+}
+
 fn send_message(state: WorkspaceState, thread_id: String) {
     let content = state.composer_text.0.get_untracked().trim().to_owned();
     if content.is_empty() {
@@ -535,34 +555,241 @@ fn send_message(state: WorkspaceState, thread_id: String) {
 
 #[cfg(test)]
 mod tests {
-    use super::*;
     use chrono::Utc;
+    use ember_domain::{AttachmentRef, ThreadStatus};
 
+    use super::super::composer::{Staged, UploadStatus};
     use super::super::test_support::assert_download_button;
+    use super::*;
+    use crate::bridge::AuthUser;
+
+    fn html(view: View) -> String {
+        weave::render(view).html
+    }
+
+    fn signed_in() -> WorkspaceState {
+        let state = WorkspaceState::new();
+        state.auth_user.1.set(Some(AuthUser {
+            uid: "user-a".into(),
+            email: "a@example.test".into(),
+            display_name: "Alice".into(),
+            is_demo: false,
+        }));
+        state
+    }
+
+    fn message(id: &str, role: MessageRole, author: &str, content: &str) -> Message {
+        Message {
+            id: id.into(),
+            thread_id: "thread-1".into(),
+            role,
+            author_id: author.into(),
+            author_name: author.into(),
+            content: content.into(),
+            mentions: Vec::new(),
+            task_id: None,
+            attachments: Vec::new(),
+            content_offloaded: false,
+            created_at: Utc::now(),
+        }
+    }
+
+    fn show_messages(state: WorkspaceState, messages: Vec<Message>) {
+        state.selected_thread_id.1.set(Some("thread-1".into()));
+        state.messages_for.1.set(Some("thread-1".into()));
+        state.messages.1.set(messages);
+    }
+
+    fn thread(id: &str, unread: bool) -> Thread {
+        Thread {
+            id: id.into(),
+            title: format!("Title {id}"),
+            participants: Vec::new(),
+            active_agent_id: None,
+            status: ThreadStatus::Open,
+            last_message_at: None,
+            last_message_preview: None,
+            unread_by: [("user-a".to_owned(), unread)].into(),
+            created_by: "user-a".into(),
+            created_at: Utc::now(),
+            updated_at: Utc::now(),
+        }
+    }
+
+    fn agent(slug: &str, status: AgentStatus) -> AgentProfile {
+        AgentProfile {
+            id: format!("id-{slug}"),
+            name: slug.into(),
+            slug: slug.into(),
+            description: String::new(),
+            capabilities: Vec::new(),
+            status,
+            key_prefix: String::new(),
+            last_polled_at: None,
+            created_at: Utc::now(),
+            updated_at: Utc::now(),
+            revoked_at: None,
+        }
+    }
+
+    fn staged(key: u64, name: &str, status: UploadStatus) -> Staged {
+        Staged {
+            key,
+            name: name.into(),
+            size_bytes: 2048,
+            status,
+        }
+    }
 
     #[test]
     fn message_attachments_are_download_buttons_not_links() {
         let state = WorkspaceState::new();
-        state.messages.1.set(vec![Message {
-            id: "m1".into(),
-            thread_id: "thread-1".into(),
-            role: MessageRole::Human,
-            author_id: "user-a".into(),
-            author_name: "Alice".into(),
-            content: "see file".into(),
-            mentions: Vec::new(),
-            task_id: None,
-            attachments: vec![ember_domain::AttachmentRef {
-                artifact_id: "a1".into(),
-                filename: "報告.txt".into(),
-                content_type: "text/plain".into(),
-                size_bytes: 512,
-                gcs_uri: None,
-            }],
-            content_offloaded: false,
-            created_at: Utc::now(),
-        }]);
-        let html = weave::render(render_message_stream(state)).html;
-        assert_download_button(&html, "報告.txt (512 B)");
+        let mut msg = message("m1", MessageRole::Human, "user-a", "see file");
+        msg.attachments = vec![AttachmentRef {
+            artifact_id: "a1".into(),
+            filename: "報告.txt".into(),
+            content_type: "text/plain".into(),
+            size_bytes: 512,
+            gcs_uri: None,
+        }];
+        show_messages(state, vec![msg]);
+        let out = html(render_message_stream(state));
+        assert_download_button(&out, "報告.txt (512 B)");
+    }
+
+    #[test]
+    fn message_text_stays_text_and_own_messages_are_marked() {
+        let state = signed_in();
+        show_messages(
+            state,
+            vec![
+                message("m1", MessageRole::Human, "user-a", "<img src=x>"),
+                message("m2", MessageRole::Agent, "bot", "done"),
+                message("m3", MessageRole::System, "system", "Task dispatched."),
+            ],
+        );
+        let out = html(render_message_stream(state));
+        assert!(out.contains("&lt;img src=x&gt;"), "{out}");
+        assert!(!out.contains("<img"), "{out}");
+        assert_eq!(out.matches("ember-msg-mine").count(), 1, "{out}");
+        assert!(out.contains("ember-msg-system"), "{out}");
+    }
+
+    #[test]
+    fn lists_show_skeletons_until_they_are_loaded() {
+        let state = signed_in();
+        let list = html(render_thread_list(state));
+        assert!(list.contains("ember-skeleton"), "{list}");
+        assert!(!list.contains("No threads yet"), "{list}");
+        state.threads_loaded.1.set(true);
+        assert!(html(render_thread_list(state)).contains("No threads yet"));
+
+        show_messages(state, vec![message("m1", MessageRole::Agent, "bot", "old")]);
+        state.selected_thread_id.1.set(Some("thread-2".into()));
+        let stream = html(render_message_stream(state));
+        assert!(stream.contains("ember-skeleton"), "{stream}");
+        assert!(!stream.contains("old"), "{stream}");
+    }
+
+    #[test]
+    fn thread_rows_mark_the_selection_and_unread() {
+        let state = signed_in();
+        state.threads_loaded.1.set(true);
+        state
+            .threads
+            .1
+            .set(vec![thread("t1", false), thread("t2", true)]);
+        state.selected_thread_id.1.set(Some("t1".into()));
+        let out = html(render_thread_list(state));
+        assert_eq!(out.matches("aria-current=\"true\"").count(), 1, "{out}");
+        assert_eq!(out.matches("aria-label=\"Unread\"").count(), 1, "{out}");
+        assert!(out.contains("id=\"ember-thread-t2\""), "{out}");
+    }
+
+    #[test]
+    fn the_message_field_is_a_combobox_for_the_mention_list() {
+        let out = html(render_composer(signed_in()));
+        assert!(out.contains("role=\"combobox\""), "{out}");
+        assert!(
+            out.contains("aria-controls=\"ember-mention-list\""),
+            "{out}"
+        );
+        assert!(out.contains("aria-autocomplete=\"list\""), "{out}");
+        assert!(out.contains("for=\"ember-composer\""), "{out}");
+    }
+
+    #[test]
+    fn mention_list_offers_active_agents_with_one_selected() {
+        let state = signed_in();
+        state.agents.1.set(vec![
+            agent("alpha", AgentStatus::Active),
+            agent("gone", AgentStatus::Revoked),
+            agent("beta", AgentStatus::Active),
+        ]);
+        state.composer_text.1.set("@".into());
+        state.composer_caret.1.set(1);
+        state.mention_index.1.set(1);
+        let out = html(render_mention_list(state));
+        assert_eq!(out.matches("role=\"option\"").count(), 2, "{out}");
+        assert_eq!(out.matches("aria-selected=\"true\"").count(), 1, "{out}");
+        assert!(!out.contains("gone"), "{out}");
+
+        state.mention_dismissed.1.set(Some(0));
+        assert!(!html(render_mention_list(state)).contains("role=\"option\""));
+    }
+
+    #[test]
+    fn staged_files_show_progress_failure_and_removal() {
+        let state = signed_in();
+        state.staged.1.set(vec![
+            staged(1, "up.bin", UploadStatus::Uploading(60)),
+            staged(2, "bad.bin", UploadStatus::Failed("network error".into())),
+        ]);
+        let out = html(render_staged(state));
+        assert!(out.contains("role=\"progressbar\""), "{out}");
+        assert!(
+            out.contains("aria-label=\"Cancel upload of up.bin\""),
+            "{out}"
+        );
+        assert!(out.contains("network error"), "{out}");
+        assert!(out.contains("Retry"), "{out}");
+        assert!(out.contains("aria-label=\"Remove bad.bin\""), "{out}");
+        assert!(out.contains("2.0 KiB"), "{out}");
+    }
+
+    #[test]
+    fn send_row_shows_progress_and_why_it_waits() {
+        let state = signed_in();
+        state
+            .staged
+            .1
+            .set(vec![staged(1, "up.bin", UploadStatus::Uploading(1))]);
+        let waiting = html(render_send_row(state, "t1".into()));
+        assert!(
+            waiting.contains("Waiting for the upload to finish."),
+            "{waiting}"
+        );
+        assert!(waiting.contains("aria-disabled=\"true\""), "{waiting}");
+
+        state.sending.1.set(true);
+        let busy = html(render_send_row(state, "t1".into()));
+        assert!(busy.contains("Sending"), "{busy}");
+        assert!(busy.contains("Posting message..."), "{busy}");
+    }
+
+    #[test]
+    fn dispatch_options_offer_assignee_and_steps() {
+        let state = signed_in();
+        state.agents.1.set(vec![
+            agent("alpha", AgentStatus::Active),
+            agent("gone", AgentStatus::Revoked),
+        ]);
+        assert_eq!(html(render_dispatch_options(state)), "");
+        state.dispatch_as_task.1.set(true);
+        let out = html(render_dispatch_options(state));
+        assert!(out.contains("Assign to"), "{out}");
+        assert!(out.contains("Max steps"), "{out}");
+        assert!(out.contains("@alpha"), "{out}");
+        assert!(!out.contains("@gone"), "{out}");
     }
 }

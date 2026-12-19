@@ -4,6 +4,7 @@
 
 mod agents;
 mod auth;
+mod composer;
 mod icons;
 mod memories;
 mod shared;
