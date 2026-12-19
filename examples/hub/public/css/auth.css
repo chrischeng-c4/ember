@@ -10,6 +10,11 @@
   color: var(--md-sys-color-on-surface-variant);
 }
 
+/* The sign-in screen has no header: the card carries the brand. */
+.ember-shell:has(.ember-auth-gate) .ember-header {
+  display: none;
+}
+
 .ember-auth-gate {
   flex: 1;
   display: flex;
