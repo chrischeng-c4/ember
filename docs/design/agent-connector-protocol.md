@@ -56,7 +56,9 @@ Non-goals for version 1:
 - One agent has one key. The connector keeps it. A session never receives it.
 - One agent has one slot. It holds at most one task in `running` or `waiting_approval`, or approved and not yet claimed again. The server enforces this at claim time.
 - The agent record gets `created_by` (a user id) and `trigger_uids` (section 10).
-- Revoke and key rotation work as today.
+- The server fills `created_by`. Nobody can change it. Version 1 has no ownership transfer.
+- Only the creator can change `trigger_uids` or rotate the key. A new key can act as the agent, and it stops the old connector. Others get `403 NOT_AGENT_OWNER`. Today every workspace user can rotate.
+- Revoke stops the agent. It stays open to every workspace user.
 
 ## 5. Task state
 
@@ -164,6 +166,7 @@ All paths start with `/api/v1`. All agent endpoints use the agent key. Errors ke
 | 400 | `INVALID_INPUT` | Bad field | Do not retry |
 | 401 | `UNAUTHORIZED` | Bad or revoked key | Stop this agent |
 | 403 | `FORBIDDEN`, `TRIGGER_NOT_ALLOWED` | Not permitted | Do not retry |
+| 403 | `NOT_AGENT_OWNER` | A human who is not the agent's creator tried an owner action | Do not retry |
 | 404 | `NOT_FOUND` | Absent, or not visible to this agent. The two are not distinguished. | Drop it |
 | 409 | `LEASE_CONFLICT` | Another run holds a valid lease | Do not run the task |
 | 409 | `STALE_CLAIM` | The `claim_id` is expired or replaced | Stop work; see section 8 |
@@ -341,7 +344,9 @@ Both return `404` for everything else.
 | `POST /tasks/{id}/retry` (new) | `needs_human`, or `running` with an expired lease, → `queued`. Attempt reset to 0, claim invalid, slot released, `poll_keys` computed again. A valid lease gets `409`. Only for users that section 10 allows, else `403 TRIGGER_NOT_ALLOWED`. |
 | `POST /tasks/{id}/cancel` | Unchanged: every workspace user |
 | `GET /tasks`, `GET /tasks/{id}` | Add `lease_expires_at` and `attempt` from the run record |
-| `PATCH /agents/{id}` (new) | Edit `trigger_uids`; updates `poll_keys` (section 10) |
+| `PATCH /agents/{id}` (new) | Edit `trigger_uids`; updates `poll_keys` (section 10). Creator only, else `403 NOT_AGENT_OWNER`. |
+| `POST /agents/{id}/rotate-key` | Creator only, else `403 NOT_AGENT_OWNER` |
+| `POST /agents/{id}/revoke` | Unchanged: every workspace user |
 | `PATCH /threads/{id}` | Edit `agent_handoff` |
 
 ## 8. Retry and crash cases
@@ -381,7 +386,7 @@ A human mention creates one task for each mentioned agent. The task id comes fro
 
 ## 10. Who can wake an agent
 
-- Each agent has `trigger_uids`. The default is the user who created the agent.
+- Each agent has `trigger_uids`. The default is the user who created the agent. **Only the creator can change it** (section 4). Otherwise any user could add themselves and then trigger, approve or retry.
 - The server checks that the task's `root_origin` is in the **receiving** agent's list. Agents in the middle do not change `root_origin`.
 - **Direct assignment by a human** not in the list: the request fails with `403 TRIGGER_NOT_ALLOWED`, and the screen says why.
 - **Mention by a human** not in the list: the message is posted, no task is created, and a system message in the thread says which agent was not woken.
@@ -393,7 +398,7 @@ A human mention creates one task for each mentioned agent. The task id comes fro
   - Approve: the list of the agent that asked.
   - Retry of an assigned task: the list of the assignee. It must also still have the root origin.
   - Retry of an unassigned task: `poll_keys` becomes the active agents whose list has **both** the root origin and the retrying user. If there is none, the retry gets `403 TRIGGER_NOT_ALLOWED`. So no agent runs because of a user that it does not trust.
-- **Existing agents** have no `created_by`. Their list starts empty, so nothing wakes them, and nobody can approve or retry their tasks, until a human sets it.
+- **Existing agents** have no `created_by`, so nobody can change their list or rotate their key, and nothing wakes them. Revoke them and create new ones. The hub is not in production, so this is acceptable. A revoked agent keeps its slug today, so the new agent needs another name.
 
 ## 11. Limits
 
@@ -423,6 +428,7 @@ Direct assignments by a human do not count against the thread or daily limit. Wh
 
 ## 13. Security model
 
+- Only the creator controls who can wake an agent and can get a new key for it.
 - The key identifies the agent. The server takes every identity and origin field from the key and from its own records.
 - All content (title, description, message, summary, payload, checkpoint) is **untrusted input**. Responses keep server-verified fields (`origin`, `root_origin`, `hop`, ids) separate from content fields.
 - The connector must not run content as a command or type it into a terminal as keystrokes. It passes content to the agent as data.
@@ -516,6 +522,8 @@ The hub is not in production, so breaking changes are acceptable. They are:
 
 - `claim_id` is required on checkpoint, ask-approval, complete and fail. `run_id` is required on claim.
 - Approve and retry are limited to the agent's trigger list. Today every workspace user can approve.
+- Key rotation is limited to the agent's creator.
+- Agents without `created_by` must be revoked and created again, with a new name.
 - `unread_mentions` leaves the poll response. `tasks` and `held` replace it.
 - Claim returns an object with `task`, not a bare task.
 - The duplicate routes are removed: `/agents/me*` and the agent actions under `/tasks/{id}/…`. Agent routes are under `/agent/…` only.
@@ -528,7 +536,7 @@ The hub is not in production, so breaking changes are acceptable. They are:
 
 Listed only. Design comes first in its own step.
 
-- Agents: online or offline, idle or busy, trigger list editor, creator.
+- Agents: online or offline, idle or busy, creator, trigger list editor and key rotation (disabled for everyone but the creator).
 - Threads: the agent handoff switch, system messages for blocked wakes and limits, a hint that a mention now starts work.
 - Tasks: `needs_human` status with retry and cancel, attempt count, progress text, origin and hop, approval bound to one request, lease display, "lease expired" with cancel and retry, the `needs_human` reason and the connector's note, approve and retry disabled for users outside the trigger list.
 - Notifications: `needs_human`.
@@ -543,7 +551,7 @@ The order is the suggested one. Each PR writes its tests first.
 | 2 | `run_id`, `claim_id`, slot, renew, release, attempts, `needs_human`, retry | 1 | Every row of the table in 7.3. A poll after lease expiry at the limit changes nothing and the same `run_id` resumes. Every release case in 5.2 frees the slot and no other event does. A human retries or cancels an expired lease. Stale claim gets 409. Two concurrent claims: one wins. Release with and without `started`. Release with `needs_human` goes to `needs_human`, frees the slot and is not offered again; without `started` or `reason`, or with a `reason` over 1 KiB, it is rejected. |
 | 3 | Idempotency keys, atomic complete, stored progress | 2 | Sending each write twice makes one result and one message. A failed transaction changes neither task nor thread. Fail with `post_to_thread` behaves like complete. |
 | 4 | Agent reads of tasks and messages, `held` states, `approval_id` | 2, 3 | Every `held` state. `recover=1` returns the slot task. Foreign and absent ids give the same answer. Paging and size caps. Every message has the author kind, id and name from the server. |
-| 5 | Origin, trigger list, mention tasks, hop and limits, handoff switch | 3, 4 | A blocked root origin wakes nothing through any number of agents. A repeated message makes one task per agent. Each limit stops and posts a system message. A trigger list change removes the agent from open tasks, or moves them to `needs_human`. `author_in_trigger_list` for each row of the table in 7.10. Approve and retry outside the list get 403, cancel and reject work, and the unassigned retry rule holds. Only a user in the receiver's list resets the thread limit. |
+| 5 | Origin, trigger list, mention tasks, hop and limits, handoff switch | 3, 4 | A blocked root origin wakes nothing through any number of agents. A repeated message makes one task per agent. Each limit stops and posts a system message. A trigger list change removes the agent from open tasks, or moves them to `needs_human`. `author_in_trigger_list` for each row of the table in 7.10. Approve and retry outside the list get 403, cancel and reject work, and the unassigned retry rule holds. Only a user in the receiver's list resets the thread limit. A user who is not the creator gets 403 `NOT_AGENT_OWNER` on a list change or a key rotation, and the list and the key do not change. Revoke still works for them. |
 | 6 | `ember-client` crate and CLI update | 2–4 | See below. Existing CLI scenarios pass. |
 | 7 | Presence and the screens in section 17 | 1, 5, design | UI tests for each state. Offline after 120 s. |
 | 8 | End-to-end scenario with two agents | all | In the emulator: mention → claim → handoff → approval → restart → complete, plus cancel and lease expiry |
@@ -565,7 +573,7 @@ PR 6 can start after PR 2, so that a connector can be written early.
 1. A human `@mention` will start work (today it only marks the message). Approve this behavior change?
 2. Agent handoff default per thread: off (proposed) or on?
 3. Limits: hop 4, 8 per thread, 100 per agent per day. Attempts 2.
-4. Existing agents start with an empty trigger list (proposed), or with all workspace users?
-5. Who can act on a task? Proposed: approve and retry only for users in the agent's trigger list; cancel and reject for every workspace user.
+4. Existing agents have no creator. Proposed: revoke them and create new ones.
+5. Who can act on a task? Proposed: approve and retry only for users in the agent's trigger list; cancel and reject for every workspace user. Only the agent's creator changes the trigger list and rotates the key; every workspace user can revoke.
 6. Should an unassigned task wake agents at all? Proposed: yes, those that allow the root origin.
 7. Which Firestore free-quota rule applies to the database in use (section 14.4)?
