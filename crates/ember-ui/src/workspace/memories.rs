@@ -663,4 +663,40 @@ mod tests {
             assert!(out.contains(text), "{text}: {out}");
         }
     }
+
+    #[test]
+    fn a_shared_card_says_who_wrote_it_before_the_tags() {
+        let by = |who: &str| {
+            let mut m = memory("m1", "t");
+            m.created_by = who.into();
+            m
+        };
+        let state = loaded(vec![by("user-a"), by("agent-1"), by("someone-else")]);
+        state.auth_user.1.set(Some(crate::bridge::AuthUser {
+            uid: "user-a".into(),
+            email: String::new(),
+            display_name: String::new(),
+            is_demo: false,
+        }));
+        state.agents.1.set(vec![ember_domain::AgentProfile {
+            id: "agent-1".into(),
+            name: "Builder".into(),
+            slug: "builder".into(),
+            description: String::new(),
+            capabilities: Vec::new(),
+            status: ember_domain::AgentStatus::Active,
+            key_prefix: "emb".into(),
+            last_polled_at: None,
+            created_at: Utc::now(),
+            updated_at: Utc::now(),
+            revoked_at: None,
+        }]);
+        let out = weave::render(render_memory_cards(state)).html;
+        for label in ["By You", "By Builder", "By another user"] {
+            let at = out.find(label).unwrap_or_else(|| panic!("{label}: {out}"));
+            let tag = at + out[at..].find("ops").expect("tags follow");
+            assert!(!out[at..tag].contains("</article>"), "{out}");
+        }
+        assert!(!out.contains("someone-else"), "no raw ids: {out}");
+    }
 }
