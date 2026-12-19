@@ -63,6 +63,7 @@ fn unsigned_emulator_jwt(project_id: &str, uid: &str) -> String {
         "aud": project_id,
         "sub": uid,
         "iat": now,
+        "auth_time": now,
         "exp": now + 3600,
         "email": format!("{uid}@ember.local"),
         "email_verified": true,

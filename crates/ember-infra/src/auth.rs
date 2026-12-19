@@ -35,6 +35,8 @@ impl HumanAuth {
     ///
     /// When `allowed_uids` is non-empty, only those UIDs are permitted (`403 Forbidden` otherwise).
     /// When `emulator` is `true`, unsigned Firebase Auth Emulator JWTs are accepted.
+    /// Emulator mode needs a `demo-` project ID and is refused on Cloud Run and App Engine,
+    /// so this returns an error (and the server does not start) when that is not the case.
     pub fn new(
         project_id: impl Into<String>,
         allowed_uids: &[String],
@@ -42,7 +44,10 @@ impl HumanAuth {
     ) -> Result<Self, DomainError> {
         let mut auth = FirebaseAuth::new(project_id)
             .map_err(|e| DomainError::InvalidInput(format!("invalid firebase project id: {e}")))?
-            .emulator(emulator);
+            .emulator(emulator)
+            .map_err(|e| {
+                DomainError::InvalidInput(format!("firebase auth emulator mode refused: {e}"))
+            })?;
         if !allowed_uids.is_empty() {
             auth = auth.allow_uids(allowed_uids.iter().cloned());
         }
@@ -135,6 +140,7 @@ mod tests {
                 "aud": project_id,
                 "sub": uid,
                 "iat": now,
+                "auth_time": now,
                 "exp": now + 3600,
                 "email": format!("{uid}@example.com"),
                 "email_verified": true,

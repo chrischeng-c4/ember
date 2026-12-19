@@ -2857,8 +2857,8 @@ dependencies = [
 
 [[package]]
 name = "weave"
-version = "0.2.0"
-source = "git+https://github.com/chrischeng-c4/weave?rev=35bbcf58f08c2ae491e2444f611aa86ea0065ff5#35bbcf58f08c2ae491e2444f611aa86ea0065ff5"
+version = "0.3.0"
+source = "git+https://github.com/chrischeng-c4/weave?rev=d34a36f4ee9befa72110295d1e2514ab832bc629#d34a36f4ee9befa72110295d1e2514ab832bc629"
 dependencies = [
  "axum",
  "base64 0.23.1",
@@ -2867,29 +2867,33 @@ dependencies = [
  "http-body-util",
  "percent-encoding",
  "serde",
+ "serde_json",
  "sha2",
  "tokio",
  "tower-http 0.7.1",
  "wasm-bindgen",
+ "wasm-bindgen-futures",
  "weave-macros",
  "weave-reactive",
  "weave-view",
+ "web-sys",
 ]
 
 [[package]]
 name = "weave-build"
-version = "0.2.0"
-source = "git+https://github.com/chrischeng-c4/weave?rev=35bbcf58f08c2ae491e2444f611aa86ea0065ff5#35bbcf58f08c2ae491e2444f611aa86ea0065ff5"
+version = "0.3.0"
+source = "git+https://github.com/chrischeng-c4/weave?rev=d34a36f4ee9befa72110295d1e2514ab832bc629#d34a36f4ee9befa72110295d1e2514ab832bc629"
 dependencies = [
  "syn 3.0.10",
 ]
 
 [[package]]
 name = "weave-firebase"
-version = "0.2.0"
-source = "git+https://github.com/chrischeng-c4/weave?rev=35bbcf58f08c2ae491e2444f611aa86ea0065ff5#35bbcf58f08c2ae491e2444f611aa86ea0065ff5"
+version = "0.3.0"
+source = "git+https://github.com/chrischeng-c4/weave?rev=d34a36f4ee9befa72110295d1e2514ab832bc629#d34a36f4ee9befa72110295d1e2514ab832bc629"
 dependencies = [
  "axum",
+ "base64 0.23.1",
  "js-sys",
  "jsonwebtoken 12.0.0",
  "reqwest 0.13.5",
@@ -2903,8 +2907,8 @@ dependencies = [
 
 [[package]]
 name = "weave-macros"
-version = "0.2.0"
-source = "git+https://github.com/chrischeng-c4/weave?rev=35bbcf58f08c2ae491e2444f611aa86ea0065ff5#35bbcf58f08c2ae491e2444f611aa86ea0065ff5"
+version = "0.3.0"
+source = "git+https://github.com/chrischeng-c4/weave?rev=d34a36f4ee9befa72110295d1e2514ab832bc629#d34a36f4ee9befa72110295d1e2514ab832bc629"
 dependencies = [
  "proc-macro2",
  "quote",
@@ -2914,13 +2918,13 @@ dependencies = [
 
 [[package]]
 name = "weave-reactive"
-version = "0.2.0"
-source = "git+https://github.com/chrischeng-c4/weave?rev=35bbcf58f08c2ae491e2444f611aa86ea0065ff5#35bbcf58f08c2ae491e2444f611aa86ea0065ff5"
+version = "0.3.0"
+source = "git+https://github.com/chrischeng-c4/weave?rev=d34a36f4ee9befa72110295d1e2514ab832bc629#d34a36f4ee9befa72110295d1e2514ab832bc629"
 
 [[package]]
 name = "weave-view"
-version = "0.2.0"
-source = "git+https://github.com/chrischeng-c4/weave?rev=35bbcf58f08c2ae491e2444f611aa86ea0065ff5#35bbcf58f08c2ae491e2444f611aa86ea0065ff5"
+version = "0.3.0"
+source = "git+https://github.com/chrischeng-c4/weave?rev=d34a36f4ee9befa72110295d1e2514ab832bc629#d34a36f4ee9befa72110295d1e2514ab832bc629"
 dependencies = [
  "serde",
  "serde_json",
