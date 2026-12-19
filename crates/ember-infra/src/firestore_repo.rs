@@ -45,6 +45,7 @@ impl FirestoreRepository {
     /// `FIRESTORE_EMULATOR_HOST` and falls back to production Firestore with ADC.
     pub async fn connect(
         project_id: impl Into<String>,
+        _database_id: &str,
         emulator_host: Option<&str>,
     ) -> Result<Self, DomainError> {
         crate::install_crypto_provider();

@@ -1,7 +1,7 @@
 use std::path::PathBuf;
 use std::sync::Arc;
 
-use ember_domain::{ClientConfig, DemoUser, DomainError};
+use ember_domain::{ClientConfig, DEFAULT_FIRESTORE_DATABASE, DemoUser, DomainError};
 use serde::Deserialize;
 use tracing::info;
 
@@ -60,6 +60,8 @@ pub struct EmberRuntimeConfig {
     pub app_check_project_number: Option<String>,
     pub app_check_site_key: Option<String>,
     pub firestore_emulator_host: Option<String>,
+    /// Firestore database ID, [`DEFAULT_FIRESTORE_DATABASE`] unless configured.
+    pub firestore_database: String,
     pub firebase_auth_emulator_host: Option<String>,
     pub port: u16,
     pub firebase_api_key: String,
@@ -203,6 +205,7 @@ impl EmberRuntimeConfig {
             app_check_project_number,
             app_check_site_key,
             firestore_emulator_host,
+            firestore_database: DEFAULT_FIRESTORE_DATABASE.to_owned(),
             firebase_auth_emulator_host,
             port,
             firebase_api_key,
@@ -232,6 +235,7 @@ impl EmberRuntimeConfig {
                 .as_deref()
                 .map(format_emulator_url),
             firestore_emulator_host: self.firestore_emulator_host.clone(),
+            firestore_database: DEFAULT_FIRESTORE_DATABASE.to_owned(),
             demo_users: self.demo_users.clone(),
         }
     }
@@ -252,6 +256,7 @@ impl EmberRuntimeConfig {
             Arc::new(
                 FirestoreRepository::connect(
                     self.project_id.clone(),
+                    &self.firestore_database,
                     self.firestore_emulator_host.as_deref(),
                 )
                 .await?,
@@ -311,6 +316,7 @@ mod tests {
             app_check_project_number: None,
             app_check_site_key: None,
             firestore_emulator_host: Some("127.0.0.1:8080".into()),
+            firestore_database: "(default)".into(),
             firebase_auth_emulator_host: Some("127.0.0.1:9099".into()),
             port: 8080,
             firebase_api_key: "key".into(),
@@ -347,6 +353,7 @@ mod tests {
             app_check_project_number: None,
             app_check_site_key: None,
             firestore_emulator_host: None,
+            firestore_database: "(default)".into(),
             firebase_auth_emulator_host: Some("127.0.0.1:9099".into()),
             port: 8080,
             firebase_api_key: "key".into(),
@@ -375,6 +382,7 @@ mod tests {
             app_check_project_number: None,
             app_check_site_key: None,
             firestore_emulator_host: None,
+            firestore_database: "(default)".into(),
             firebase_auth_emulator_host: auth_emulator_host.map(Into::into),
             port: 8080,
             firebase_api_key: "key".into(),
@@ -496,5 +504,87 @@ mod tests {
             serde_json::to_string(&in_memory_config("demo-ember", None).client_config()).unwrap();
         assert!(!json.contains("allowed_uids"), "{json}");
         assert!(!json.contains("uid-1"), "{json}");
+    }
+
+    fn database_from(pairs: &[(&str, &str)]) -> Result<String, DomainError> {
+        EmberRuntimeConfig::from_vars(vars(pairs)).map(|cfg| cfg.firestore_database)
+    }
+
+    #[test]
+    fn firestore_database_defaults_and_is_read_from_env_and_file() {
+        assert_eq!(database_from(&[]).unwrap(), "(default)");
+        assert_eq!(
+            database_from(&[("EMBER_FIRESTORE_DATABASE", " named-db ")]).unwrap(),
+            "named-db"
+        );
+
+        let path = config_file(r#"{"firestore_database":"file-db"}"#);
+        let file = ("EMBER_CONFIG_PATH", path.to_str().unwrap());
+        assert_eq!(database_from(&[file]).unwrap(), "file-db");
+        for blank in ["", "   "] {
+            let got = database_from(&[file, ("EMBER_FIRESTORE_DATABASE", blank)]);
+            assert_eq!(got.unwrap(), "file-db", "{blank:?}");
+        }
+        let got = database_from(&[file, ("EMBER_FIRESTORE_DATABASE", "env-db")]);
+        std::fs::remove_file(&path).unwrap();
+        assert_eq!(got.unwrap(), "env-db");
+
+        let path = config_file(r#"{"firestore_database":"  "}"#);
+        let got = database_from(&[("EMBER_CONFIG_PATH", path.to_str().unwrap())]);
+        std::fs::remove_file(&path).unwrap();
+        assert_eq!(got.unwrap(), "(default)");
+    }
+
+    #[test]
+    fn valid_firestore_database_ids_are_accepted() {
+        let longest = "a".repeat(63);
+        for id in [
+            "(default)",
+            "abcd",
+            "named-db",
+            "db-2",
+            "a--1",
+            longest.as_str(),
+        ] {
+            let got = database_from(&[("EMBER_FIRESTORE_DATABASE", id)]);
+            assert_eq!(got.ok().as_deref(), Some(id));
+        }
+    }
+
+    #[test]
+    fn invalid_firestore_database_ids_stop_startup() {
+        let too_long = "a".repeat(64);
+        for id in [
+            "abc",
+            too_long.as_str(),
+            "Named-db",
+            "1abc",
+            "-abc",
+            "abcd-",
+            "ab_cd",
+            "ab/cd",
+            "ab cd",
+            "資料庫名稱",
+            "(Default)",
+            "f47ac10b-58cc-0372-8567-0e02b2c3d479",
+        ] {
+            let err = database_from(&[("EMBER_FIRESTORE_DATABASE", id)])
+                .expect_err(&format!("{id:?} must be rejected"));
+            let message = err.to_string();
+            assert!(message.contains(&format!("{id:?}")), "{message}");
+            assert!(message.contains("4-63"), "{message}");
+        }
+
+        let path = config_file(r#"{"firestore_database":"Bad_Name"}"#);
+        let got = database_from(&[("EMBER_CONFIG_PATH", path.to_str().unwrap())]);
+        std::fs::remove_file(&path).unwrap();
+        assert!(matches!(got, Err(DomainError::InvalidInput(_))), "{got:?}");
+    }
+
+    #[test]
+    fn client_config_carries_the_firestore_database() {
+        let mut cfg = in_memory_config("demo-ember", None);
+        cfg.firestore_database = "named-db".into();
+        assert_eq!(cfg.client_config().firestore_database, "named-db");
     }
 }

@@ -427,6 +427,9 @@ pub struct DemoUser {
     pub display_name: String,
 }
 
+/// Name Firestore gives the database used when no other one is configured.
+pub const DEFAULT_FIRESTORE_DATABASE: &str = "(default)";
+
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ClientConfig {
     pub firebase_api_key: String,
@@ -443,6 +446,8 @@ pub struct ClientConfig {
     pub auth_emulator_url: Option<String>,
     #[serde(default)]
     pub firestore_emulator_host: Option<String>,
+    #[serde(default)]
+    pub firestore_database: String,
     #[serde(default)]
     pub demo_users: Vec<DemoUser>,
 }
@@ -530,6 +535,7 @@ mod tests {
             app_check_site_key: None,
             auth_emulator_url: Some("http://127.0.0.1:9099".into()),
             firestore_emulator_host: Some("127.0.0.1:8080".into()),
+            firestore_database: "named-db".into(),
             demo_users: vec![DemoUser {
                 uid: "uid-1".into(),
                 email: "alice@example.com".into(),
@@ -540,5 +546,13 @@ mod tests {
         let json = serde_json::to_string(&cfg).expect("serialize ClientConfig");
         let parsed: ClientConfig = serde_json::from_str(&json).expect("deserialize ClientConfig");
         assert_eq!(parsed, cfg);
+    }
+
+    #[test]
+    fn client_config_without_a_database_means_the_default_database() {
+        let mut json = serde_json::to_value(ClientConfig::default()).expect("serialize");
+        json.as_object_mut().unwrap().remove("firestore_database");
+        let parsed: ClientConfig = serde_json::from_value(json).expect("deserialize");
+        assert_eq!(parsed.firestore_database, DEFAULT_FIRESTORE_DATABASE);
     }
 }

@@ -20,8 +20,30 @@ export PATH="$HOME/.cargo/bin:$PATH"
 #      plus the memory access tests against the Firestore emulator
 #  10. Task completion (`ember complete`) & key revocation -> 401 on `ember whoami`
 #
+# The scenarios run twice, against the Firestore database "(default)" and against
+# a named one. In the named run, "(default)" must stay empty. Set
+# EMBER_FIRESTORE_DATABASE to run once, against that database only.
+#
 # Usage:
 #   ./scripts/e2e-emulator.sh
+
+if [[ -z "${E2E_DATABASE:-}" ]]; then
+  if [[ -n "${EMBER_FIRESTORE_DATABASE:-}" ]]; then
+    export E2E_DATABASE="${EMBER_FIRESTORE_DATABASE}"
+  else
+    for database in "(default)" "named-db"; do
+      echo "######## Firestore database: ${database}"
+      E2E_DATABASE="${database}" bash "${BASH_SOURCE[0]}"
+    done
+    exit 0
+  fi
+fi
+# The "(default)" run leaves the variable unset, to cover the unconfigured hub.
+if [[ "${E2E_DATABASE}" == "(default)" ]]; then
+  unset EMBER_FIRESTORE_DATABASE
+else
+  export EMBER_FIRESTORE_DATABASE="${E2E_DATABASE}"
+fi
 
 ROOT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 HUB_DIR="${ROOT_DIR}/examples/hub"
@@ -37,6 +59,8 @@ export RUST_LOG="${RUST_LOG:-info,ember=debug}"
 
 HUB_URL="http://127.0.0.1:${EMBER_PORT}"
 AUTH_EMU_URL="http://${FIREBASE_AUTH_EMULATOR_HOST}"
+FS_DATABASES_URL="http://${FIRESTORE_EMULATOR_HOST}/v1/projects/${EMBER_PROJECT_ID}/databases"
+FS_DOCS_URL="${FS_DATABASES_URL}/${E2E_DATABASE}/documents"
 AGENT1_CONFIG="${TMP_DIR}/agent1-config.json"
 
 EMULATOR_PID=""
@@ -145,6 +169,20 @@ assert_cli_fails_with_status() {
   echo "PASS [${label}]: rejected with HTTP ${expected_status}"
 }
 
+b64url() {
+  printf '%s' "$1" | base64 | tr '+/' '-_' | tr -d '=\n'
+}
+
+# An unsigned ID token, which the emulators accept, for a UID named in firestore.rules.
+rules_token() {
+  local now
+  now="$(date +%s)"
+  printf '%s.%s.' "$(b64url '{"alg":"none","typ":"JWT"}')" "$(b64url "$(jq -nc \
+    --arg p "${EMBER_PROJECT_ID}" --arg u "$1" --argjson n "${now}" \
+    '{iss: ("https://securetoken.google.com/" + $p), aud: $p, sub: $u,
+      iat: $n, auth_time: $n, exp: ($n + 3600)}')")"
+}
+
 create_emulator_user() {
   local email="$1"
   local password="$2"
@@ -210,6 +248,7 @@ assert_status "200" "${STATUS}" "GET /healthz"
 
 CONFIG_JSON="$(curl -fsS "${HUB_URL}/api/v1/config")"
 echo "${CONFIG_JSON}" | jq -e '.firebase_project_id' >/dev/null
+echo "${CONFIG_JSON}" | jq -e --arg db "${E2E_DATABASE}" '.firestore_database == $db' >/dev/null
 echo "PASS [GET /api/v1/config]: returned client config"
 
 # -----------------------------------------------------------------------------
@@ -262,9 +301,25 @@ fi
 # Directly inspect Firestore Emulator document to verify real Firestore persistence and secret isolation.
 FS_AGENT_DOC="$(curl -fsS \
   -H "Authorization: Bearer owner" \
-  "http://${FIRESTORE_EMULATOR_HOST}/v1/projects/${EMBER_PROJECT_ID}/databases/(default)/documents/agents/${AGENT1_ID}")"
+  "${FS_DOCS_URL}/agents/${AGENT1_ID}")"
 echo "${FS_AGENT_DOC}" | jq -e '.fields != null and (.fields | has("key_hash") | not)' >/dev/null
 echo "PASS [Agent Registration]: id=${AGENT1_ID} slug=${AGENT1_SLUG} (verified in Firestore without key_hash)"
+
+# firestore.rules in force on this database: what a browser may do directly.
+assert_rules() {
+  local expected="$1" label="$2" status
+  shift 2
+  status="$(curl -s -o /dev/null -w '%{http_code}' "$@")"
+  assert_status "${expected}" "${status}" "rules: ${label}"
+}
+assert_rules 200 "allowed UID reads" -H "Authorization: Bearer $(rules_token demo-user-a)" \
+  "${FS_DOCS_URL}/agents/${AGENT1_ID}"
+assert_rules 403 "other UID cannot read" -H "Authorization: Bearer $(rules_token intruder)" \
+  "${FS_DOCS_URL}/agents/${AGENT1_ID}"
+assert_rules 403 "signed out cannot read" "${FS_DOCS_URL}/agents/${AGENT1_ID}"
+assert_rules 403 "allowed UID cannot write" -X PATCH \
+  -H "Authorization: Bearer $(rules_token demo-user-a)" -H "Content-Type: application/json" \
+  -d '{"fields":{}}' "${FS_DOCS_URL}/agents/${AGENT1_ID}"
 
 # -----------------------------------------------------------------------------
 # Scenario 4: Thread creation & message with @mention + task dispatch
@@ -473,5 +528,14 @@ curl -fsS -X POST "${HUB_URL}/api/v1/agents/${AGENT1_ID}/revoke" \
 assert_cli_fails_with_status "401" "Revoked agent key rejected on ember whoami" \
   "${EMBER_CLI}" --config "${AGENT1_CONFIG}" whoami
 
+if [[ "${E2E_DATABASE}" != "(default)" ]]; then
+  # Every collection with a document under it is listed, so none means empty.
+  curl -fsS -X POST -H "Authorization: Bearer owner" -H "Content-Type: application/json" \
+    -d '{}' "${FS_DATABASES_URL}/(default)/documents:listCollectionIds" |
+    jq -e '(.collectionIds // []) | length == 0' >/dev/null ||
+    { echo "FAIL: the (default) database has documents" >&2; exit 1; }
+  echo "PASS [isolation]: the (default) database has no documents"
+fi
+
 echo ""
-echo "All 10 E2E emulator scenarios passed!"
+echo "All 10 E2E emulator scenarios passed against ${E2E_DATABASE}!"
