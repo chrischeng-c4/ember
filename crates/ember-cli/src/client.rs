@@ -5,12 +5,16 @@ use ember_domain::{
     ClaimTaskRequest, CompleteTaskRequest, FailTaskRequest, MemoryEntry, MemoryQuery, Message,
     PollResponse, PostMessageRequest, PutMemoryRequest, Task,
 };
+use reqwest::Url;
 use reqwest::header::{AUTHORIZATION, CONTENT_TYPE, HeaderName, HeaderValue};
+use reqwest::redirect;
 use serde::de::DeserializeOwned;
 
+use crate::config::is_loopback;
 use crate::error::CliError;
 
 const HEADER_X_FILENAME: HeaderName = HeaderName::from_static("x-filename");
+const MAX_REDIRECTS: usize = 10;
 
 /// HTTP client for the Ember Agent REST API.
 #[derive(Debug, Clone)]
@@ -23,10 +27,15 @@ pub struct EmberClient {
 impl EmberClient {
     /// Creates a new client targeting `base_url` (no trailing slash) with the given Bearer `api_key`.
     pub fn new(base_url: impl Into<String>, api_key: impl Into<String>) -> Result<Self, CliError> {
-        let http = reqwest::Client::builder().build()?;
+        let base_url = base_url.into().trim_end_matches('/').to_owned();
+        let mut builder = reqwest::Client::builder().redirect(same_origin_redirects());
+        // A proxy would receive a plain-text loopback request, key included.
+        if Url::parse(&base_url).is_ok_and(|url| url.scheme() == "http" && is_loopback(&url)) {
+            builder = builder.no_proxy();
+        }
         Ok(Self {
-            http,
-            base_url: base_url.into().trim_end_matches('/').to_owned(),
+            http: builder.build()?,
+            base_url,
             api_key: api_key.into(),
         })
     }
@@ -40,16 +49,33 @@ impl EmberClient {
         format!("{}{}", self.base_url, path)
     }
 
-    async fn parse_error(resp: reqwest::Response) -> CliError {
+    /// Removes the API key from text that the server sent.
+    fn redact(&self, text: &str) -> String {
+        if self.api_key.is_empty() {
+            return text.to_owned();
+        }
+        text.replace(&self.api_key, "[redacted]")
+    }
+
+    async fn parse_error(&self, resp: reqwest::Response) -> CliError {
         let status = resp.status();
         let status_u16 = status.as_u16();
+        if status.is_redirection() {
+            return CliError::Api {
+                status: status_u16,
+                code: None,
+                message: "the hub sent a redirect that was not followed (only redirects within \
+                          the same origin are); check the hub URL"
+                    .into(),
+            };
+        }
         let body = resp.text().await.unwrap_or_default();
 
         if let Ok(api_err) = serde_json::from_str::<ApiErrorBody>(&body) {
             return CliError::Api {
                 status: status_u16,
-                code: Some(api_err.code),
-                message: api_err.message,
+                code: Some(self.redact(&api_err.code)),
+                message: self.redact(&api_err.message),
             };
         }
 
@@ -60,7 +86,7 @@ impl EmberClient {
                 .unwrap_or("request failed")
                 .to_owned()
         } else {
-            trimmed.to_owned()
+            self.redact(trimmed)
         };
 
         CliError::Api {
@@ -70,17 +96,20 @@ impl EmberClient {
         }
     }
 
-    async fn handle_json<T: DeserializeOwned>(resp: reqwest::Response) -> Result<T, CliError> {
+    async fn handle_json<T: DeserializeOwned>(
+        &self,
+        resp: reqwest::Response,
+    ) -> Result<T, CliError> {
         if !resp.status().is_success() {
-            return Err(Self::parse_error(resp).await);
+            return Err(self.parse_error(resp).await);
         }
         let parsed = resp.json::<T>().await?;
         Ok(parsed)
     }
 
-    async fn handle_bytes(resp: reqwest::Response) -> Result<Vec<u8>, CliError> {
+    async fn handle_bytes(&self, resp: reqwest::Response) -> Result<Vec<u8>, CliError> {
         if !resp.status().is_success() {
-            return Err(Self::parse_error(resp).await);
+            return Err(self.parse_error(resp).await);
         }
         let bytes = resp.bytes().await?;
         Ok(bytes.to_vec())
@@ -94,7 +123,7 @@ impl EmberClient {
             .header(AUTHORIZATION, self.auth_header()?)
             .send()
             .await?;
-        Self::handle_json(resp).await
+        self.handle_json(resp).await
     }
 
     /// `GET /api/v1/agent/poll`
@@ -105,7 +134,7 @@ impl EmberClient {
             .header(AUTHORIZATION, self.auth_header()?)
             .send()
             .await?;
-        Self::handle_json(resp).await
+        self.handle_json(resp).await
     }
 
     /// `POST /api/v1/agent/tasks/{id}/claim`
@@ -117,7 +146,7 @@ impl EmberClient {
             .json(req)
             .send()
             .await?;
-        Self::handle_json(resp).await
+        self.handle_json(resp).await
     }
 
     /// `POST /api/v1/agent/tasks/{id}/checkpoint`
@@ -133,7 +162,7 @@ impl EmberClient {
             .json(req)
             .send()
             .await?;
-        Self::handle_json(resp).await
+        self.handle_json(resp).await
     }
 
     /// `POST /api/v1/agent/tasks/{id}/ask-approval`
@@ -149,7 +178,7 @@ impl EmberClient {
             .json(req)
             .send()
             .await?;
-        Self::handle_json(resp).await
+        self.handle_json(resp).await
     }
 
     /// `POST /api/v1/agent/tasks/{id}/complete`
@@ -171,7 +200,7 @@ impl EmberClient {
             .json(req)
             .send()
             .await?;
-        Self::handle_json(resp).await
+        self.handle_json(resp).await
     }
 
     /// `POST /api/v1/agent/tasks/{id}/fail`
@@ -183,7 +212,7 @@ impl EmberClient {
             .json(req)
             .send()
             .await?;
-        Self::handle_json(resp).await
+        self.handle_json(resp).await
     }
 
     /// `POST /api/v1/agent/threads/{thread_id}/messages`
@@ -199,7 +228,7 @@ impl EmberClient {
             .json(req)
             .send()
             .await?;
-        Self::handle_json(resp).await
+        self.handle_json(resp).await
     }
 
     /// `POST /api/v1/artifacts`
@@ -227,7 +256,7 @@ impl EmberClient {
             .body(bytes)
             .send()
             .await?;
-        Self::handle_json(resp).await
+        self.handle_json(resp).await
     }
 
     /// `GET /api/v1/artifacts/{id}`
@@ -238,7 +267,7 @@ impl EmberClient {
             .header(AUTHORIZATION, self.auth_header()?)
             .send()
             .await?;
-        Self::handle_bytes(resp).await
+        self.handle_bytes(resp).await
     }
 
     /// `GET /api/v1/memories`
@@ -272,7 +301,7 @@ impl EmberClient {
             .header(AUTHORIZATION, self.auth_header()?)
             .send()
             .await?;
-        Self::handle_json(resp).await
+        self.handle_json(resp).await
     }
 
     /// `POST /api/v1/memories`
@@ -284,8 +313,26 @@ impl EmberClient {
             .json(req)
             .send()
             .await?;
-        Self::handle_json(resp).await
+        self.handle_json(resp).await
     }
+}
+
+/// Follows a redirect only within the origin (scheme, host and port) of the first request,
+/// so the key is sent to the configured host only.
+fn same_origin_redirects() -> redirect::Policy {
+    redirect::Policy::custom(|attempt| {
+        if attempt.previous().len() > MAX_REDIRECTS {
+            attempt.error("too many redirects")
+        } else if is_same_origin(&attempt.previous()[0], attempt.url()) {
+            attempt.follow()
+        } else {
+            attempt.stop()
+        }
+    })
+}
+
+fn is_same_origin(first: &Url, next: &Url) -> bool {
+    first.origin() == next.origin()
 }
 
 /// Percent-encodes a single URL query parameter value (RFC 3986 unreserved characters pass through).
@@ -332,5 +379,29 @@ pub fn guess_content_type(path: &Path) -> &'static str {
         Some("gz") => "application/gzip",
         Some("tar") => "application/x-tar",
         _ => "application/octet-stream",
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn same_origin_means_same_scheme_host_and_port() {
+        let url = |raw: &str| Url::parse(raw).expect("url");
+        let first = url("https://hub.example.com/a");
+
+        assert!(is_same_origin(
+            &first,
+            &url("https://hub.example.com:443/b")
+        ));
+        for next in [
+            "http://hub.example.com/a",
+            "http://hub.example.com:443/a",
+            "https://hub.example.com:8443/a",
+            "https://other.example.com/a",
+        ] {
+            assert!(!is_same_origin(&first, &url(next)), "{next}");
+        }
     }
 }
