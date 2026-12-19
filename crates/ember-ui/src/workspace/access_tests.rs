@@ -289,7 +289,8 @@ fn every_screen_has_a_title_that_can_take_the_focus() {
     for render in screens {
         let out = weave::render(render(WorkspaceState::new())).html;
         assert_eq!(
-            out.matches("<h2 id=\"ember-screen-title\" tabindex=\"-1\"").count(),
+            out.matches("<h2 id=\"ember-screen-title\" tabindex=\"-1\"")
+                .count(),
             1,
             "{out}"
         );

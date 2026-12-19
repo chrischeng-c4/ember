@@ -6,7 +6,8 @@ use weave_surface::{ProgressIndicatorOptions, circular_progress};
 
 use super::icons::{self, logo, outline};
 use super::shell::sign_out;
-use super::state::{Access, AccessNote, WorkspaceState};
+use super::state::{Access, AccessNote, Tab, WorkspaceState};
+use super::threads::BACK_ID;
 use super::{forget_user, refresh_all, start_live, stop_live};
 use crate::bridge::{self, ApiError, AuthUser};
 
@@ -25,6 +26,7 @@ pub(super) fn check_access(state: WorkspaceState) {
 pub(super) fn begin_check(state: WorkspaceState) -> u64 {
     state.access_checking.1.set(true);
     state.access_note.1.set(None);
+    state.uid_copied.1.set(None);
     if matches!(state.access.0.get_untracked(), Access::Failed { .. }) {
         state.access.1.set(Access::Checking);
     }
@@ -44,7 +46,7 @@ pub(super) fn apply_access(state: WorkspaceState, session: u64, reply: Result<()
             state.access.1.set(Access::Allowed);
             refresh_all(state);
             start_live(state);
-            bridge::focus_or("ember-screen-title", "ember-screen-title");
+            focus_workspace(state);
         }
         Ok(()) => {}
         Err(err) if err.is_not_allowlisted() => match was {
@@ -63,6 +65,18 @@ pub(super) fn apply_access(state: WorkspaceState, session: u64, reply: Result<()
                 },
             ),
         },
+    }
+}
+
+/// Puts the focus on the screen that has just opened.
+fn focus_workspace(state: WorkspaceState) {
+    bridge::focus_or("ember-screen-title", "ember-screen-title");
+    // A link to a thread opens its conversation. Phones hide the list and its title, and
+    // show the back button; desktops hide that button, so the focus stays on the title.
+    if state.active_tab.0.get_untracked() == Tab::Threads
+        && state.conversation_open.0.get_untracked()
+    {
+        bridge::focus_or(BACK_ID, "ember-screen-title");
     }
 }
 

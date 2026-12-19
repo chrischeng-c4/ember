@@ -106,7 +106,7 @@ pub(super) fn render_tasks_tab(state: WorkspaceState) -> View {
         <section class="ember-tasks">
             <div class="ember-tasks-header">
                 <div>
-                    <h2>"Tasks & Approvals"</h2>
+                    <h2 id="ember-screen-title" tabindex="-1">"Tasks & Approvals"</h2>
                     <p>"Track durable agent tasks, leases, step budgets, and approval gates."</p>
                 </div>
                 <button

@@ -440,3 +440,8 @@
     height: 48px;
   }
 }
+
+/* Takes the focus when the screen opens; it is not a control, so it gets no ring. */
+.ember-tasks-header h2:focus {
+  outline: none;
+}
