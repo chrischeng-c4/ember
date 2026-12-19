@@ -57,6 +57,13 @@ impl fmt::Display for ApiError {
     }
 }
 
+impl ApiError {
+    /// The server does not let this account use the workspace at all.
+    pub fn is_not_allowlisted(&self) -> bool {
+        self.status == 403 && self.code == "NOT_ALLOWLISTED"
+    }
+}
+
 impl std::error::Error for ApiError {}
 
 /// Parses an HTTP error response body into an [`ApiError`], decoding [`ApiErrorBody`] when valid.
@@ -80,12 +87,25 @@ pub fn parse_error_reply(status: u16, body: &str) -> ApiError {
     }
 }
 
+thread_local! {
+    static NOT_ALLOWLISTED: std::cell::RefCell<Option<std::rc::Rc<dyn Fn()>>> =
+        const { std::cell::RefCell::new(None) };
+}
+
 /// Sets what to do when the server says the account is not on the allowlist.
-pub fn on_not_allowlisted(_hook: impl Fn() + 'static) {}
+pub fn on_not_allowlisted(hook: impl Fn() + 'static) {
+    NOT_ALLOWLISTED.set(Some(std::rc::Rc::new(hook)));
+}
 
 /// [`parse_error_reply`] for a reply the server has just sent.
 pub fn reply_error(status: u16, body: &str) -> ApiError {
-    parse_error_reply(status, body)
+    let error = parse_error_reply(status, body);
+    if error.is_not_allowlisted()
+        && let Some(hook) = NOT_ALLOWLISTED.with_borrow(Clone::clone)
+    {
+        hook();
+    }
+    error
 }
 
 /// Percent-encodes a query parameter value for use in REST URLs.
@@ -788,7 +808,7 @@ pub async fn api_request<Req: Serialize, Resp: DeserializeOwned>(
     {
         let (status, text) = js::fetch_json(method, path, json_body.as_deref()).await?;
         if !(200..300).contains(&status) {
-            return Err(parse_error_reply(status, &text));
+            return Err(reply_error(status, &text));
         }
         serde_json::from_str(&text).map_err(|err| ApiError {
             status,
@@ -827,7 +847,7 @@ pub async fn api_request_empty<Req: Serialize>(
     {
         let (status, text) = js::fetch_json(method, path, json_body.as_deref()).await?;
         if !(200..300).contains(&status) {
-            return Err(parse_error_reply(status, &text));
+            return Err(reply_error(status, &text));
         }
         Ok(())
     }
@@ -1193,7 +1213,7 @@ mod js {
             .and_then(|b| b.as_string())
             .unwrap_or_default();
         if !(200..300).contains(&status) {
-            return Err(super::parse_error_reply(status, &body));
+            return Err(super::reply_error(status, &body));
         }
         serde_json::from_str(&body).map_err(|err| ApiError {
             status,
@@ -1205,10 +1225,7 @@ mod js {
     pub(super) async fn download(path: &str, fallback_name: &str) -> Result<(), ApiError> {
         let (status, response) = authed_fetch("GET", path, Object::new(), None).await?;
         if !(200..300).contains(&status) {
-            return Err(super::parse_error_reply(
-                status,
-                &response_text(&response).await?,
-            ));
+            return Err(super::reply_error(status, &response_text(&response).await?));
         }
 
         let headers = Reflect::get(&response, &JsValue::from_str("headers")).map_err(js_err)?;

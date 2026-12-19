@@ -76,7 +76,7 @@ impl HumanAuth {
 
     /// Verifies an `Authorization: Bearer <id_token>` header value.
     ///
-    /// Maps [`AuthError::ForbiddenUid`] to [`DomainError::Forbidden`] (HTTP 403),
+    /// Maps [`AuthError::ForbiddenUid`] to [`DomainError::NotAllowlisted`] (HTTP 403),
     /// and missing or invalid tokens to [`DomainError::Unauthorized`] (HTTP 401).
     pub async fn verify_bearer(
         &self,
@@ -85,7 +85,7 @@ impl HumanAuth {
         let token = extract_bearer(auth_header)?;
         self.inner.verify(token).await.map_err(|err| match err {
             AuthError::ForbiddenUid => {
-                DomainError::Forbidden("user UID is not in the allowlist".into())
+                DomainError::NotAllowlisted("user UID is not in the allowlist".into())
             }
             other => DomainError::Unauthorized(other.to_string()),
         })

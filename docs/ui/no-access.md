@@ -53,7 +53,8 @@
 ## 使用中途被移出名單
 
 - 下一個回 `NOT_ALLOWLISTED` 的請求讓畫面切到沒有權限。
-- Firestore 訂閱回 `permission-denied` 時，在背景呼叫 `GET /api/v1/me`；只有回 `NOT_ALLOWLISTED` 才切換。API 通過時留在工作區，資料仍可用 Refresh 更新。
+- Firestore 訂閱回 `permission-denied` 時，重新載入該清單，讓 API 回答。
+- 任何請求回 `NOT_ALLOWLISTED` 後，先用 `GET /api/v1/me` 確認目前帳號，確認了才切換，舊帳號的晚到回應不會影響新帳號。API 通過時留在工作區，資料仍可用 Refresh 更新。
 - 切換時：取消全部 Firestore 訂閱；清掉 threads、訊息、tasks、agents、memories、草稿、待上傳附件、剛發出的 agent key 和橫幅；關閉對話框；中止上傳；之後回來的舊回應丟棄。帳號本身保留，才能顯示 UID。
 
 API 的允許名單和 Firestore rules 的名單是兩份。管理者新增使用者時兩邊都要加，否則沒有即時更新。

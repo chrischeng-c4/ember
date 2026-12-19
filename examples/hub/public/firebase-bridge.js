@@ -41,6 +41,17 @@ function notifyAuthListeners(user) {
   }
 }
 
+/** The `sub` claim of a JWT, or "" for a token that has none. */
+function tokenSubject(token) {
+  try {
+    const payload = token.split(".")[1].replace(/-/g, "+").replace(/_/g, "/");
+    const sub = JSON.parse(atob(payload)).sub;
+    return typeof sub === "string" ? sub : "";
+  } catch {
+    return "";
+  }
+}
+
 function restoreManualSession() {
   try {
     const raw = window.sessionStorage?.getItem(MANUAL_SESSION_KEY);
@@ -53,6 +64,7 @@ function restoreManualSession() {
         email: parsed.email || "local@ember.dev",
         display_name: parsed.display_name || "Local Owner",
         is_demo: true,
+        token_sign_in: tokenSubject(parsed.token),
       };
     }
   } catch {
@@ -192,6 +204,8 @@ async function signInGoogle() {
     throw new Error("Firebase Auth is not configured or offline. Use the emulator or manual token fallback.");
   }
   const provider = new state.authMod.GoogleAuthProvider();
+  // Without this, signing out and in again may reuse the account that has no access.
+  provider.setCustomParameters({ prompt: "select_account" });
   const cred = await state.authMod.signInWithPopup(state.auth, provider);
   const user = toAuthUser(cred.user, false);
   notifyAuthListeners(user);
@@ -251,6 +265,7 @@ async function setManualToken(token, displayName) {
     email: "dev@ember.local",
     display_name: String(displayName || "").trim() || "Local Owner",
     is_demo: true,
+    token_sign_in: tokenSubject(trimmed),
   };
   try {
     window.sessionStorage?.setItem(
@@ -382,6 +397,8 @@ function subscribeCollection(path, callback) {
         }
       },
       (err) => {
+        // The listener has ended. A reload asks the server, which says if access is gone.
+        if (err?.code === "permission-denied") callback();
         // Gracefully ignore permission/offline errors (e.g. local in-memory mode).
         console.debug(`[ember-bridge] snapshot(${path}) inactive:`, err?.message || err);
       }
