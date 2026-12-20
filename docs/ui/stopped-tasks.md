@@ -2,7 +2,7 @@
 
 任務停住、需要人處理時，Tasks 畫面怎麼顯示，以及人可以做什麼。
 屬於 epic #23，issue #67。規格是 [connector protocol](../design/agent-connector-protocol.md) 第 5、7.11、17 節。
-**狀態：設計稿等 repo 擁有者確認，尚未實作。** 現有畫面見 [tasks.md](tasks.md)。
+**狀態：repo 擁有者已於 2026-12-20 確認設計稿，尚未實作。** 現有畫面見 [tasks.md](tasks.md)。
 
 設計在 Claude Design「Ember Design」：
 
@@ -14,7 +14,7 @@
 
 畫面副標題改成 `Follow what your agents are doing, and act when a task needs you.`，取代含 leases 的現有句子。
 
-重試的權限、`retry-options`、推播和歷史紀錄是 connector protocol 第 7.11 節的補充（2026-12-20 確認後的補充，等 repo 擁有者確認）。
+重試的權限、`retry-options` 和推播是 connector protocol 第 7.11 節的補充（核准後的補充，repo 擁有者已於 2026-12-20 確認）。
 
 ## 哪些任務算「停住」
 
@@ -32,7 +32,7 @@
 - 停住的任務由舊到新排列，新的出現在最下面。時間用 `needs_human` 的 `updated_at`，或 `lease_expires_at`。
 - 新增篩選 `Stopped`，放在 `Needs Approval` 後面，有任務時顯示數量。390 寬度不用捲動就看得到。
 - `No response` 只算在 `Stopped`，不算在 `Running`。
-- 導覽列 Tasks 的數字是待核准加停住（見「待決定」）。
+- 導覽列 Tasks 的數字是待核准加停住（見「決定」）。
 - 卡片換位置後的 0.8 秒保護（tasks.md）同樣適用。
 
 ## 卡片
@@ -146,13 +146,13 @@
 
 收件人和開啟方式和其他任務通知相同。`No response` 是瀏覽器依時間判斷的，C2 不會有通知。
 
-## 待決定
+## 決定
 
-請 repo 擁有者確認（connector protocol 第 20.3 節）：
+repo 擁有者於 2026-12-20 確認（connector protocol 第 20.3 節）：
 
-| 問題 | 建議 |
+| 問題 | 決定 |
 |---|---|
-| 原本的 agent 可能還在跑時，誰可以把任務交給別的 agent？ | 能把工作交給新 agent 的人就可以。任何人本來就能取消並重建任務 |
-| 取消不一定能立刻停下 session，connector 保證什麼？（第 7.4 節） | 立刻停自己的部分並通知 session；不保證 session 已停；停下前不接新任務。畫面在卡片上說明 |
+| 原本的 agent 可能還在跑時，誰可以把任務交給別的 agent？ | 能把工作交給新 agent 的人就可以 |
+| 取消不一定能立刻停下 session，connector 保證什麼？（第 7.4 節） | 立刻停自己的部分並通知 session；不保證 session 已停；停下前不接新任務；重新開機自動解除，或由人確認。畫面在卡片上說明 |
 
-其他項目（取消不再確認、數字計入停住的任務、失去連線不推播、清除核准欄位、`retry-options`、推播文字、跨擁有者不帶進度）已由 console 以預設定案，見同一節。
+其他項目（取消不再確認、數字計入停住的任務、失去連線不推播、清除核准欄位、`retry-options`、推播文字、跨擁有者不帶進度）由 console 以預設定案，見同一節。
