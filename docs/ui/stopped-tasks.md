@@ -67,6 +67,17 @@
 
 已被封存取消的任務沿用現有文字 `Cancelled because the project was archived.`。
 
+## 取消執行中的任務
+
+取消不需確認。任務取消前是執行中（含 `No response`）時（`cancelled_while_running`）：
+
+| 位置 | 文字 |
+|---|---|
+| 取消後的通知（會自動消失） | Task cancelled. It may keep running on that computer for a while. |
+| 已取消的卡片（一直留著） | Cancelled while it was running. The work may have continued for a while on that computer. Anything already sent or deployed is not undone. |
+
+排隊中、從未開始或已停住的任務取消後不顯示這段。提醒放在卡片上，因為通知會消失，而且其他人和重新載入後也要看得到。
+
 ## 重試對話框
 
 打開時先查 `retry-options`。載入中顯示骨架和停用的 `Retry task`；失敗顯示 `Could not check who can retry this.` 和 `Try again`。
@@ -139,5 +150,6 @@
 | 問題 | 建議 |
 |---|---|
 | 原本的 agent 可能還在跑時，誰可以把任務交給別的 agent？ | 能把工作交給新 agent 的人就可以。任何人本來就能取消並重建任務 |
+| 取消不一定能立刻停下 session，connector 保證什麼？（第 7.4 節） | 立刻停自己的部分並通知 session；不保證 session 已停；停下前不接新任務。畫面在卡片上說明 |
 
 其他項目（取消不再確認、數字計入停住的任務、失去連線不推播、清除核准欄位、`retry-options`、推播文字、跨擁有者不帶進度）已由 console 以預設定案，見同一節。
