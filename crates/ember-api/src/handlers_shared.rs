@@ -10,7 +10,8 @@ use axum::http::{HeaderMap, HeaderValue, StatusCode};
 use axum::response::{IntoResponse, Response};
 use chrono::Utc;
 use ember_domain::{
-    ArtifactMeta, DomainError, MemoryActor, MemoryEntry, MemoryQuery, MemoryScope, PutMemoryRequest,
+    ArtifactMeta, DEFAULT_PROJECT_ID, DomainError, MemoryActor, MemoryEntry, MemoryQuery,
+    MemoryScope, PutMemoryRequest,
 };
 use serde::Deserialize;
 use uuid::Uuid;
@@ -99,6 +100,18 @@ pub async fn put_memory(
         );
     }
 
+    // A person's memory goes to General; an agent's own one, and what an agent
+    // writes, to the project of that agent. A change keeps the stored project.
+    let project_id = match (&caller, &req.scope) {
+        (Caller::Agent(agent), _) => agent.project_id.clone(),
+        (Caller::Human(_), MemoryScope::Agent(owner)) => match state.repo.get_agent(owner).await {
+            Ok(agent) => agent.project_id,
+            Err(DomainError::NotFound(_)) => DEFAULT_PROJECT_ID.to_owned(),
+            Err(err) => return Err(err.into()),
+        },
+        (Caller::Human(_), MemoryScope::Shared) => DEFAULT_PROJECT_ID.to_owned(),
+    };
+
     let now = Utc::now();
     let id = req
         .id
@@ -108,6 +121,7 @@ pub async fn put_memory(
 
     let entry = MemoryEntry {
         id,
+        project_id,
         scope: req.scope,
         title: title.to_owned(),
         summary: summary.to_owned(),
@@ -160,9 +174,13 @@ pub async fn upload_artifact(
         .filter(|s| !s.is_empty())
         .unwrap_or(DEFAULT_ARTIFACT_CONTENT_TYPE);
 
+    let project_id = match &caller {
+        Caller::Agent(agent) => agent.project_id.as_str(),
+        Caller::Human(_) => DEFAULT_PROJECT_ID,
+    };
     let meta = state
         .artifacts
-        .put(filename, content_type, &body, caller.id())
+        .put(filename, content_type, &body, caller.id(), project_id)
         .await?;
     Ok((StatusCode::CREATED, Json(meta)))
 }

@@ -520,6 +520,7 @@ mod tests {
     fn agent(id: &str, name: &str, status: AgentStatus) -> AgentProfile {
         AgentProfile {
             id: id.into(),
+            project_id: "default".into(),
             name: name.into(),
             slug: format!("slug-{id}"),
             description: String::new(),

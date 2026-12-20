@@ -87,12 +87,14 @@ impl AppState {
     }
 
     /// Offloads message content exceeding the 200 KiB inline limit to the artifact store,
-    /// returning `(inline_content, content_offloaded, attachments)`.
+    /// returning `(inline_content, content_offloaded, attachments)`. `project_id` is
+    /// the one of the thread that gets the message.
     pub async fn maybe_offload_message(
         &self,
         raw_content: &str,
         mut attachments: Vec<AttachmentRef>,
         created_by: &str,
+        project_id: &str,
     ) -> Result<(String, bool, Vec<AttachmentRef>), DomainError> {
         if !should_offload_content(raw_content) {
             return Ok((raw_content.to_owned(), false, attachments));
@@ -105,6 +107,7 @@ impl AppState {
                 "text/plain; charset=utf-8",
                 raw_content.as_bytes(),
                 created_by,
+                project_id,
             )
             .await?;
 

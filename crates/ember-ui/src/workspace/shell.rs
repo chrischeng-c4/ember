@@ -507,6 +507,7 @@ mod tests {
         unread_by.insert("uid-a".into(), true);
         let t1 = Thread {
             id: "t1".into(),
+            project_id: "default".into(),
             title: "Alpha".into(),
             participants: vec![],
             active_agent_id: None,

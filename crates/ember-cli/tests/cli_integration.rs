@@ -75,6 +75,7 @@ fn sample_agent() -> AgentProfile {
     let now = Utc::now();
     AgentProfile {
         id: "agent-1".into(),
+        project_id: "default".into(),
         name: "Builder Bot".into(),
         slug: "builder-bot".into(),
         description: "Runs builds".into(),
@@ -92,6 +93,7 @@ fn sample_task(id: &str, status: TaskStatus) -> Task {
     let now = Utc::now();
     Task {
         id: id.into(),
+        project_id: "default".into(),
         thread_id: "thread-1".into(),
         title: "Compile workspace".into(),
         description: "Build all crates".into(),
@@ -290,6 +292,7 @@ async fn handle_upload_artifact(
     let id = format!("art-{}", store.next_artifact_num);
     let meta = ArtifactMeta {
         id: id.clone(),
+        project_id: "default".into(),
         filename,
         content_type,
         size_bytes: body.len() as u64,
@@ -380,6 +383,7 @@ async fn handle_put_memory(
         .unwrap_or_else(|| format!("mem-{}", store.memories.len() + 1));
     let entry = MemoryEntry {
         id,
+        project_id: "default".into(),
         scope: req.scope,
         title: req.title,
         summary: req.summary,

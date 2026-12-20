@@ -1,11 +1,11 @@
 # Projects
 
-**Status: Approved by the repository owner on 2026-12-20, with the design. No code implements it yet.**
+**Status: Approved by the repository owner on 2026-12-20, with the design. Implemented so far: P1 (section 13).**
 Issue: [#49](https://github.com/chrischeng-c4/ember/issues/49), epic [#48](https://github.com/chrischeng-c4/ember/issues/48).
 
 *Connector protocol* means the draft in PR [#24](https://github.com/chrischeng-c4/ember/pull/24) (epic [#23](https://github.com/chrischeng-c4/ember/issues/23)).
-*Agent enrollment* means the draft in PR [#45](https://github.com/chrischeng-c4/ember/pull/45) (epic [#42](https://github.com/chrischeng-c4/ember/issues/42)).
-Sections 14 and 15 list what those drafts must change.
+*Agent enrollment* means the approved design in [agent-enrollment.md](agent-enrollment.md) (epic [#42](https://github.com/chrischeng-c4/ember/issues/42)).
+Section 14 lists what the connector protocol must change. Agent enrollment has no open changes (section 15).
 
 ## 1. Goals and decisions
 
@@ -672,7 +672,7 @@ Each PR writes its tests first, works alone and can be deployed.
 
 There is no separate PR for machines: `project_ids`, `projects_version`, `machine_ids` and `created_machines` are part of E2, and the check is part of E3. The number of PRs is 7. Running the backfill, the rules and the flag in production is the operator's part (section 8.6).
 
-### 13.1 Common order with the other two drafts
+### 13.1 Common order with the other two designs
 
 C is a PR of the connector protocol, E one of agent enrollment.
 
@@ -731,17 +731,9 @@ For PR #24. This document does not change it. That draft does not mention projec
 
 ## 15. Changes that agent enrollment needs
 
-For PR #45. This document does not change it. The two drafts agree on everything in section 12, on the permissions inside a project, on the refusal of an agent without a project, and on the common order with P6 before the enrollment flag.
+Nothing is open. [agent-enrollment.md](agent-enrollment.md) contains every change that this document needs. The two documents agree on everything in section 12, on the permissions inside a project, on the refusal of an agent without a project, and on the common order with P6 before the enrollment flag.
 
-**What is left:**
-
-| Section there | Change |
-|---|---|
-| 5.3, reserved words | The same five words, so no change in the list. Add: `400 INVALID_INPUT` for a person who creates such an agent, already from P3 on, and section 6 here for agents that have one of these slugs already. |
-| E2, acceptance | A repeated `POST /projects` with another set of `machine_ids`: `409 CONFLICT`, nothing written (section 12.2 here) |
-| 5.4 and 17, "the second run of the backfill" | Add that `hub projects backfill --check` must succeed before P6 is deployed (section 8.3 here). The order does not change. |
-
-The numbers that both documents quote do not change: 7 PRs here, 20 before the enrollment flag in Plan A and 24 in Plan B.
+The numbers that both documents quote: 7 PRs here, 20 before the enrollment flag in Plan A and 24 in Plan B.
 
 ## 16. Security model
 

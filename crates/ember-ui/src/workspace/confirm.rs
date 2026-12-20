@@ -301,6 +301,7 @@ mod tests {
     fn agent(id: &str) -> AgentProfile {
         AgentProfile {
             id: id.into(),
+            project_id: "default".into(),
             name: "Bot".into(),
             slug: "bot".into(),
             description: String::new(),
@@ -317,6 +318,7 @@ mod tests {
     fn memory(id: &str) -> MemoryEntry {
         MemoryEntry {
             id: id.into(),
+            project_id: "default".into(),
             scope: MemoryScope::Shared,
             title: id.into(),
             summary: "s".into(),

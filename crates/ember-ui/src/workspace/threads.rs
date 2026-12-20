@@ -1345,6 +1345,7 @@ mod tests {
     fn thread(id: &str, unread: bool) -> Thread {
         Thread {
             id: id.into(),
+            project_id: "default".into(),
             title: format!("Title {id}"),
             participants: Vec::new(),
             active_agent_id: None,
@@ -1361,6 +1362,7 @@ mod tests {
     fn agent(slug: &str, status: AgentStatus) -> AgentProfile {
         AgentProfile {
             id: format!("id-{slug}"),
+            project_id: "default".into(),
             name: slug.into(),
             slug: slug.into(),
             description: String::new(),
