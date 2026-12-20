@@ -10,6 +10,7 @@ use tokio::fs;
 use tokio::sync::RwLock;
 use uuid::Uuid;
 
+const GCS_API_BASE: &str = "https://storage.googleapis.com";
 const METADATA_TOKEN_URL: &str =
     "http://metadata.google.internal/computeMetadata/v1/instance/service-accounts/default/token";
 
@@ -22,6 +23,7 @@ pub trait ArtifactStore: Send + Sync {
         content_type: &str,
         bytes: &[u8],
         created_by: &str,
+        project_id: &str,
     ) -> Result<ArtifactMeta, DomainError>;
 
     async fn get(&self, artifact_id: &str) -> Result<(ArtifactMeta, Vec<u8>), DomainError>;
@@ -75,6 +77,7 @@ impl ArtifactStore for LocalArtifactStore {
         content_type: &str,
         bytes: &[u8],
         created_by: &str,
+        project_id: &str,
     ) -> Result<ArtifactMeta, DomainError> {
         fs::create_dir_all(&self.root)
             .await
@@ -83,6 +86,7 @@ impl ArtifactStore for LocalArtifactStore {
         let id = Uuid::new_v4().to_string();
         let meta = ArtifactMeta {
             id: id.clone(),
+            project_id: project_id.to_owned(),
             filename: filename.to_owned(),
             content_type: content_type.to_owned(),
             size_bytes: bytes.len() as u64,
@@ -157,6 +161,8 @@ struct MetadataTokenResponse {
 #[derive(Clone)]
 pub struct GcsArtifactStore {
     bucket: String,
+    /// Another one only in tests.
+    api_base: String,
     http: reqwest::Client,
     token_cache: Arc<RwLock<Option<CachedAccessToken>>>,
 }
@@ -165,6 +171,7 @@ impl GcsArtifactStore {
     pub fn new(bucket: impl Into<String>) -> Self {
         Self {
             bucket: bucket.into(),
+            api_base: GCS_API_BASE.to_owned(),
             http: reqwest::Client::new(),
             token_cache: Arc::new(RwLock::new(None)),
         }
@@ -235,8 +242,8 @@ impl GcsArtifactStore {
     ) -> Result<(), DomainError> {
         let encoded_name = percent_encode_object(object_name);
         let url = format!(
-            "https://storage.googleapis.com/upload/storage/v1/b/{}/o?uploadType=media&name={encoded_name}",
-            self.bucket
+            "{}/upload/storage/v1/b/{}/o?uploadType=media&name={encoded_name}",
+            self.api_base, self.bucket
         );
         let resp = self
             .http
@@ -266,8 +273,8 @@ impl GcsArtifactStore {
     ) -> Result<Vec<u8>, DomainError> {
         let encoded_name = percent_encode_object(object_name);
         let url = format!(
-            "https://storage.googleapis.com/storage/v1/b/{}/o/{encoded_name}?alt=media",
-            self.bucket
+            "{}/storage/v1/b/{}/o/{encoded_name}?alt=media",
+            self.api_base, self.bucket
         );
         let resp = self
             .http
@@ -307,6 +314,7 @@ impl ArtifactStore for GcsArtifactStore {
         content_type: &str,
         bytes: &[u8],
         created_by: &str,
+        project_id: &str,
     ) -> Result<ArtifactMeta, DomainError> {
         let token = self.access_token().await?;
         let id = Uuid::new_v4().to_string();
@@ -315,6 +323,7 @@ impl ArtifactStore for GcsArtifactStore {
 
         let meta = ArtifactMeta {
             id: id.clone(),
+            project_id: project_id.to_owned(),
             filename: filename.to_owned(),
             content_type: content_type.to_owned(),
             size_bytes: bytes.len() as u64,

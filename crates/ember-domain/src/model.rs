@@ -4,6 +4,7 @@ use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 
 use crate::error::DomainError;
+use crate::project::default_project_id;
 
 /// Lifecycle status of a registered agent.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -17,6 +18,8 @@ pub enum AgentStatus {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct AgentProfile {
     pub id: String,
+    #[serde(default = "default_project_id")]
+    pub project_id: String,
     pub name: String,
     pub slug: String,
     #[serde(default)]
@@ -76,6 +79,8 @@ pub enum ThreadStatus {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Thread {
     pub id: String,
+    #[serde(default = "default_project_id")]
+    pub project_id: String,
     pub title: String,
     #[serde(default)]
     pub participants: Vec<String>,
@@ -215,6 +220,8 @@ pub struct ApprovalDecision {
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct Task {
     pub id: String,
+    #[serde(default = "default_project_id")]
+    pub project_id: String,
     pub thread_id: String,
     pub title: String,
     #[serde(default)]
@@ -341,6 +348,8 @@ impl MemoryScope {
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct MemoryEntry {
     pub id: String,
+    #[serde(default = "default_project_id")]
+    pub project_id: String,
     pub scope: MemoryScope,
     pub title: String,
     pub summary: String,
@@ -467,6 +476,8 @@ pub struct ClientConfig {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ArtifactMeta {
     pub id: String,
+    #[serde(default = "default_project_id")]
+    pub project_id: String,
     pub filename: String,
     pub content_type: String,
     pub size_bytes: u64,
