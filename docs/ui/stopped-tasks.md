@@ -74,11 +74,15 @@
 
 對話框寫出任務標題和短 id，內容依序是：
 
-1. 仍可能在執行（`No response`）時的警告：agent 可能還在工作；重試後同一件事可能做兩次，舊的那次之後回報的內容會被拒絕；可以的話先在那台機器上停掉它。標題改為 `Retry while it may still run?`，按鈕是 `Wait` 和 `Retry anyway`。
-2. 從哪裡開始：
-   - 有存下的進度：下一次執行會拿到進度，可以從那裡接著做，但不保證，可能重做前面的步驟。嘗試次數和步數歸零。
-   - 沒有進度：從頭開始。次數和步數歸零。
-3. 外部影響的提醒：寄送、發布、部署、付款這類步驟可能再做一次。從未開始的任務（`attempt` 是 0）改成說明不會重複任何事。
+1. 仍可能在執行（`No response`）時的警告：agent 可能還在工作；重試後同一件事可能做兩次，舊的那次之後回報的內容會被拒絕。使用者是那個 agent 的擁有者時：`Stop it on its machine first if you can.`；不是時：`Ask its owner, <owner>, to stop it first.`；手動建立的 agent：`Ask whoever runs it to stop it first.`。標題改為 `Retry while it may still run?`，按鈕是 `Wait` 和 `Retry anyway`。
+2. 從哪裡開始（依目前選的 agent）：
+   - 同一個 agent，或同一擁有者的 agent，且有進度：下一次執行會拿到進度，可以從那裡接著做，但不保證。
+   - 不同擁有者的 agent（含手動建立的）：`It starts from the beginning. The saved progress is discarded.`
+   - 沒有進度：從頭開始。
+   - 次數和步數一律歸零。還沒選 agent 時：`What the next run starts with depends on the agent you choose.`
+
+每個 agent 選項在選之前就寫明 `continues from the saved progress` 或 `starts from the beginning`。
+3. 外部影響的提醒：寄送、發布、部署、付款這類步驟可能再做一次。從未開始的任務（伺服器回 `started: false`）改成說明不會重複任何事。
 4. `Who should do it`：同一個專案的 agent。
 
 | agent 選項 | 顯示 |
@@ -87,7 +91,8 @@
 | 原本的 agent 目前不接受任務 | 可選，`Not accepting tasks now. The task will wait.` |
 | 原本的 agent 不可用 | 停用並說明原因，不預選；`Retry task` 停用，`Choose an agent to retry.` |
 | 使用者自己的 agent | `Yours` |
-| 其他 agent | 可選。說明它拿到進度，但拿不到另一台機器上的檔案 |
+| 同一擁有者的其他 agent | 可選，`continues from the saved progress, not the files on the other machine` |
+| 不同擁有者的 agent | 可選，`starts from the beginning. The saved progress is discarded` |
 | `AGENT_NOT_ACCEPTING` | 停用，`Not accepting tasks` |
 | `TRIGGER_NOT_ALLOWED` | 停用，`Only its owner, <owner>, can give it work` |
 | `HAND_MADE_AGENTS_DISABLED` | 停用，`Turned off in this hub` |
@@ -129,8 +134,10 @@
 
 ## 待決定
 
+請 repo 擁有者確認（connector protocol 第 20.3 節）：
+
 | 問題 | 建議 |
 |---|---|
-| 導覽列和專案切換器的數字要不要算停住的任務？（projects.md 已照建議補上） | 要。停住的任務和待核准一樣需要人處理 |
-| 原本的 agent 還在用時，別人能不能把停住的任務改交給自己的 agent？ | 能。任何人本來就能取消再建一個新任務 |
-| `Cancel Task` 停住的任務要不要確認 | 不要，和現在一致 |
+| 原本的 agent 可能還在跑時，誰可以把任務交給別的 agent？ | 能把工作交給新 agent 的人就可以。任何人本來就能取消並重建任務 |
+
+其他項目（取消不再確認、數字計入停住的任務、失去連線不推播、清除核准欄位、`retry-options`、推播文字、跨擁有者不帶進度）已由 console 以預設定案，見同一節。
