@@ -741,4 +741,44 @@ mod tests {
             assert_eq!(of(values, position), None, "{values:?}");
         }
     }
+
+    fn second(at: i64) -> DateTime<Utc> {
+        DateTime::from_timestamp(1_800_000_000 + at, 0).unwrap()
+    }
+
+    fn refused(outcome: Result<(), DomainError>) -> bool {
+        outcome.is_err_and(|error| error.error_code() == "RATE_LIMITED")
+    }
+
+    /// A full table refuses what it does not know, so that filling it takes no
+    /// limit away.
+    #[test]
+    fn a_full_table_of_credentials_keeps_every_limit() {
+        let memory = Memory::default();
+        for n in 0..REMEMBERED {
+            memory.ask_status(&n.to_string(), None, second(0)).unwrap();
+        }
+        assert!(refused(memory.ask_status("new", None, second(1))));
+        assert!(refused(memory.ask_status("0", None, second(1))));
+        assert!(memory.lock().answered.len() <= REMEMBERED);
+        memory.ask_status("new", None, second(5)).unwrap();
+        assert!(memory.lock().answered.len() < REMEMBERED);
+    }
+
+    #[test]
+    fn a_full_table_of_sources_keeps_every_limit() {
+        // 1_800_000_000 is the start of a minute.
+        let memory = Memory::default();
+        for n in 0..REMEMBERED {
+            let at = if n < REMEMBERED / 2 { 0 } else { 10 };
+            memory
+                .ask_status(&n.to_string(), Some(&n.to_string()), second(at))
+                .unwrap();
+        }
+        let ask = |hash, source, at| memory.ask_status(hash, Some(source), second(at));
+        assert!(refused(ask("a", "new", 20)));
+        ask("b", "0", 20).unwrap();
+        assert!(memory.lock().sources.len() <= REMEMBERED);
+        ask("c", "new", 60).unwrap();
+    }
 }

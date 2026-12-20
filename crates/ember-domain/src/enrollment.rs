@@ -811,4 +811,27 @@ mod tests {
         assert_eq!(left, 599);
         assert_eq!(limit_window(at(600)), (start + 600, 600));
     }
+
+    #[test]
+    fn a_renewal_cannot_take_the_replaced_hash() {
+        let new = NewMachineRequest {
+            machine_id: "m".into(),
+            machine_name: "Mini".into(),
+            credential_hash: "old".into(),
+            old_hash: Some("new".into()),
+        };
+        let asked = new.check_machine(Some(&machine()), at(1), &everybody());
+        assert_eq!(code(asked), "INVALID_INPUT");
+        let mut request = new.request("BBBBBBBB".into(), at(1));
+        let verdict = Verdict {
+            approve: true,
+            uid: "alex".into(),
+            project_ids: vec!["default".into()],
+            projects_version: Some(1),
+            ..Verdict::default()
+        };
+        let decided = decide(&mut request, Some(&machine()), &verdict, at(2));
+        assert_eq!(code(decided.map(drop)), "INVALID_INPUT");
+        assert!(request.decision.is_none());
+    }
 }

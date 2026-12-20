@@ -1390,3 +1390,166 @@ async fn a_full_list_takes_no_new_project() {
         .is(400, "INVALID_INPUT");
     assert_eq!(hub.listed(&machine.id).await["projects_version"], 1);
 }
+
+// ---------------------------------------------------------------------------
+// Names, limits of refused credentials and the warning
+// ---------------------------------------------------------------------------
+
+#[tokio::test]
+async fn the_notification_of_a_renewal_has_the_name_of_the_machine() {
+    let world = world().await;
+    let hub = world.hub();
+    let old = hub.connected(ALEX, &[ATLAS]).await;
+    let new = old.next();
+    let body = json!({
+        "machine_name": "Another name",
+        "machine_id": new.id,
+        "credential_hash": new.hash(),
+    });
+    let created = hub
+        .raw(
+            Method::POST,
+            "/machine-requests",
+            Some(&old.secret),
+            &[],
+            Some(body.to_string()),
+        )
+        .await
+        .ok(201);
+    hub.decide(ALEX, renewal(&code_of(&created), &[ATLAS], 1))
+        .await
+        .ok(200);
+    let pushed = world.notifier.recorded().await;
+    assert_eq!(pushed.len(), 2);
+    assert_eq!(pushed[1].1.body, "Build Mini");
+}
+
+#[tokio::test]
+async fn a_renewal_cannot_go_back_to_the_replaced_credential() {
+    let world = world().await;
+    let hub = world.hub();
+    let first = hub.connected(ALEX, &[ATLAS]).await;
+    let second = first.next();
+    let code = code_of(&hub.renew(&second, &first).await.ok(201));
+    hub.decide(ALEX, renewal(&code, &[ATLAS], 1)).await.ok(200);
+    // The request of the first credential is deleted by now.
+    world.clock.pass(Duration::days(2));
+    hub.renew(&first, &second).await.is(400, "INVALID_INPUT");
+    hub.machine(&second.secret).await.ok(200);
+}
+
+#[tokio::test]
+async fn a_refused_credential_is_answered_once_in_5_seconds() {
+    let world = world().await;
+    let hub = world.hub();
+    let new = Credential::new();
+    let code = code_of(&hub.request(&new).await.ok(201));
+    hub.machine(&new.secret).await.is(401, "UNAUTHORIZED");
+    hub.approve(ALEX, &code).await.ok(200);
+    // Refused before the store is read, so the approval is not seen yet.
+    let reply = hub.machine(&new.secret).await.is(429, "RATE_LIMITED");
+    assert_eq!(reply.retry_after, Some(5));
+    world.clock.pass(Duration::seconds(5));
+    // An accepted credential has no such limit.
+    for _ in 0..3 {
+        hub.machine(&new.secret).await.ok(200);
+    }
+
+    let stranger = Credential::new();
+    hub.renew(&stranger.next(), &stranger)
+        .await
+        .is(401, "UNAUTHORIZED");
+    hub.renew(&stranger.next(), &stranger)
+        .await
+        .is(429, "RATE_LIMITED");
+}
+
+#[tokio::test]
+async fn a_source_has_120_refused_credentials_a_minute() {
+    let world = world().await;
+    let hub = world.server(behind(1));
+    let get = |bearer: String, source: &'static str| {
+        let hub = &hub;
+        async move {
+            hub.raw(Method::GET, "/machine", Some(&bearer), &[source], None)
+                .await
+        }
+    };
+    let good = Credential::new();
+    let code = code_of(&hub.request(&good).await.ok(201));
+    hub.approve(ALEX, &code).await.ok(200);
+    // Accepted requests do not count.
+    for _ in 0..130 {
+        get(good.secret.clone(), "203.0.113.7").await.ok(200);
+    }
+    for turn in 0..120 {
+        let reply = get(Credential::new().secret, "203.0.113.7").await;
+        assert_eq!(reply.status, 401, "{turn}: {}", reply.body);
+    }
+    let stranger = Credential::new();
+    let renewal = hub
+        .request_from(&stranger.next(), Some(&stranger.secret), &["203.0.113.7"])
+        .await
+        .is(429, "RATE_LIMITED");
+    assert_eq!(renewal.retry_after, Some(60));
+    get(Credential::new().secret, "203.0.113.7")
+        .await
+        .is(429, "RATE_LIMITED");
+    get(Credential::new().secret, "203.0.113.8")
+        .await
+        .is(401, "UNAUTHORIZED");
+    world.clock.pass(Duration::seconds(60));
+    get(Credential::new().secret, "203.0.113.7")
+        .await
+        .is(401, "UNAUTHORIZED");
+}
+
+/// What the hub logs on this thread.
+#[derive(Clone, Default)]
+struct Log(Arc<Mutex<Vec<u8>>>);
+
+impl std::io::Write for Log {
+    fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+        self.0.lock().unwrap().extend_from_slice(bytes);
+        Ok(bytes.len())
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+
+#[tokio::test]
+async fn too_few_entries_are_warned_about_once_a_minute() {
+    let log = Log::default();
+    let written = log.clone();
+    let _guard = tracing::subscriber::set_default(
+        tracing_subscriber::fmt()
+            .with_writer(move || written.clone())
+            .finish(),
+    );
+    let warnings = || {
+        let text = String::from_utf8(log.0.lock().unwrap().clone()).unwrap();
+        text.matches("the address of a caller is unknown").count()
+    };
+    let world = world().await;
+    let hub = world.server(behind(3));
+    let send = || hub.request_from_new("203.0.113.7");
+    send().await;
+    send().await;
+    assert_eq!(warnings(), 1);
+    world.clock.pass(Duration::seconds(59));
+    send().await;
+    assert_eq!(warnings(), 1);
+    world.clock.pass(Duration::seconds(1));
+    send().await;
+    assert_eq!(warnings(), 2);
+}
+
+impl Hub {
+    async fn request_from_new(&self, via: &str) {
+        self.request_from(&Credential::new(), None, &[via])
+            .await
+            .ok(201);
+    }
+}

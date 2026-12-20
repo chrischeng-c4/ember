@@ -42,7 +42,8 @@ scenarios!(
     a_new_project_joins_its_machines,
     renewals_count_for_their_machine,
     an_approval_at_the_expiry_is_refused,
-    an_archived_project_is_not_added
+    an_archived_project_is_not_added,
+    an_old_code_does_not_find_a_later_request
 );
 
 #[tokio::test]
@@ -256,4 +257,64 @@ async fn a_change_keeps_fields_that_this_version_does_not_know() {
         .expect("read")
         .expect("machine");
     assert_eq!(stored.later, "kept");
+}
+
+/// Writes a document as something else left it.
+async fn put<T: serde::Serialize + serde::de::DeserializeOwned + Send + Sync>(
+    repo: &FirestoreRepository,
+    collection: &str,
+    id: &str,
+    document: &T,
+) {
+    repo.db()
+        .fluent()
+        .update()
+        .in_col(collection)
+        .document_id(id)
+        .object(document)
+        .execute::<T>()
+        .await
+        .expect("write");
+}
+
+/// One document that cannot be read does not hide the others.
+#[tokio::test]
+#[ignore = "needs the Firestore emulator"]
+async fn a_broken_document_is_passed_over() {
+    #[derive(serde::Serialize, serde::Deserialize)]
+    struct LaterEvent {
+        id: String,
+        machine_id: String,
+        #[serde(with = "firestore::serialize_as_timestamp")]
+        at: DateTime<Utc>,
+        action: String,
+        actor: serde_json::Value,
+        credential_prefix: String,
+    }
+    let repo = repo().await;
+    seed(&repo).await;
+    let (id, _) = connected(&repo, &[ATLAS]).await;
+    let broken = serde_json::json!({"id": "broken"});
+    put(&repo, super::COL_MACHINES, "broken", &broken).await;
+    put(&repo, "agents", "broken", &broken).await;
+    for (name, action, kind) in [
+        ("later-action", "machine_later", "user"),
+        ("later-actor", "machine_approved", "later"),
+    ] {
+        let event = LaterEvent {
+            id: name.into(),
+            machine_id: id.clone(),
+            at: start(),
+            action: action.into(),
+            actor: serde_json::json!({"kind": kind, "id": "x"}),
+            credential_prefix: "emm_00000000".into(),
+        };
+        put(&repo, COL_EVENTS, name, &event).await;
+    }
+    let machines = repo.list_machines().await.expect("machines");
+    assert_eq!(machines.len(), 1);
+    assert_eq!(machines[0].id, id);
+    assert_eq!(repo.active_agents_of("alex").await.expect("agents"), 0);
+    let events = repo.machine_events(&id).await.expect("events");
+    assert_eq!(events.len(), 1, "{events:?}");
 }

@@ -130,30 +130,35 @@ pub(crate) async fn a_machine_is_stored_renewed_and_changed(repo: &dyn Repositor
     let new = request(&id, Some(&old));
     let code = ask(repo, &new, None).await.expect("renewal");
     let later = start() + Duration::minutes(5);
-    assert!(
-        decide(repo, &code, &approval(&[ATLAS], Some(1)), later)
-            .await
-            .expect("renew")
-    );
+    let renewal = Verdict {
+        max_agents: Some(7),
+        ..approval(&[BEACON], Some(1))
+    };
+    assert!(decide(repo, &code, &renewal, later).await.expect("renew"));
     let renewed = repo.machine(&id).await.expect("read").expect("machine");
     assert_eq!(renewed.credential_hash, new.credential_hash);
     assert_eq!(renewed.previous_credential_hash.as_deref(), Some(&*old));
     assert_eq!(renewed.renewed_at, Some(later));
     assert_eq!(renewed.approved_at, stored.approved_at);
     assert_eq!(renewed.expires_at, later + Duration::days(30));
+    assert_eq!(renewed.max_agents, 7);
+    assert_eq!(renewed.project_ids, [BEACON]);
+    let event = &repo.machine_events(&id).await.expect("events")[0];
+    assert_eq!(event.added, [BEACON]);
+    assert_eq!(event.removed, [ATLAS]);
 
     let changed = repo
         .change_machine_projects(
             &id,
             "alex",
-            &[BEACON.into()],
-            1,
+            &[ATLAS.into()],
+            2,
             later + Duration::seconds(1),
         )
         .await
         .expect("change");
-    assert_eq!(changed.projects_version, 2);
-    assert_eq!(list_of(repo, &id).await, (vec![BEACON.to_owned()], 2));
+    assert_eq!(changed.projects_version, 3);
+    assert_eq!(list_of(repo, &id).await, (vec![ATLAS.to_owned()], 3));
     assert_eq!(
         events_of(repo, &id).await,
         [
@@ -184,6 +189,10 @@ pub(crate) async fn a_new_project_joins_its_machines(repo: &dyn Repository) {
         .expect("create");
     assert!(created);
     assert_eq!(list_of(repo, &id).await.1, 2);
+    let event = &repo.machine_events(&id).await.expect("events")[0];
+    assert_eq!(event.action, AuditAction::MachineProjectsChanged);
+    assert_eq!(event.added, std::slice::from_ref(&project));
+    assert!(event.removed.is_empty());
     let (_, created) = repo
         .create_project_with_machines(new(), mine)
         .await
@@ -284,6 +293,36 @@ pub(crate) async fn an_approval_at_the_expiry_is_refused(repo: &dyn Repository) 
     assert!(repo.machine(&new.machine_id).await.expect("read").is_none());
 }
 
+/// The code of a request that is deleted, but whose documents are still
+/// there, does not find a later request of the same credential.
+pub(crate) async fn an_old_code_does_not_find_a_later_request(repo: &dyn Repository) {
+    seed(repo).await;
+    let new = request(&machine_id(), None);
+    let old = ask(repo, &new, None).await.expect("request");
+    let later = start() + Duration::days(1) + Duration::minutes(10);
+    let (again, created) = repo
+        .create_machine_request(&new, None, &everybody(), later)
+        .await
+        .expect("again");
+    assert!(created);
+    assert_ne!(again.user_code, old);
+    let refused = repo.open_request_of_code(&old, "alex", later).await;
+    assert_eq!(code_of(refused), "CODE_NOT_FOUND");
+    let refused = decide(repo, &old, &approval(&[ATLAS], None), later).await;
+    assert_eq!(code_of(refused), "CODE_NOT_FOUND");
+    assert!(repo.machine(&new.machine_id).await.expect("read").is_none());
+    // Both were counted as wrong codes.
+    for _ in 0..8 {
+        let refused = repo.open_request_of_code(&old, "alex", later).await;
+        assert_eq!(code_of(refused), "CODE_NOT_FOUND");
+    }
+    let refused = repo.open_request_of_code(&old, "alex", later).await;
+    assert_eq!(code_of(refused), "RATE_LIMITED");
+    repo.open_request_of_code(&again.user_code, "bea", later)
+        .await
+        .expect("the new code");
+}
+
 /// An archive before a change of the list: the project cannot be added.
 pub(crate) async fn an_archived_project_is_not_added(repo: &dyn Repository) {
     seed(repo).await;
@@ -318,7 +357,8 @@ mod memory {
         a_new_project_joins_its_machines,
         renewals_count_for_their_machine,
         an_approval_at_the_expiry_is_refused,
-        an_archived_project_is_not_added
+        an_archived_project_is_not_added,
+        an_old_code_does_not_find_a_later_request
     );
 
     #[tokio::test]

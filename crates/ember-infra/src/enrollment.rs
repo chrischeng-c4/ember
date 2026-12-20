@@ -143,6 +143,11 @@ pub trait EnrollmentStore: Send + Sync {
 
     async fn machine(&self, id: &str) -> Result<Option<Machine>, DomainError>;
 
+    /// The active agents that `uid` created.
+    async fn active_agents_of(&self, _uid: &str) -> Result<usize, DomainError> {
+        Ok(usize::MAX)
+    }
+
     async fn list_machines(&self) -> Result<Vec<Machine>, DomainError>;
 
     /// Sets the projects of a machine. `ids` comes from
