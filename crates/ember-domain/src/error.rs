@@ -23,6 +23,10 @@ pub enum DomainError {
     #[error("conflict: {0}")]
     Conflict(String),
 
+    /// A person assigned an agent of another project.
+    #[error("conflict: {0}")]
+    AgentNotInProject(String),
+
     #[error("max steps exceeded: current {current} reached max {max}")]
     MaxStepsExceeded { current: u32, max: u32 },
 
@@ -53,7 +57,7 @@ impl DomainError {
             Self::Unauthorized(_) => 401,
             Self::Forbidden(_) | Self::NotAllowlisted(_) => 403,
             Self::InvalidInput(_) => 400,
-            Self::Conflict(_) | Self::MaxStepsExceeded { .. } => 409,
+            Self::Conflict(_) | Self::AgentNotInProject(_) | Self::MaxStepsExceeded { .. } => 409,
             Self::PayloadTooLarge(_) => 413,
             Self::Busy(_) => 503,
             Self::Internal(_) => 500,
@@ -69,6 +73,7 @@ impl DomainError {
             Self::NotAllowlisted(_) => "NOT_ALLOWLISTED",
             Self::InvalidInput(_) => "INVALID_INPUT",
             Self::Conflict(_) => "CONFLICT",
+            Self::AgentNotInProject(_) => "AGENT_NOT_IN_PROJECT",
             Self::MaxStepsExceeded { .. } => "MAX_STEPS_EXCEEDED",
             Self::PayloadTooLarge(_) => "PAYLOAD_TOO_LARGE",
             Self::Busy(_) => "BUSY",

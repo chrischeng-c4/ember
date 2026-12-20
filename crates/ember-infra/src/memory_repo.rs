@@ -4,11 +4,12 @@ use std::sync::Arc;
 use async_trait::async_trait;
 use chrono::{DateTime, Duration, Utc};
 use ember_domain::{
-    AgentProfile, AgentSecret, AgentStatus, ApprovalDecision, ApprovalRequest, AskApprovalRequest,
-    CheckpointTaskRequest, CompleteTaskRequest, DecideApprovalRequest, DeviceRegistration,
-    DomainError, FailTaskRequest, MemoryActor, MemoryEntry, MemoryQuery, Message, Task, TaskStatus,
-    Thread, UpdateThreadRequest, authorize_memory_delete, authorize_memory_put, can_claim_task,
-    clamp_lease_secs, ensure_running_by, truncate_fcm_text, validate_next_step, verify_hash_ct,
+    AgentProfile, AgentScope, AgentSecret, AgentStatus, ApprovalDecision, ApprovalRequest,
+    AskApprovalRequest, CheckpointTaskRequest, CompleteTaskRequest, DecideApprovalRequest,
+    DeviceRegistration, DomainError, FailTaskRequest, MemoryActor, MemoryEntry, MemoryQuery,
+    Message, Task, TaskStatus, Thread, UpdateThreadRequest, authorize_memory_delete,
+    authorize_memory_put, authorize_memory_update, can_claim_task, clamp_lease_secs,
+    ensure_assignable, ensure_running_by, truncate_fcm_text, validate_next_step, verify_hash_ct,
 };
 use tokio::sync::RwLock;
 
@@ -89,6 +90,19 @@ impl Repository for InMemoryRepository {
     async fn get_agent_by_slug(&self, slug: &str) -> Result<Option<AgentProfile>, DomainError> {
         let state = self.state.read().await;
         Ok(state.agents.values().find(|a| a.slug == slug).cloned())
+    }
+
+    async fn find_agents_by_slugs(
+        &self,
+        slugs: &[String],
+    ) -> Result<Vec<AgentProfile>, DomainError> {
+        let state = self.state.read().await;
+        Ok(state
+            .agents
+            .values()
+            .filter(|a| slugs.contains(&a.slug))
+            .cloned()
+            .collect())
     }
 
     async fn list_agents(&self) -> Result<Vec<AgentProfile>, DomainError> {
@@ -297,14 +311,24 @@ impl Repository for InMemoryRepository {
         Ok(matched)
     }
 
-    async fn create_task(&self, task: Task) -> Result<Task, DomainError> {
+    async fn create_task(&self, mut task: Task) -> Result<Task, DomainError> {
         let mut state = self.state.write().await;
+        if let Some(thread) = state.threads.get(&task.thread_id) {
+            task.project_id.clone_from(&thread.project_id);
+        }
         if let Some(key) = task.idempotency_key.as_deref()
             && let Some(existing) = state.tasks.values().find(|t| {
                 t.thread_id == task.thread_id && t.idempotency_key.as_deref() == Some(key)
             })
         {
             return Ok(existing.clone());
+        }
+        if let Some(assigned) = task
+            .assigned_agent_id
+            .as_deref()
+            .filter(|id| !id.is_empty())
+        {
+            ensure_assignable(state.agents.get(assigned), &task.project_id)?;
         }
         if state.tasks.contains_key(&task.id) {
             return Err(DomainError::Conflict(format!(
@@ -346,14 +370,14 @@ impl Repository for InMemoryRepository {
 
     async fn poll_claimable_tasks(
         &self,
-        agent_id: &str,
+        agent: AgentScope<'_>,
         now: DateTime<Utc>,
     ) -> Result<Vec<Task>, DomainError> {
         let state = self.state.read().await;
         let mut tasks: Vec<Task> = state
             .tasks
             .values()
-            .filter(|t| is_poll_claimable(t, agent_id, now))
+            .filter(|t| is_poll_claimable(t, agent, now))
             .cloned()
             .collect();
         tasks.sort_by_key(|a| a.created_at);
@@ -363,7 +387,7 @@ impl Repository for InMemoryRepository {
     async fn claim_task(
         &self,
         task_id: &str,
-        agent_id: &str,
+        agent: AgentScope<'_>,
         lease_secs: u64,
         now: DateTime<Utc>,
     ) -> Result<Task, DomainError> {
@@ -372,10 +396,11 @@ impl Repository for InMemoryRepository {
             .tasks
             .get_mut(task_id)
             .ok_or_else(|| DomainError::NotFound(format!("task {task_id}")))?;
-        can_claim_task(task, agent_id, now)?;
+        agent.ensure_task(task)?;
+        can_claim_task(task, agent.id, now)?;
         let clamped = clamp_lease_secs(Some(lease_secs));
         task.status = TaskStatus::Running;
-        task.claimed_by_agent_id = Some(agent_id.to_owned());
+        task.claimed_by_agent_id = Some(agent.id.to_owned());
         task.lease_expires_at = Some(now + Duration::seconds(clamped as i64));
         task.updated_at = now;
         Ok(task.clone())
@@ -384,7 +409,7 @@ impl Repository for InMemoryRepository {
     async fn checkpoint_task(
         &self,
         task_id: &str,
-        agent_id: &str,
+        agent: AgentScope<'_>,
         req: CheckpointTaskRequest,
         now: DateTime<Utc>,
     ) -> Result<Task, DomainError> {
@@ -393,7 +418,8 @@ impl Repository for InMemoryRepository {
             .tasks
             .get_mut(task_id)
             .ok_or_else(|| DomainError::NotFound(format!("task {task_id}")))?;
-        ensure_running_by(task, agent_id)?;
+        agent.ensure_task(task)?;
+        ensure_running_by(task, agent.id)?;
         let next_step = validate_next_step(task)?;
         task.step_count = next_step;
         if let Some(cp) = req.checkpoint_state {
@@ -408,7 +434,7 @@ impl Repository for InMemoryRepository {
     async fn request_task_approval(
         &self,
         task_id: &str,
-        agent_id: &str,
+        agent: AgentScope<'_>,
         req: AskApprovalRequest,
         now: DateTime<Utc>,
     ) -> Result<Task, DomainError> {
@@ -417,7 +443,8 @@ impl Repository for InMemoryRepository {
             .tasks
             .get_mut(task_id)
             .ok_or_else(|| DomainError::NotFound(format!("task {task_id}")))?;
-        ensure_running_by(task, agent_id)?;
+        agent.ensure_task(task)?;
+        ensure_running_by(task, agent.id)?;
         task.status = TaskStatus::WaitingApproval;
         task.lease_expires_at = None;
         task.approval_request = Some(ApprovalRequest {
@@ -472,7 +499,7 @@ impl Repository for InMemoryRepository {
     async fn complete_task(
         &self,
         task_id: &str,
-        agent_id: &str,
+        agent: AgentScope<'_>,
         req: CompleteTaskRequest,
         now: DateTime<Utc>,
     ) -> Result<Task, DomainError> {
@@ -481,7 +508,8 @@ impl Repository for InMemoryRepository {
             .tasks
             .get_mut(task_id)
             .ok_or_else(|| DomainError::NotFound(format!("task {task_id}")))?;
-        ensure_running_by(task, agent_id)?;
+        agent.ensure_task(task)?;
+        ensure_running_by(task, agent.id)?;
         task.status = TaskStatus::Completed;
         task.result_summary = Some(req.result_summary);
         task.artifact_ids = req.artifact_ids;
@@ -493,7 +521,7 @@ impl Repository for InMemoryRepository {
     async fn fail_task(
         &self,
         task_id: &str,
-        agent_id: &str,
+        agent: AgentScope<'_>,
         req: FailTaskRequest,
         now: DateTime<Utc>,
     ) -> Result<Task, DomainError> {
@@ -502,7 +530,8 @@ impl Repository for InMemoryRepository {
             .tasks
             .get_mut(task_id)
             .ok_or_else(|| DomainError::NotFound(format!("task {task_id}")))?;
-        ensure_running_by(task, agent_id)?;
+        agent.ensure_task(task)?;
+        ensure_running_by(task, agent.id)?;
         task.status = TaskStatus::Failed;
         task.error_msg = Some(req.error_msg);
         task.lease_expires_at = None;
@@ -537,6 +566,22 @@ impl Repository for InMemoryRepository {
         let mut state = self.state.write().await;
         let entry = authorize_memory_put(actor, state.memories.get(&entry.id), entry)?;
         state.memories.insert(entry.id.clone(), entry.clone());
+        Ok(entry)
+    }
+
+    async fn get_memory(&self, memory_id: &str) -> Result<Option<MemoryEntry>, DomainError> {
+        Ok(self.state.read().await.memories.get(memory_id).cloned())
+    }
+
+    async fn update_memory(
+        &self,
+        actor: &MemoryActor,
+        entry: MemoryEntry,
+    ) -> Result<MemoryEntry, DomainError> {
+        let mut state = self.state.write().await;
+        let id = entry.id.clone();
+        let entry = authorize_memory_update(actor, &id, state.memories.get(&id), entry)?;
+        state.memories.insert(id, entry.clone());
         Ok(entry)
     }
 
@@ -773,6 +818,13 @@ mod tests {
         }
     }
 
+    fn general(id: &str) -> AgentScope<'_> {
+        AgentScope {
+            id,
+            project_id: "default",
+        }
+    }
+
     #[tokio::test]
     async fn concurrent_double_claim_allows_only_one_winner() {
         let repo = InMemoryRepository::new();
@@ -782,8 +834,8 @@ mod tests {
             .unwrap();
 
         let (res_a, res_b) = tokio::join!(
-            repo.claim_task("task-race", "agent-a", 300, now),
-            repo.claim_task("task-race", "agent-b", 300, now),
+            repo.claim_task("task-race", general("agent-a"), 300, now),
+            repo.claim_task("task-race", general("agent-b"), 300, now),
         );
 
         let outcomes = [res_a, res_b];
@@ -804,14 +856,14 @@ mod tests {
         repo.create_task(sample_task("task-steps", "thread-1", 2, None))
             .await
             .unwrap();
-        repo.claim_task("task-steps", "agent-a", 60, now)
+        repo.claim_task("task-steps", general("agent-a"), 60, now)
             .await
             .unwrap();
 
         let t1 = repo
             .checkpoint_task(
                 "task-steps",
-                "agent-a",
+                general("agent-a"),
                 CheckpointTaskRequest {
                     checkpoint_state: Some(json!({"step": 1})),
                     progress_message: None,
@@ -826,7 +878,7 @@ mod tests {
         let t2 = repo
             .checkpoint_task(
                 "task-steps",
-                "agent-a",
+                general("agent-a"),
                 CheckpointTaskRequest {
                     checkpoint_state: Some(json!({"step": 2})),
                     progress_message: None,
@@ -841,7 +893,7 @@ mod tests {
         let err = repo
             .checkpoint_task(
                 "task-steps",
-                "agent-a",
+                general("agent-a"),
                 CheckpointTaskRequest::default(),
                 now + Duration::seconds(15),
             )
@@ -857,14 +909,14 @@ mod tests {
         repo.create_task(sample_task("task-approve", "thread-1", 5, None))
             .await
             .unwrap();
-        repo.claim_task("task-approve", "agent-a", 60, now)
+        repo.claim_task("task-approve", general("agent-a"), 60, now)
             .await
             .unwrap();
 
         let waiting = repo
             .request_task_approval(
                 "task-approve",
-                "agent-a",
+                general("agent-a"),
                 AskApprovalRequest {
                     summary: "Deploy to staging".into(),
                     action_type: "deploy".into(),
@@ -896,12 +948,12 @@ mod tests {
 
         // agent-a sees it in poll_claimable_tasks; agent-b does not.
         let for_a = repo
-            .poll_claimable_tasks("agent-a", now + Duration::seconds(3))
+            .poll_claimable_tasks(general("agent-a"), now + Duration::seconds(3))
             .await
             .unwrap();
         assert_eq!(for_a.len(), 1);
         let for_b = repo
-            .poll_claimable_tasks("agent-b", now + Duration::seconds(3))
+            .poll_claimable_tasks(general("agent-b"), now + Duration::seconds(3))
             .await
             .unwrap();
         assert!(for_b.is_empty());
@@ -910,12 +962,12 @@ mod tests {
         repo.create_task(sample_task("task-reject", "thread-1", 5, None))
             .await
             .unwrap();
-        repo.claim_task("task-reject", "agent-a", 60, now)
+        repo.claim_task("task-reject", general("agent-a"), 60, now)
             .await
             .unwrap();
         repo.request_task_approval(
             "task-reject",
-            "agent-a",
+            general("agent-a"),
             AskApprovalRequest {
                 summary: "Delete DB".into(),
                 action_type: "delete".into(),

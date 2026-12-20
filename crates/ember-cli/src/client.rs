@@ -1,7 +1,7 @@
 use std::path::Path;
 
 use ember_domain::{
-    AgentProfile, ApiErrorBody, ArtifactMeta, AskApprovalRequest, CheckpointTaskRequest,
+    AgentMe, ApiErrorBody, ArtifactMeta, AskApprovalRequest, CheckpointTaskRequest,
     ClaimTaskRequest, CompleteTaskRequest, FailTaskRequest, MemoryEntry, MemoryQuery, Message,
     PollResponse, PostMessageRequest, PutMemoryRequest, Task,
 };
@@ -116,7 +116,7 @@ impl EmberClient {
     }
 
     /// `GET /api/v1/agent/me`
-    pub async fn whoami(&self) -> Result<AgentProfile, CliError> {
+    pub async fn whoami(&self) -> Result<AgentMe, CliError> {
         let resp = self
             .http
             .get(self.url("/api/v1/agent/me"))

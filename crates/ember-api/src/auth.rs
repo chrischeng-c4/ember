@@ -8,6 +8,7 @@ use ember_domain::{API_KEY_PREFIX, AgentProfile, DomainError};
 use ember_infra::FirebaseAuthClaims;
 
 use crate::error::ApiError;
+use crate::input::check_agent_request;
 use crate::state::AppState;
 
 /// Authenticated human user extracted from `Authorization: Bearer <firebase_id_token>`.
@@ -58,6 +59,7 @@ impl FromRequestParts<Arc<AppState>> for AuthedAgent {
             .agent_auth
             .verify_bearer(state.repo.as_ref(), auth_header)
             .await?;
+        check_agent_request(parts, &agent.project_id)?;
         Ok(Self(agent))
     }
 }
@@ -87,7 +89,11 @@ impl FromRequestParts<Arc<AppState>> for Caller {
         state: &Arc<AppState>,
     ) -> Result<Self, Self::Rejection> {
         let auth_header = extract_auth_header(&parts.headers);
-        verify_dual_bearer(state, auth_header).await
+        let caller = verify_dual_bearer(state, auth_header).await?;
+        if let Caller::Agent(agent) = &caller {
+            check_agent_request(parts, &agent.project_id)?;
+        }
+        Ok(caller)
     }
 }
 

@@ -4,7 +4,7 @@ use chrono::Utc;
 use ember_domain::{
     AgentProfile, ArtifactMeta, DEFAULT_PROJECT_ID, DomainError, MemoryActor, MemoryEntry, Project,
     ProjectStatus, RESERVED_AGENT_SLUGS, Task, Thread, authorize_memory_put, clean_name,
-    project_slug_candidates,
+    project_slug_candidates, same_project,
 };
 use serde_json::{Value, json};
 
@@ -263,4 +263,15 @@ fn a_null_or_empty_project_reads_as_general() {
             assert_eq!(project, DEFAULT_PROJECT_ID, "{kind} {stored}");
         }
     }
+}
+
+#[test]
+fn one_function_compares_projects() {
+    assert!(same_project("p-atlas", "p-atlas"));
+    assert!(!same_project("p-atlas", "p-other"));
+    assert!(!same_project("p-atlas", DEFAULT_PROJECT_ID));
+    // Until P6 a missing project means General, and nothing else.
+    assert!(same_project("", DEFAULT_PROJECT_ID));
+    assert!(same_project(DEFAULT_PROJECT_ID, ""));
+    assert!(!same_project("", "p-atlas"));
 }

@@ -1,4 +1,4 @@
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashSet};
 use std::sync::Arc;
 
 use axum::Json;
@@ -9,8 +9,8 @@ use ember_domain::{
     AgentProfile, AgentSecret, AgentStatus, ClientConfig, CreateAgentRequest, CreateAgentResponse,
     CreateTaskRequest, CreateThreadRequest, DEFAULT_PROJECT_ID, DecideApprovalRequest,
     DeviceRegistration, DomainError, MeResponse, Message, MessageRole, PostMessageRequest,
-    RegisterDeviceRequest, RotateKeyResponse, Task, TaskStatus, Thread, ThreadStatus,
-    UpdateThreadRequest, clamp_max_steps, device_id_for_token, generate_api_key, parse_mentions,
+    RESERVED_AGENT_SLUGS, RegisterDeviceRequest, RotateKeyResponse, Task, TaskStatus, Thread,
+    ThreadStatus, UpdateThreadRequest, clamp_max_steps, device_id_for_token, generate_api_key,
     slugify_agent_name, truncate_fcm_text,
 };
 use serde::Deserialize;
@@ -38,6 +38,11 @@ pub async fn get_me(user: HumanUser) -> Json<MeResponse> {
     })
 }
 
+/// An id that a request really names.
+fn named(id: Option<&str>) -> Option<&str> {
+    id.filter(|id| !id.trim().is_empty())
+}
+
 // -----------------------------------------------------------------------------
 // Agents
 // -----------------------------------------------------------------------------
@@ -63,6 +68,12 @@ pub async fn create_agent(
     if slug.is_empty() {
         return Err(DomainError::InvalidInput(
             "agent name must contain at least one alphanumeric character".into(),
+        )
+        .into());
+    }
+    if RESERVED_AGENT_SLUGS.contains(&slug.as_str()) {
+        return Err(DomainError::InvalidInput(
+            "This name is reserved. Choose another name.".into(),
         )
         .into());
     }
@@ -170,6 +181,12 @@ pub async fn create_thread(
         }
     }
 
+    if let Some(agent_id) = named(req.active_agent_id.as_deref()) {
+        state
+            .ensure_agent_in_project(agent_id, DEFAULT_PROJECT_ID)
+            .await?;
+    }
+
     let now = Utc::now();
     let thread = Thread {
         id: Uuid::new_v4().to_string(),
@@ -205,6 +222,13 @@ pub async fn update_thread(
     Path(thread_id): Path<String>,
     Json(req): Json<UpdateThreadRequest>,
 ) -> Result<Json<Thread>, ApiError> {
+    if let Some(agent_id) = named(req.active_agent_id.as_deref()) {
+        // Neither the thread nor the agent can change its project.
+        let thread = state.repo.get_thread(&thread_id).await?;
+        state
+            .ensure_agent_in_project(agent_id, &thread.project_id)
+            .await?;
+    }
     let thread = state
         .repo
         .update_thread(&thread_id, req, Utc::now())
@@ -254,7 +278,30 @@ pub async fn post_human_message(
     }
 
     let thread = state.repo.get_thread(&thread_id).await?;
-    let mentions = parse_mentions(&req.content);
+    // Everything is checked before anything is written, also the long message.
+    let mut checked = HashSet::new();
+    for attachment in &req.attachments {
+        if checked.insert(attachment.artifact_id.as_str())
+            && state
+                .file_in_project(&attachment.artifact_id, &thread.project_id)
+                .await?
+                .is_none()
+        {
+            return Err(
+                DomainError::InvalidInput("attachment is not a stored artifact".into()).into(),
+            );
+        }
+    }
+    let called = state.mentions_in(&req.content, &thread.project_id).await?;
+    if let Some(agent_id) = req
+        .dispatch_task
+        .as_ref()
+        .and_then(|opts| named(opts.assigned_agent_id.as_deref()))
+    {
+        state
+            .ensure_agent_in_project(agent_id.trim(), &thread.project_id)
+            .await?;
+    }
     let (content, content_offloaded, attachments) = state
         .maybe_offload_message(
             &req.content,
@@ -268,19 +315,11 @@ pub async fn post_human_message(
     let mut task_id = req.task_id;
 
     if let Some(opts) = req.dispatch_task {
-        let mut assigned_agent_id = opts
+        let assigned_agent_id = opts
             .assigned_agent_id
             .map(|s| s.trim().to_owned())
-            .filter(|s| !s.is_empty());
-
-        if assigned_agent_id.is_none() {
-            for slug in &mentions {
-                if let Some(agent) = state.repo.get_agent_by_slug(slug).await? {
-                    assigned_agent_id = Some(agent.id);
-                    break;
-                }
-            }
-        }
+            .filter(|s| !s.is_empty())
+            .or_else(|| called.first().map(|(_, id)| id.clone()));
 
         let title = opts
             .title
@@ -321,7 +360,7 @@ pub async fn post_human_message(
         role: MessageRole::Human,
         author_id: user.uid().to_owned(),
         author_name: user.display_name(),
-        mentions,
+        mentions: called.into_iter().map(|(slug, _)| slug).collect(),
         content,
         content_offloaded,
         attachments,

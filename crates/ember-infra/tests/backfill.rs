@@ -9,8 +9,8 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use async_trait::async_trait;
 use chrono::{DateTime, Utc};
 use ember_domain::{
-    AgentProfile, AgentSecret, AgentStatus, DEFAULT_PROJECT_ID, DomainError, MemoryActor,
-    MemoryEntry, MemoryQuery, MemoryScope, Message, MessageRole, NewProject, Project,
+    AgentProfile, AgentScope, AgentSecret, AgentStatus, DEFAULT_PROJECT_ID, DomainError,
+    MemoryActor, MemoryEntry, MemoryQuery, MemoryScope, Message, MessageRole, NewProject, Project,
     ProjectCounter, Task, TaskStatus, Thread, ThreadStatus,
 };
 use ember_infra::backfill::{Mode, Options, Report, backfill};
@@ -915,7 +915,11 @@ async fn a_run_during_writes_loses_no_change_on_firestore() {
                     .await
                     .expect("message");
             }
-            repo.claim_task("task", "agent", 60, Utc::now())
+            let agent = AgentScope {
+                id: "agent",
+                project_id: "default",
+            };
+            repo.claim_task("task", agent, 60, Utc::now())
                 .await
                 .expect("claim");
             repo.touch_agent_poll("agent", Utc::now())

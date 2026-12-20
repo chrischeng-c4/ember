@@ -11,13 +11,14 @@ use axum::response::{IntoResponse, Response};
 use chrono::Utc;
 use ember_domain::{
     ArtifactMeta, DEFAULT_PROJECT_ID, DomainError, MemoryActor, MemoryEntry, MemoryQuery,
-    MemoryScope, PutMemoryRequest,
+    MemoryScope, PutMemoryRequest, same_project,
 };
 use serde::Deserialize;
 use uuid::Uuid;
 
 use crate::auth::Caller;
 use crate::error::ApiError;
+use crate::input::Body;
 use crate::state::AppState;
 
 const DEFAULT_ARTIFACT_FILENAME: &str = "artifact.bin";
@@ -59,7 +60,10 @@ fn parse_scope_query(raw: &str) -> Result<MemoryScope, DomainError> {
 fn memory_actor(caller: &Caller) -> MemoryActor {
     match caller {
         Caller::Human(_) => MemoryActor::Human,
-        Caller::Agent(agent) => MemoryActor::Agent(agent.id.clone()),
+        Caller::Agent(agent) => MemoryActor::Agent {
+            id: agent.id.clone(),
+            project_id: agent.project_id.clone(),
+        },
     }
 }
 
@@ -94,7 +98,7 @@ pub async fn list_memories(
 pub async fn put_memory(
     caller: Caller,
     State(state): State<Arc<AppState>>,
-    Json(req): Json<PutMemoryRequest>,
+    Body(req): Body<PutMemoryRequest>,
 ) -> Result<(StatusCode, Json<MemoryEntry>), ApiError> {
     let title = req.title.trim();
     let summary = req.summary.trim();
@@ -116,12 +120,48 @@ pub async fn put_memory(
         (Caller::Human(_), MemoryScope::Shared) => DEFAULT_PROJECT_ID.to_owned(),
     };
 
-    let now = Utc::now();
-    let id = req
+    let actor = memory_actor(&caller);
+    let named_id = req
         .id
         .map(|s| s.trim().to_owned())
-        .filter(|s| !s.is_empty())
-        .unwrap_or_else(|| Uuid::new_v4().to_string());
+        .filter(|s| !s.is_empty());
+    let existing = match &named_id {
+        Some(id) => state.repo.get_memory(id).await?,
+        None => None,
+    };
+    // An agent changes only what it can see, and cannot choose the id of a new
+    // entry. The memory is checked before what the request refers to.
+    let agent_change = matches!(caller, Caller::Agent(_)) && named_id.is_some();
+    if agent_change
+        && !existing.as_ref().is_some_and(|entry| actor.can_view(entry))
+        && let Some(id) = &named_id
+    {
+        return Err(DomainError::NotFound(format!("memory {id}")).into());
+    }
+    if let Some(thread_id) = req
+        .source_thread_id
+        .as_deref()
+        .filter(|s| !s.trim().is_empty())
+    {
+        // A change keeps the project of the stored entry.
+        let own = existing
+            .as_ref()
+            .map_or(project_id.as_str(), |entry| entry.project_id.as_str());
+        let fits = match state.repo.get_thread(thread_id).await {
+            Ok(thread) => same_project(&thread.project_id, own),
+            Err(DomainError::NotFound(_)) => false,
+            Err(err) => return Err(err.into()),
+        };
+        if !fits {
+            return Err(DomainError::InvalidInput(
+                "source_thread_id is not a thread of the project of the memory".into(),
+            )
+            .into());
+        }
+    }
+
+    let now = Utc::now();
+    let id = named_id.unwrap_or_else(|| Uuid::new_v4().to_string());
 
     let entry = MemoryEntry {
         id,
@@ -137,7 +177,11 @@ pub async fn put_memory(
         updated_at: now,
     };
 
-    let saved = state.repo.put_memory(&memory_actor(&caller), entry).await?;
+    let saved = if agent_change {
+        state.repo.update_memory(&actor, entry).await?
+    } else {
+        state.repo.put_memory(&actor, entry).await?
+    };
     Ok((StatusCode::CREATED, Json(saved)))
 }
 
@@ -215,10 +259,17 @@ fn attachment_disposition(filename: &str) -> String {
 }
 
 pub async fn download_artifact(
-    _caller: Caller,
+    caller: Caller,
     State(state): State<Arc<AppState>>,
     Path(artifact_id): Path<String>,
 ) -> Result<Response, ApiError> {
+    // The metadata first: the content of a foreign file is never read.
+    if let Caller::Agent(agent) = &caller {
+        let meta = state.artifacts.meta(&artifact_id).await?;
+        if !same_project(&meta.project_id, &agent.project_id) {
+            return Err(DomainError::NotFound(format!("artifact {artifact_id}")).into());
+        }
+    }
     let (meta, bytes) = state.artifacts.get(&artifact_id).await?;
 
     // The uploader controls the stored type and name. Never let a browser render the bytes
