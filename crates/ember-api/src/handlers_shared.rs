@@ -236,3 +236,61 @@ pub async fn download_artifact(
 
     Ok((StatusCode::OK, resp_headers, bytes).into_response())
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn is_invalid_input(raw: &str) -> bool {
+        matches!(parse_scope_query(raw), Err(DomainError::InvalidInput(_)))
+    }
+
+    #[test]
+    fn scope_query_accepts_valid_keys_with_case_and_padding() {
+        assert_eq!(parse_scope_query("shared").unwrap(), MemoryScope::Shared);
+        assert_eq!(parse_scope_query("  SHARED \t").unwrap(), MemoryScope::Shared);
+        assert_eq!(
+            parse_scope_query("agent:alpha").unwrap(),
+            MemoryScope::Agent("alpha".into())
+        );
+        assert_eq!(
+            parse_scope_query("Agent:alpha").unwrap(),
+            MemoryScope::Agent("alpha".into())
+        );
+        assert_eq!(
+            parse_scope_query(" AGENT:alpha ").unwrap(),
+            MemoryScope::Agent("alpha".into())
+        );
+    }
+
+    #[test]
+    fn scope_query_accepts_non_ascii_and_long_agent_ids() {
+        assert_eq!(
+            parse_scope_query("agent:中文").unwrap(),
+            MemoryScope::Agent("中文".into())
+        );
+        assert_eq!(
+            parse_scope_query("AGENT:🙂").unwrap(),
+            MemoryScope::Agent("🙂".into())
+        );
+        let long = "a".repeat(4096);
+        assert_eq!(
+            parse_scope_query(&format!("agent:{long}")).unwrap(),
+            MemoryScope::Agent(long)
+        );
+    }
+
+    #[test]
+    fn scope_query_rejects_bad_keys_without_panicking() {
+        // The sixth byte falls inside a multi-byte character: must not panic.
+        assert!(is_invalid_input("abcd中x"));
+        assert!(is_invalid_input("abcde中"));
+        assert!(is_invalid_input("abcd🙂"));
+        assert!(is_invalid_input("中文中文"));
+        assert!(is_invalid_input("中"));
+        assert!(is_invalid_input("agent"));
+        assert!(is_invalid_input("agent:"));
+        assert!(is_invalid_input("agent:  "));
+        assert!(is_invalid_input("nobody"));
+    }
+}

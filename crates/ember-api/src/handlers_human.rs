@@ -542,3 +542,28 @@ pub async fn delete_device(
     state.repo.delete_device(user.uid(), &device_id).await?;
     Ok(StatusCode::NO_CONTENT)
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn task_status_query_ignores_case_and_padding() {
+        assert_eq!(parse_task_status(" Running ").unwrap(), TaskStatus::Running);
+        assert_eq!(
+            parse_task_status("WAITING_APPROVAL").unwrap(),
+            TaskStatus::WaitingApproval
+        );
+    }
+
+    #[test]
+    fn task_status_query_rejects_unknown_text_including_non_ascii() {
+        let long = "x".repeat(4096);
+        for raw in ["中", "queued🙂", "running中", "", long.as_str()] {
+            assert!(
+                matches!(parse_task_status(raw), Err(DomainError::InvalidInput(_))),
+                "{raw:?}"
+            );
+        }
+    }
+}
