@@ -1,1 +1,17 @@
-/* Memories screen styles. */
+/* Memories screen. Cards, forms and dialogs are in agents.css. */
+.ember-search {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 12px;
+}
+
+.ember-search-field {
+  flex: 1 1 320px;
+  min-width: 0;
+}
+
+.ember-search-field .sm-text-field {
+  width: 100%;
+  --sm-text-field-default-width: 100%;
+}

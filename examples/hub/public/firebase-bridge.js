@@ -41,6 +41,17 @@ function notifyAuthListeners(user) {
   }
 }
 
+/** The `sub` claim of a JWT, or "" for a token that has none. */
+function tokenSubject(token) {
+  try {
+    const payload = token.split(".")[1].replace(/-/g, "+").replace(/_/g, "/");
+    const sub = JSON.parse(atob(payload)).sub;
+    return typeof sub === "string" ? sub : "";
+  } catch {
+    return "";
+  }
+}
+
 function restoreManualSession() {
   try {
     const raw = window.sessionStorage?.getItem(MANUAL_SESSION_KEY);
@@ -53,6 +64,7 @@ function restoreManualSession() {
         email: parsed.email || "local@ember.dev",
         display_name: parsed.display_name || "Local Owner",
         is_demo: true,
+        token_sign_in: tokenSubject(parsed.token),
       };
     }
   } catch {
@@ -93,6 +105,7 @@ async function fetchClientConfig() {
       app_check_site_key: null,
       auth_emulator_url: null,
       firestore_emulator_host: null,
+      firestore_database: "(default)",
       allowed_uids: [],
       demo_users: [],
     };
@@ -151,7 +164,7 @@ async function init() {
           }
         }
 
-        state.db = firestoreMod.getFirestore(state.app);
+        state.db = firestoreMod.getFirestore(state.app, cfg.firestore_database || "(default)");
         if (cfg.firestore_emulator_host) {
           try {
             const { host, port } = parseHostPort(cfg.firestore_emulator_host);
@@ -191,6 +204,8 @@ async function signInGoogle() {
     throw new Error("Firebase Auth is not configured or offline. Use the emulator or manual token fallback.");
   }
   const provider = new state.authMod.GoogleAuthProvider();
+  // Without this, signing out and in again may reuse the account that has no access.
+  provider.setCustomParameters({ prompt: "select_account" });
   const cred = await state.authMod.signInWithPopup(state.auth, provider);
   const user = toAuthUser(cred.user, false);
   notifyAuthListeners(user);
@@ -250,6 +265,7 @@ async function setManualToken(token, displayName) {
     email: "dev@ember.local",
     display_name: String(displayName || "").trim() || "Local Owner",
     is_demo: true,
+    token_sign_in: tokenSubject(trimmed),
   };
   try {
     window.sessionStorage?.setItem(
@@ -303,6 +319,39 @@ async function getAppCheckToken() {
   return null;
 }
 
+// XMLHttpRequest, because `fetch` cannot report upload progress.
+function uploadArtifact(file, filenameHeader, onProgress) {
+  const xhr = new XMLHttpRequest();
+  let aborted = false;
+  const done = (async () => {
+    const token = await getIdToken();
+    const appCheck = await getAppCheckToken();
+    if (aborted) throw new Error("cancelled");
+    return new Promise((resolve, reject) => {
+      xhr.open("POST", "/api/v1/artifacts");
+      xhr.setRequestHeader("Accept", "application/json");
+      xhr.setRequestHeader("Content-Type", file.type || "application/octet-stream");
+      xhr.setRequestHeader("x-filename", filenameHeader);
+      if (token) xhr.setRequestHeader("Authorization", `Bearer ${token}`);
+      if (appCheck) xhr.setRequestHeader("x-firebase-appcheck", appCheck);
+      xhr.upload.onprogress = (ev) => {
+        if (ev.lengthComputable) onProgress(Math.round((ev.loaded / ev.total) * 100));
+      };
+      xhr.onload = () => resolve({ status: xhr.status, body: xhr.responseText });
+      xhr.onerror = () => reject(new Error("network error"));
+      xhr.onabort = () => reject(new Error("cancelled"));
+      xhr.send(file);
+    });
+  })();
+  return {
+    done,
+    abort: () => {
+      aborted = true;
+      xhr.abort();
+    },
+  };
+}
+
 function onAuthChange(callback) {
   if (typeof callback !== "function") {
     return () => {};
@@ -348,6 +397,8 @@ function subscribeCollection(path, callback) {
         }
       },
       (err) => {
+        // The listener has ended. A reload asks the server, which says if access is gone.
+        if (err?.code === "permission-denied") callback();
         // Gracefully ignore permission/offline errors (e.g. local in-memory mode).
         console.debug(`[ember-bridge] snapshot(${path}) inactive:`, err?.message || err);
       }
@@ -404,4 +455,5 @@ window.__emberFirebase = {
   onAuthChange,
   subscribeCollection,
   enablePush,
+  uploadArtifact,
 };

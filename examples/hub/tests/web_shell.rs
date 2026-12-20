@@ -131,3 +131,18 @@ fn text_colours_have_at_least_4_5_to_1_contrast() {
         assert!((a.max(b) + 0.05) / (a.min(b) + 0.05) >= 4.5, "on-{role}");
     }
 }
+
+/// The browser must subscribe to the database the server writes to.
+#[tokio::test]
+async fn bridge_subscribes_to_the_configured_database() {
+    let (status, js) = get("/firebase-bridge.js").await;
+    assert_eq!(status, StatusCode::OK);
+    assert!(
+        js.contains("getFirestore(state.app, cfg.firestore_database || \"(default)\")"),
+        "getFirestore must be given the configured database"
+    );
+    assert!(
+        js.contains("firestore_database: \"(default)\","),
+        "the offline defaults must name the default database"
+    );
+}

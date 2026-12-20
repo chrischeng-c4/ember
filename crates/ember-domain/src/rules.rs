@@ -182,7 +182,7 @@ pub fn can_claim_task(task: &Task, agent_id: &str, now: DateTime<Utc>) -> Result
         && assigned != agent_id
     {
         return Err(DomainError::Forbidden(format!(
-            "task {} is assigned to agent {assigned}",
+            "task {} is assigned to another agent",
             task.id
         )));
     }

@@ -13,6 +13,10 @@ pub enum DomainError {
     #[error("forbidden: {0}")]
     Forbidden(String),
 
+    /// The signed-in human is not on the allowlist.
+    #[error("forbidden: {0}")]
+    NotAllowlisted(String),
+
     #[error("invalid input: {0}")]
     InvalidInput(String),
 
@@ -24,6 +28,11 @@ pub enum DomainError {
 
     #[error("payload too large: {0}")]
     PayloadTooLarge(String),
+
+    /// The store gave up because of concurrent writes. The same request may
+    /// succeed later.
+    #[error("busy: {0}")]
+    Busy(String),
 
     #[error("internal error: {0}")]
     Internal(String),
@@ -42,10 +51,11 @@ impl DomainError {
         match self {
             Self::NotFound(_) => 404,
             Self::Unauthorized(_) => 401,
-            Self::Forbidden(_) => 403,
+            Self::Forbidden(_) | Self::NotAllowlisted(_) => 403,
             Self::InvalidInput(_) => 400,
             Self::Conflict(_) | Self::MaxStepsExceeded { .. } => 409,
             Self::PayloadTooLarge(_) => 413,
+            Self::Busy(_) => 503,
             Self::Internal(_) => 500,
         }
     }
@@ -56,10 +66,12 @@ impl DomainError {
             Self::NotFound(_) => "NOT_FOUND",
             Self::Unauthorized(_) => "UNAUTHORIZED",
             Self::Forbidden(_) => "FORBIDDEN",
+            Self::NotAllowlisted(_) => "NOT_ALLOWLISTED",
             Self::InvalidInput(_) => "INVALID_INPUT",
             Self::Conflict(_) => "CONFLICT",
             Self::MaxStepsExceeded { .. } => "MAX_STEPS_EXCEEDED",
             Self::PayloadTooLarge(_) => "PAYLOAD_TOO_LARGE",
+            Self::Busy(_) => "BUSY",
             Self::Internal(_) => "INTERNAL_ERROR",
         }
     }
@@ -88,6 +100,11 @@ mod tests {
             ),
             (DomainError::Forbidden("not owner".into()), 403, "FORBIDDEN"),
             (
+                DomainError::NotAllowlisted("uid".into()),
+                403,
+                "NOT_ALLOWLISTED",
+            ),
+            (
                 DomainError::InvalidInput("empty".into()),
                 400,
                 "INVALID_INPUT",
@@ -106,6 +123,7 @@ mod tests {
                 413,
                 "PAYLOAD_TOO_LARGE",
             ),
+            (DomainError::Busy("contended".into()), 503, "BUSY"),
             (
                 DomainError::Internal("db down".into()),
                 500,

@@ -2,8 +2,11 @@
 //!
 //! One module per screen; `state` and `shared` hold what the screens have in common.
 
+mod access;
 mod agents;
 mod auth;
+mod composer;
+mod confirm;
 mod icons;
 mod memories;
 mod shared;
@@ -13,6 +16,7 @@ mod tasks;
 #[cfg(test)]
 mod test_support;
 mod threads;
+mod time;
 
 use weave::{View, el};
 
@@ -23,12 +27,14 @@ pub use shared::{format_bytes, parse_csv_list};
 pub use shell::{count_pending_approvals, count_unread_threads};
 pub use state::{MemoryScopeFilter, Tab, TaskFilter};
 
-use agents::load_agents;
+use access::{check_access, focus_title, recheck, render_access};
+use agents::{load_agents, reset_agents};
 use auth::render_auth_gate;
-use memories::load_memories;
+use confirm::reset_confirm;
+use memories::{load_memories, reset_memories};
 use shell::{render_authenticated_layout, render_banners, render_header, render_loading};
-use state::WorkspaceState;
-use tasks::load_tasks;
+use state::{Access, WorkspaceState};
+use tasks::{load_tasks, reset_tasks};
 use threads::{load_messages, load_threads};
 
 /// Renders the root Ember Hub PWA workspace view.
@@ -53,8 +59,10 @@ pub fn workspace_view(app_name: String) -> View {
             }
             if state.auth_user.0.get().is_none() {
                 render_auth_gate(state)
-            } else {
+            } else if state.access.0.get() == Access::Allowed {
                 render_authenticated_layout(state)
+            } else {
+                render_access(state)
             }
         }));
 
@@ -62,6 +70,8 @@ pub fn workspace_view(app_name: String) -> View {
 }
 
 fn bootstrap_workspace(state: WorkspaceState) {
+    bridge::every_minute(time::refresh_times);
+
     // Deep links from push notification clicks (`/?thread=...&task=...`).
     if let Some(task_id) = bridge::query_param("task")
         && !task_id.is_empty()
@@ -72,8 +82,11 @@ fn bootstrap_workspace(state: WorkspaceState) {
         && !thread_id.is_empty()
     {
         state.selected_thread_id.1.set(Some(thread_id));
+        state.conversation_open.1.set(true);
         state.active_tab.1.set(Tab::Threads);
     }
+
+    bridge::on_not_allowlisted(move || recheck(state));
 
     bridge::spawn_local(async move {
         match bridge::init_firebase().await {
@@ -86,21 +99,7 @@ fn bootstrap_workspace(state: WorkspaceState) {
         }
         state.auth_ready.1.set(true);
 
-        bridge::on_auth_change(move |user| {
-            let signed_in = user.is_some();
-            state.auth_user.1.set(user);
-            if signed_in {
-                state.clear_error();
-                refresh_all(state);
-                setup_collection_subscriptions(state);
-            } else {
-                state.threads.1.set(Vec::new());
-                state.messages.1.set(Vec::new());
-                state.tasks.1.set(Vec::new());
-                state.agents.1.set(Vec::new());
-                state.memories.1.set(Vec::new());
-            }
-        });
+        bridge::on_auth_change(move |user| apply_auth_user(state, user));
     });
 
     // Subscribe to active thread messages whenever the selected thread changes.
@@ -114,7 +113,8 @@ fn bootstrap_workspace(state: WorkspaceState) {
         });
         weave::effect(move || {
             let thread_id = state.selected_thread_id.0.get();
-            let signed_in = state.auth_user.0.get().is_some();
+            let signed_in =
+                state.auth_user.0.get().is_some() && state.access.0.get() == Access::Allowed;
             active_sub.borrow_mut().unsubscribe();
             if signed_in && let Some(tid) = thread_id {
                 let path = format!("threads/{tid}/messages");
@@ -128,18 +128,91 @@ fn bootstrap_workspace(state: WorkspaceState) {
     }
 }
 
-fn setup_collection_subscriptions(state: WorkspaceState) {
-    #[cfg(target_arch = "wasm32")]
-    {
-        // Keep handles alive for the workspace lifetime.
-        let s1 = bridge::subscribe_collection("threads", move || load_threads(state));
-        let s2 = bridge::subscribe_collection("tasks", move || load_tasks(state));
-        let s3 = bridge::subscribe_collection("agents", move || load_agents(state));
-        let s4 = bridge::subscribe_collection("memories", move || load_memories(state));
-        std::mem::forget((s1, s2, s3, s4));
+fn apply_auth_user(state: WorkspaceState, user: Option<bridge::AuthUser>) {
+    let Some(user) = user else {
+        state.auth_user.1.set(None);
+        forget_user(state);
+        return;
+    };
+    adopt_user(state, user);
+    state.clear_error();
+    // The workspace loads only after the server has let the account in.
+    match state.access.0.get_untracked() {
+        Access::Allowed => refresh_all(state),
+        Access::Checking if !state.access_checking.0.get_untracked() => check_access(state),
+        Access::Checking => {}
+        // Already answered. This report has drawn the card again, without the focus.
+        Access::Denied | Access::Failed { .. } => focus_title(),
     }
+}
+
+/// Makes `user` the signed-in user, keeping nothing of another account.
+fn adopt_user(state: WorkspaceState, user: bridge::AuthUser) {
+    let other = state
+        .account
+        .0
+        .with_untracked(|uid| uid.as_ref().is_some_and(|uid| *uid != user.uid));
+    if other {
+        forget_user(state);
+        state.clear_error();
+        state.notice_banner.1.set(None);
+    }
+    state.account.1.set(Some(user.uid.clone()));
+    state.auth_user.1.set(Some(user));
+}
+
+/// Forgets what belongs to the user who leaves.
+fn forget_user(state: WorkspaceState) {
+    stop_live();
+    state.access.1.set(Access::Checking);
+    state.access_checking.1.set(false);
+    state.access_note.1.set(None);
+    state.uid_copied.1.set(None);
+    // Not on the report that comes before a session is restored.
+    if state.account.0.with_untracked(Option::is_some) {
+        state.account.1.set(None);
+        threads::reset_composer(state);
+        state.selected_thread_id.1.set(None);
+        state.new_thread_title.1.set(String::new());
+        state.dispatch_as_task.1.set(false);
+        state.dispatch_max_steps.1.set("15".to_owned());
+        state.dispatch_agent_id.1.set(String::new());
+        state.push_enabled.1.set(false);
+    }
+    state.threads.1.set(Vec::new());
+    state.messages.1.set(Vec::new());
+    state.tasks.1.set(Vec::new());
+    reset_tasks(state);
+    state.agents.1.set(Vec::new());
+    reset_agents(state);
+    state.memories.1.set(Vec::new());
+    reset_memories(state);
+    reset_confirm(state);
+}
+
+#[cfg(target_arch = "wasm32")]
+thread_local! {
+    /// The live subscriptions of the signed-in account.
+    static LIVE: std::cell::RefCell<Vec<bridge::SubscriptionHandle>> =
+        const { std::cell::RefCell::new(Vec::new()) };
+}
+
+fn start_live(state: WorkspaceState) {
+    #[cfg(target_arch = "wasm32")]
+    LIVE.set(vec![
+        bridge::subscribe_collection("threads", move || load_threads(state)),
+        bridge::subscribe_collection("tasks", move || load_tasks(state)),
+        bridge::subscribe_collection("agents", move || load_agents(state)),
+        bridge::subscribe_collection("memories", move || load_memories(state)),
+    ]);
     #[cfg(not(target_arch = "wasm32"))]
     let _ = state;
+}
+
+/// Cancels the subscriptions, if there are any.
+fn stop_live() {
+    #[cfg(target_arch = "wasm32")]
+    drop(LIVE.take());
 }
 
 fn refresh_all(state: WorkspaceState) {
@@ -163,5 +236,101 @@ mod tests {
         assert!(html.contains("Ember Hub"));
         assert!(html.contains("ember-header"));
         assert!(html.contains("ember-body"));
+    }
+
+    #[test]
+    fn a_deep_link_stays_open_until_a_signed_in_user_signs_out() {
+        let state = WorkspaceState::new();
+        state.conversation_open.1.set(true);
+        // The first report, before the saved session is restored.
+        apply_auth_user(state, None);
+        assert!(state.conversation_open.0.get_untracked());
+
+        apply_auth_user(
+            state,
+            Some(bridge::AuthUser {
+                uid: "user-a".into(),
+                email: String::new(),
+                display_name: String::new(),
+                is_demo: false,
+                token_sign_in: None,
+            }),
+        );
+        state
+            .composer_texts
+            .1
+            .update(|t| drop(t.insert("t1".into(), "draft".into())));
+        apply_auth_user(state, None);
+        assert!(!state.conversation_open.0.get_untracked());
+        assert!(state.composer_texts.0.get_untracked().is_empty());
+    }
+
+    #[test]
+    fn switching_accounts_without_signing_out_forgets_the_last_one() {
+        let user = |uid: &str| bridge::AuthUser {
+            uid: uid.into(),
+            email: String::new(),
+            display_name: String::new(),
+            is_demo: false,
+            token_sign_in: None,
+        };
+        for direct in [false, true] {
+            let state = WorkspaceState::new();
+            apply_auth_user(state, Some(user("a")));
+            state.issued_key.1.set(Some(state::IssuedKeyBanner {
+                agent_id: "a1".into(),
+                agent_name: "Bot".into(),
+                api_key: "emb_secret".into(),
+            }));
+            state.confirm.1.set(Some(state::Confirm {
+                kind: state::ConfirmKind::Revoke,
+                id: "a1".into(),
+                name: "Bot".into(),
+            }));
+            state.confirm_pending.1.update(|p| {
+                p.insert((state::ConfirmKind::Revoke, "a1".into()));
+            });
+            state.new_agent_name.1.set("draft".into());
+            state.new_mem_title.1.set("draft".into());
+            state
+                .composer_texts
+                .1
+                .update(|t| drop(t.insert("t1".into(), "draft".into())));
+            state.selected_thread_id.1.set(Some("t1".into()));
+            state.set_notice("about a");
+            let before = state.session.0.get_untracked();
+
+            // The auth gate sets the user itself, before the listener reports.
+            if direct {
+                adopt_user(state, user("b"));
+            }
+            apply_auth_user(state, Some(user("b")));
+
+            assert!(state.issued_key.0.get_untracked().is_none());
+            assert!(state.confirm.0.get_untracked().is_none());
+            assert!(state.confirm_pending.0.get_untracked().is_empty());
+            assert!(state.new_agent_name.0.get_untracked().is_empty());
+            assert!(state.new_mem_title.0.get_untracked().is_empty());
+            assert!(state.composer_texts.0.get_untracked().is_empty());
+            assert!(state.selected_thread_id.0.get_untracked().is_none());
+            assert!(state.notice_banner.0.get_untracked().is_none());
+            assert_ne!(state.session.0.get_untracked(), before);
+        }
+    }
+
+    #[test]
+    fn the_same_account_reported_again_keeps_its_drafts() {
+        let user = || bridge::AuthUser {
+            uid: "a".into(),
+            email: String::new(),
+            display_name: String::new(),
+            is_demo: false,
+            token_sign_in: None,
+        };
+        let state = WorkspaceState::new();
+        apply_auth_user(state, Some(user()));
+        state.new_agent_name.1.set("draft".into());
+        apply_auth_user(state, Some(user()));
+        assert_eq!(state.new_agent_name.0.get_untracked(), "draft");
     }
 }

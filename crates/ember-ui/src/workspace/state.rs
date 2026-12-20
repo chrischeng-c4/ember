@@ -1,11 +1,31 @@
 //! State shared by every workspace screen.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 use ember_domain::{AgentProfile, ClientConfig, MemoryEntry, Message, Task, TaskStatus, Thread};
 use weave::{ReadSignal, WriteSignal, signal};
 
+use super::composer::Staged;
 use crate::bridge::AuthUser;
+
+/// What the access check said about the signed-in account.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum Access {
+    Checking,
+    Allowed,
+    Denied,
+    /// The server could not say; `rejected` when it refused the sign-in itself.
+    Failed {
+        rejected: bool,
+    },
+}
+
+/// What came of "Check again".
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum AccessNote {
+    StillDenied,
+    Failed,
+}
 
 /// Primary navigation tabs in the Ember workspace.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -39,6 +59,14 @@ impl TaskFilter {
     }
 }
 
+/// What is being done to a task while the server has not replied.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum TaskAction {
+    Approve,
+    Reject,
+    Cancel,
+}
+
 /// Scope filter for the Memories view.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum MemoryScopeFilter {
@@ -49,8 +77,47 @@ pub enum MemoryScopeFilter {
 /// Issued one-time API key displayed in the Agents banner until dismissed.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(super) struct IssuedKeyBanner {
+    pub(super) agent_id: String,
     pub(super) agent_name: String,
     pub(super) api_key: String,
+}
+
+/// Where the agent form says what went wrong.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub(super) struct AgentErrors {
+    pub(super) name: Option<String>,
+    pub(super) form: Option<String>,
+}
+
+/// Where the memory form says what went wrong.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub(super) struct MemoryErrors {
+    pub(super) title: Option<String>,
+    pub(super) summary: Option<String>,
+    pub(super) form: Option<String>,
+}
+
+/// What the confirmation dialog is about to do.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+pub(super) enum ConfirmKind {
+    Revoke,
+    Rotate,
+    Delete,
+}
+
+/// The target of an open confirmation. It is fixed when the dialog opens.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(super) struct Confirm {
+    pub(super) kind: ConfirmKind,
+    pub(super) id: String,
+    pub(super) name: String,
+}
+
+/// Who asked and from where, to judge a reply that comes later.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) struct Ticket {
+    pub(super) session: u64,
+    pub(super) visit: u64,
 }
 
 pub(super) type SignalPair<T> = (ReadSignal<T>, WriteSignal<T>);
@@ -61,10 +128,20 @@ pub(super) struct WorkspaceState {
     pub(super) config: SignalPair<Option<ClientConfig>>,
     pub(super) auth_user: SignalPair<Option<AuthUser>>,
     pub(super) auth_ready: SignalPair<bool>,
+    /// Whose data is on screen; `auth_user` may change before it is checked.
+    pub(super) account: SignalPair<Option<String>>,
     pub(super) active_tab: SignalPair<Tab>,
     pub(super) error_banner: SignalPair<Option<String>>,
     pub(super) notice_banner: SignalPair<Option<String>>,
     pub(super) push_enabled: SignalPair<bool>,
+
+    // Whether the signed-in account may use the workspace.
+    pub(super) access: SignalPair<Access>,
+    /// An access check is on its way.
+    pub(super) access_checking: SignalPair<bool>,
+    pub(super) access_note: SignalPair<Option<AccessNote>>,
+    /// Whether the last copy of the UID worked.
+    pub(super) uid_copied: SignalPair<Option<bool>>,
 
     // Auth gate manual/dev fallback inputs.
     pub(super) manual_token: SignalPair<String>,
@@ -77,16 +154,72 @@ pub(super) struct WorkspaceState {
     pub(super) messages: SignalPair<Vec<Message>>,
     pub(super) new_thread_title: SignalPair<String>,
     pub(super) new_thread_nonce: SignalPair<u64>,
-    pub(super) composer_text: SignalPair<String>,
-    pub(super) composer_nonce: SignalPair<u64>,
+    /// Each thread's unsent text, by thread id.
+    pub(super) composer_texts: SignalPair<BTreeMap<String, String>>,
     pub(super) dispatch_as_task: SignalPair<bool>,
     pub(super) dispatch_max_steps: SignalPair<String>,
     pub(super) dispatch_agent_id: SignalPair<String>,
+
+    /// Phones show either the list or the conversation.
+    pub(super) conversation_open: SignalPair<bool>,
+    pub(super) threads_loaded: SignalPair<bool>,
+    /// The last load of the list failed.
+    pub(super) threads_failed: SignalPair<bool>,
+    /// The thread whose messages did not load the last time.
+    pub(super) messages_failed: SignalPair<Option<String>>,
+    /// The thread whose messages are in `messages`.
+    pub(super) messages_for: SignalPair<Option<String>>,
+    /// Threads with a message on its way.
+    pub(super) sending: SignalPair<BTreeSet<String>>,
+    pub(super) staged: SignalPair<Vec<Staged>>,
+    pub(super) next_staged_key: SignalPair<u64>,
+    /// Caret in the message field, as a UTF-16 offset.
+    pub(super) composer_caret: SignalPair<usize>,
+    pub(super) mention_index: SignalPair<usize>,
+    /// Start of the `@word` whose list was closed.
+    pub(super) mention_dismissed: SignalPair<Option<usize>>,
 
     // Tasks & approvals.
     pub(super) tasks: SignalPair<Vec<Task>>,
     pub(super) task_filter: SignalPair<TaskFilter>,
     pub(super) approval_comments: SignalPair<BTreeMap<String, String>>,
+    pub(super) tasks_loaded: SignalPair<bool>,
+    /// The last load of the list failed.
+    pub(super) tasks_failed: SignalPair<bool>,
+    /// Number of the newest load that was started.
+    pub(super) tasks_requested: SignalPair<u64>,
+    /// Replies to this load and older ones are out of date.
+    pub(super) tasks_applied: SignalPair<u64>,
+    /// When the task cards last changed places, in ms since the epoch.
+    pub(super) tasks_moved_at: SignalPair<f64>,
+    /// Tasks with a decision or cancellation on its way.
+    pub(super) task_pending: SignalPair<BTreeMap<String, TaskAction>>,
+
+    // Agents, memories and their confirmations.
+    /// Counts sign-outs; replies to an earlier user are dropped.
+    pub(super) session: SignalPair<u64>,
+    /// Counts departures from the Agents screen.
+    pub(super) agent_visit: SignalPair<u64>,
+    pub(super) agents_loaded: SignalPair<bool>,
+    pub(super) agents_failed: SignalPair<bool>,
+    pub(super) agents_requested: SignalPair<u64>,
+    pub(super) agents_applied: SignalPair<u64>,
+    pub(super) agent_errors: SignalPair<AgentErrors>,
+    pub(super) agent_creating: SignalPair<bool>,
+    /// Whether the last copy of the key worked.
+    pub(super) copy_result: SignalPair<Option<bool>>,
+    /// The search text that the list was asked for.
+    pub(super) memory_searched: SignalPair<String>,
+    pub(super) memories_loaded: SignalPair<bool>,
+    pub(super) memories_failed: SignalPair<bool>,
+    pub(super) memories_requested: SignalPair<u64>,
+    pub(super) memories_applied: SignalPair<u64>,
+    pub(super) memory_errors: SignalPair<MemoryErrors>,
+    pub(super) memory_saving: SignalPair<bool>,
+    pub(super) confirm: SignalPair<Option<Confirm>>,
+    pub(super) confirm_error: SignalPair<Option<String>>,
+    /// Confirmed actions that the server has not answered.
+    pub(super) confirm_pending: SignalPair<BTreeSet<(ConfirmKind, String)>>,
 
     // Agents.
     pub(super) agents: SignalPair<Vec<AgentProfile>>,
@@ -112,10 +245,16 @@ impl WorkspaceState {
             config: signal(None),
             auth_user: signal(None),
             auth_ready: signal(false),
+            account: signal(None),
             active_tab: signal(Tab::Threads),
             error_banner: signal(None),
             notice_banner: signal(None),
             push_enabled: signal(false),
+
+            access: signal(Access::Checking),
+            access_checking: signal(false),
+            access_note: signal(None),
+            uid_copied: signal(None),
 
             manual_token: signal(String::new()),
             manual_name: signal("Local Owner".to_owned()),
@@ -126,15 +265,52 @@ impl WorkspaceState {
             messages: signal(Vec::new()),
             new_thread_title: signal(String::new()),
             new_thread_nonce: signal(0),
-            composer_text: signal(String::new()),
-            composer_nonce: signal(0),
+            composer_texts: signal(BTreeMap::new()),
             dispatch_as_task: signal(false),
             dispatch_max_steps: signal("15".to_owned()),
             dispatch_agent_id: signal(String::new()),
 
+            conversation_open: signal(false),
+            threads_loaded: signal(false),
+            threads_failed: signal(false),
+            messages_failed: signal(None),
+            messages_for: signal(None),
+            sending: signal(BTreeSet::new()),
+            staged: signal(Vec::new()),
+            next_staged_key: signal(0),
+            composer_caret: signal(0),
+            mention_index: signal(0),
+            mention_dismissed: signal(None),
+
             tasks: signal(Vec::new()),
             task_filter: signal(TaskFilter::All),
             approval_comments: signal(BTreeMap::new()),
+            tasks_loaded: signal(false),
+            tasks_failed: signal(false),
+            tasks_requested: signal(0),
+            tasks_applied: signal(0),
+            tasks_moved_at: signal(0.0),
+            task_pending: signal(BTreeMap::new()),
+
+            session: signal(0),
+            agent_visit: signal(0),
+            agents_loaded: signal(false),
+            agents_failed: signal(false),
+            agents_requested: signal(0),
+            agents_applied: signal(0),
+            agent_errors: signal(AgentErrors::default()),
+            agent_creating: signal(false),
+            copy_result: signal(None),
+            memory_searched: signal(String::new()),
+            memories_loaded: signal(false),
+            memories_failed: signal(false),
+            memories_requested: signal(0),
+            memories_applied: signal(0),
+            memory_errors: signal(MemoryErrors::default()),
+            memory_saving: signal(false),
+            confirm: signal(None),
+            confirm_error: signal(None),
+            confirm_pending: signal(BTreeSet::new()),
 
             agents: signal(Vec::new()),
             new_agent_name: signal(String::new()),
@@ -151,6 +327,26 @@ impl WorkspaceState {
             new_mem_tags: signal(String::new()),
             new_mem_nonce: signal(0),
         }
+    }
+
+    /// Switches screens and forgets what must not outlive the one left.
+    pub(super) fn show_tab(self, tab: Tab) {
+        let old = self.active_tab.0.get_untracked();
+        if old != tab {
+            match old {
+                Tab::Agents => {
+                    self.issued_key.1.set(None);
+                    self.copy_result.1.set(None);
+                    self.agent_errors.1.set(AgentErrors::default());
+                    self.agent_visit.1.update(|n| *n += 1);
+                }
+                Tab::Memories => self.memory_errors.1.set(MemoryErrors::default()),
+                Tab::Threads | Tab::Tasks => {}
+            }
+            self.confirm_error.1.set(None);
+            self.confirm.1.set(None);
+        }
+        self.active_tab.1.set(tab);
     }
 
     pub(super) fn set_error(self, message: impl Into<String>) {

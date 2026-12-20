@@ -8,8 +8,8 @@ use chrono::Utc;
 use ember_domain::{
     AgentProfile, AgentSecret, AgentStatus, ClientConfig, CreateAgentRequest, CreateAgentResponse,
     CreateTaskRequest, CreateThreadRequest, DecideApprovalRequest, DeviceRegistration, DomainError,
-    Message, MessageRole, PostMessageRequest, RegisterDeviceRequest, RotateKeyResponse, Task,
-    TaskStatus, Thread, ThreadStatus, UpdateThreadRequest, clamp_max_steps, generate_api_key,
+    MeResponse, Message, MessageRole, PostMessageRequest, RegisterDeviceRequest, RotateKeyResponse,
+    Task, TaskStatus, Thread, ThreadStatus, UpdateThreadRequest, clamp_max_steps, generate_api_key,
     parse_mentions, slugify_agent_name, truncate_fcm_text,
 };
 use serde::Deserialize;
@@ -26,6 +26,14 @@ const DEFAULT_DISPATCH_TITLE_MAX_BYTES: usize = 120;
 /// Public `GET /config` handler returning browser-safe Firebase and emulator settings.
 pub async fn get_config(State(state): State<Arc<AppState>>) -> Json<ClientConfig> {
     Json(state.client_config.clone())
+}
+
+/// Says who is signed in. It reads no workspace data, so a refusal is the allowlist's.
+pub async fn get_me(user: HumanUser) -> Json<MeResponse> {
+    Json(MeResponse {
+        uid: user.0.uid,
+        email: user.0.email,
+    })
 }
 
 // -----------------------------------------------------------------------------

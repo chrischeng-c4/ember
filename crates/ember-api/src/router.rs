@@ -24,6 +24,7 @@ pub fn router(state: Arc<AppState>, app_check: Option<AppCheck>) -> Router {
         .with_state(Arc::clone(&state));
 
     let human_routes = Router::new()
+        .route("/me", get(handlers_human::get_me))
         .route(
             "/agents",
             get(handlers_human::list_agents).post(handlers_human::create_agent),

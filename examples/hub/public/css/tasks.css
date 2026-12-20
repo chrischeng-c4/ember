@@ -1,55 +1,447 @@
-/* Approval Request Box */
-.ember-approval-box {
-  background: rgba(245, 158, 11, 0.08);
-  border: 1px solid rgba(245, 158, 11, 0.35);
-  border-radius: var(--radius-sm);
-  padding: 12px;
+/* Tasks & approvals, from the Desktop-Tasks and Phone-Tasks boards. */
+.ember-tasks {
   display: flex;
   flex-direction: column;
-  gap: 10px;
+  gap: 20px;
+  padding: 4px 12px 20px;
 }
 
-.ember-approval-header {
+.ember-tasks-header {
   display: flex;
+  align-items: flex-start;
+  justify-content: space-between;
+  gap: 12px;
+}
+
+.ember-tasks-header h2 {
+  font-size: 24px;
+  font-weight: 400;
+  line-height: 32px;
+}
+
+.ember-tasks-header p {
+  margin-top: 4px;
+  color: var(--md-sys-color-on-surface-variant);
+  font-size: 14px;
+  line-height: 20px;
+}
+
+.ember-task-refresh {
+  display: inline-flex;
+  flex: none;
+  align-items: center;
+  justify-content: center;
+  width: 48px;
+  height: 48px;
+  border: 0;
+  border-radius: 999px;
+  background: transparent;
+  color: var(--md-sys-color-on-surface-variant);
+  cursor: pointer;
+}
+
+.ember-task-refresh:hover {
+  background: var(--md-sys-color-surface-container-high);
+}
+
+/* Filters */
+.ember-chips {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+}
+
+.ember-chip {
+  display: inline-flex;
+  flex: none;
   align-items: center;
   gap: 8px;
-  flex-wrap: wrap;
-}
-
-.ember-approval-summary {
+  height: 32px;
+  padding: 0 12px;
+  border: 1px solid var(--md-sys-color-outline);
+  border-radius: 8px;
+  background: transparent;
+  color: var(--md-sys-color-on-surface-variant);
+  font-family: inherit;
+  font-size: 14px;
   font-weight: 500;
+  white-space: nowrap;
+  cursor: pointer;
 }
 
-.ember-approval-actions {
+.ember-chip[aria-pressed="true"] {
+  border-color: transparent;
+  background: var(--md-sys-color-secondary-container);
+  color: var(--md-sys-color-on-secondary-container);
+}
+
+.ember-chip-count {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  min-width: 20px;
+  height: 20px;
+  padding: 0 6px;
+  border-radius: 999px;
+  background: var(--md-sys-color-primary);
+  color: var(--md-sys-color-on-primary);
+  font-size: 11px;
+}
+
+.ember-chip-count[hidden] {
+  display: none;
+}
+
+/* Lists. Empty slots take no room in the column. */
+.ember-task-status:empty,
+.ember-task-approvals:empty,
+.ember-task-grid:empty {
+  display: none;
+}
+
+.ember-task-approvals {
   display: flex;
   flex-direction: column;
-  gap: 8px;
+  gap: 16px;
 }
 
-.ember-code-block {
-  margin: 0;
-  padding: 10px;
-  border-radius: 6px;
-  background: #0c0907;
-  border: 1px solid var(--border-subtle);
+.ember-task-grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(min(380px, 100%), 1fr));
+  gap: 16px;
+}
+
+/* Cards */
+.ember-task {
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+  min-width: 0;
+  padding: 16px;
+  border-radius: 12px;
+  background: var(--md-sys-color-surface-container);
+  overflow-wrap: anywhere;
+}
+
+.ember-task-waiting {
+  border: 2px solid var(--md-sys-color-primary);
+  background: var(--md-sys-color-surface-container-high);
+}
+
+.ember-task-head,
+.ember-task-rest {
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+  min-width: 0;
+}
+
+.ember-task-rest {
+  flex: 1;
+}
+
+.ember-task-top {
+  display: flex;
+  align-items: flex-start;
+  justify-content: space-between;
+  gap: 12px;
+}
+
+.ember-task-top > div {
+  min-width: 0;
+}
+
+.ember-task h3 {
+  font-size: 16px;
+  font-weight: 500;
+  line-height: 24px;
+}
+
+.ember-task-id,
+.ember-approval-action,
+.ember-task-payload {
   font-family: var(--font-mono);
-  font-size: 0.78rem;
-  overflow-x: auto;
-  color: var(--text-secondary);
+  font-size: 12px;
+  line-height: 18px;
 }
 
-.ember-task-result {
-  padding: 8px 10px;
-  border-radius: 6px;
-  background: var(--ok-bg);
-  color: var(--ok-fg);
-  font-size: 0.86rem;
+/*
+ * The whole id is the text, so screen readers and copying get all of it; only
+ * the first eight characters show. One click selects it.
+ */
+.ember-task-id {
+  display: inline-block;
+  max-width: 9ch;
+  overflow: hidden;
+  color: var(--md-sys-color-on-surface-variant);
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  vertical-align: top;
+  user-select: all;
+}
+
+.ember-task-desc,
+.ember-task-result,
+.ember-task-error,
+.ember-approval p {
+  font-size: 14px;
+  line-height: 20px;
+}
+
+.ember-task-desc {
+  color: var(--md-sys-color-on-surface-variant);
+  white-space: pre-wrap;
 }
 
 .ember-task-error {
-  padding: 8px 10px;
-  border-radius: 6px;
-  background: var(--danger-bg);
-  color: var(--danger-fg);
-  font-size: 0.86rem;
+  padding: 8px 12px;
+  border-radius: 8px;
+  background: var(--md-sys-color-error-container);
+  color: var(--md-sys-color-on-error-container);
+}
+
+/* Badges */
+.ember-status,
+.ember-approval-action,
+.ember-task-meta > span {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  min-height: 24px;
+  padding: 0 8px;
+  border-radius: 8px;
+  font-size: 12px;
+  font-weight: 500;
+}
+
+.ember-status {
+  flex: none;
+  white-space: nowrap;
+}
+
+.ember-status .ember-icon {
+  width: 14px;
+  height: 14px;
+}
+
+.ember-status-waiting {
+  background: var(--md-sys-color-primary);
+  color: var(--md-sys-color-on-primary);
+}
+
+.ember-status-running {
+  background: var(--md-sys-color-tertiary-container);
+  color: var(--md-sys-color-on-tertiary-container);
+}
+
+.ember-status-queued,
+.ember-task-meta > span {
+  background: var(--md-sys-color-surface-container-highest);
+  color: var(--md-sys-color-on-surface-variant);
+}
+
+.ember-status-completed {
+  background: var(--ember-success-container);
+  color: var(--ember-on-success-container);
+}
+
+.ember-status-failed {
+  background: var(--md-sys-color-error-container);
+  color: var(--md-sys-color-on-error-container);
+}
+
+.ember-status-cancelled {
+  border: 1px solid var(--md-sys-color-outline);
+  color: var(--md-sys-color-on-surface-variant);
+}
+
+.ember-task-meta {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+}
+
+.ember-task-foot {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  margin-top: auto;
+  padding-top: 4px;
+}
+
+.ember-tasks .ember-attachment-link {
+  min-height: 40px;
+  max-width: 100%;
+  padding: 4px 12px;
+  border-color: var(--md-sys-color-outline);
+  border-radius: 8px;
+  background: transparent;
+  color: var(--md-sys-color-on-surface);
+  font-size: 14px;
+  font-weight: 500;
+  text-align: start;
+}
+
+/* Approval */
+.ember-approval {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 16px;
+  min-width: 0;
+  padding: 12px;
+  border-radius: 12px;
+  background: var(--md-sys-color-surface-container-highest);
+}
+
+.ember-approval-detail,
+.ember-approval-decision {
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+  min-width: 0;
+}
+
+.ember-approval-detail {
+  flex: 1 1 360px;
+}
+
+.ember-approval-decision {
+  flex: 1 1 260px;
+  justify-content: flex-end;
+  padding-top: 8px;
+}
+
+/* The notch of the outlined field takes the colour of the box behind it. */
+.ember-approval-decision .sm-text-field {
+  --md-sys-color-surface: var(--md-sys-color-surface-container-highest);
+  --sm-text-field-default-width: 100%;
+}
+
+.ember-approval-decision .sm-text-field__label {
+  z-index: 1;
+}
+
+.ember-approval-tags,
+.ember-approval-buttons {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px;
+}
+
+.ember-approval-action {
+  background: var(--md-sys-color-surface-container-lowest);
+  color: var(--md-sys-color-on-surface-variant);
+}
+
+.ember-task-payload {
+  max-height: 260px;
+  margin: 0;
+  padding: 12px;
+  overflow: auto;
+  border-radius: 8px;
+  background: var(--md-sys-color-surface-container-lowest);
+  color: var(--md-sys-color-on-surface-variant);
+}
+
+/* Buttons */
+.ember-task-btn {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 8px;
+  height: 40px;
+  padding: 0 16px;
+  border: 1px solid transparent;
+  border-radius: 999px;
+  background: transparent;
+  color: var(--md-sys-color-on-surface);
+  font-family: inherit;
+  font-size: 14px;
+  font-weight: 500;
+  white-space: nowrap;
+  cursor: pointer;
+}
+
+.ember-task-btn .ember-icon {
+  width: 18px;
+  height: 18px;
+}
+
+.ember-task-approve {
+  background: var(--md-sys-color-primary);
+  color: var(--md-sys-color-on-primary);
+}
+
+.ember-task-reject {
+  border-color: var(--md-sys-color-error);
+  color: var(--md-sys-color-error);
+}
+
+.ember-task-cancel {
+  padding: 0 12px;
+}
+
+.ember-task-btn[aria-disabled="true"] {
+  opacity: 0.38;
+  cursor: default;
+}
+
+@media (min-width: 1100px) {
+  .ember-task-waiting {
+    display: grid;
+    grid-template-columns: minmax(0, 1fr) minmax(0, 3fr);
+    grid-template-rows: auto 1fr;
+    grid-template-areas:
+      "head approval"
+      "rest approval";
+    column-gap: 24px;
+  }
+
+  .ember-task-waiting .ember-task-head {
+    grid-area: head;
+  }
+
+  .ember-task-waiting .ember-approval {
+    grid-area: approval;
+  }
+
+  .ember-task-waiting .ember-task-rest {
+    grid-area: rest;
+  }
+}
+
+@media (max-width: 860px) {
+  .ember-tasks {
+    gap: 16px;
+    padding: 2px 0 8px;
+  }
+
+  .ember-tasks-header h2 {
+    font-size: 22px;
+    line-height: 28px;
+  }
+
+  .ember-chips {
+    flex-wrap: nowrap;
+    overflow-x: auto;
+    scrollbar-width: none;
+    padding: 4px;
+    margin: -4px;
+  }
+
+  .ember-chip {
+    height: 44px;
+  }
+
+  .ember-task-btn {
+    height: 48px;
+  }
+}
+
+/* Takes the focus when the screen opens; it is not a control, so it gets no ring. */
+.ember-tasks-header h2:focus {
+  outline: none;
 }

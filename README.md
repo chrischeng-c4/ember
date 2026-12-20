@@ -2,6 +2,8 @@
 
 Ember is a Rust-first multi-agent collaboration hub built on **Weave**, **Axum**, and **Firebase / Google Cloud Run**. It provides a shared workspace where humans and autonomous agents coordinate through threads, `@mentions`, leased tasks, human-in-the-loop approvals, shared/agent-scoped memories, and offloaded artifacts.
 
+For the development workflow and the rules for contributors and agents, see [AGENTS.md](AGENTS.md).
+
 ## Workspace Layout
 
 | Path | Purpose |
@@ -34,6 +36,8 @@ Start the local Firebase Auth + Firestore Emulators and run the reference hub:
 - Auth Emulator: `127.0.0.1:9099`
 - Firestore Emulator: `127.0.0.1:8080`
 
+These are the default ports. To change them, run two at the same time, or clean up, see [Local emulators](docs/development/local-emulators.md).
+
 ## End-to-End Emulator Verification
 
 Run the 10-scenario E2E suite against local Firebase Emulators:
@@ -51,10 +55,12 @@ configuration from environment variables and from an optional JSON file at
 
 Set `EMBER_ALLOWED_UIDS` (comma-separated) or `allowed_uids` in the config file to the Firebase Auth UIDs that may use the hub. Without a list, every signed-in user gets `403 Forbidden` and the server writes a warning at startup. Only emulator mode works without a list. This also applies to a local run that does not use the Auth emulator.
 
+Set `EMBER_FIRESTORE_DATABASE`, or `firestore_database` in the config file, to use a Firestore database other than `(default)`. The variable wins over the file, and a blank value counts as not set. The server and the browser then use only that database. The server does not start when the ID is not `(default)` and breaks the [Firestore database ID rules](https://firebase.google.com/docs/firestore/manage-databases#database_id). Create the database first, and deploy `examples/hub/firestore.rules` and `firestore.indexes.json` to it: Firestore keeps rules and indexes per database, so the `firestore` entry of the deployment's `firebase.json` must name it (`"database": "named-db"`). The emulator applies the rules of `firebase.json` to every database and does not check indexes, so test those on a real project.
+
 When `EMBER_CONFIG_PATH` is set, the file must exist and be valid JSON, or the server does not start.
 
 Do not set `FIREBASE_AUTH_EMULATOR_HOST` in production. It turns on emulator mode, where the server accepts unsigned tokens, so anybody can sign in as any user. The server refuses to start in emulator mode when the project ID does not start with `demo-`, or when it runs on Cloud Run or App Engine. It cannot detect other hosts, such as a virtual machine or Kubernetes, so keep this variable out of every production configuration.
 
 ## License
 
-MIT
+[MIT](LICENSE)

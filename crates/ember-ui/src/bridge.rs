@@ -7,7 +7,8 @@
 use std::fmt;
 use std::future::Future;
 
-use ember_domain::{ApiErrorBody, ClientConfig};
+use chrono::{DateTime, FixedOffset, Offset, Utc};
+use ember_domain::{ApiErrorBody, ArtifactMeta, ClientConfig};
 use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
 
@@ -21,6 +22,9 @@ pub struct AuthUser {
     pub display_name: String,
     #[serde(default)]
     pub is_demo: bool,
+    /// Set for a pasted token: the token's `sub`, empty when it has none.
+    #[serde(default)]
+    pub token_sign_in: Option<String>,
 }
 
 impl AuthUser {
@@ -54,6 +58,13 @@ impl fmt::Display for ApiError {
     }
 }
 
+impl ApiError {
+    /// The server does not let this account use the workspace at all.
+    pub fn is_not_allowlisted(&self) -> bool {
+        self.status == 403 && self.code == "NOT_ALLOWLISTED"
+    }
+}
+
 impl std::error::Error for ApiError {}
 
 /// Parses an HTTP error response body into an [`ApiError`], decoding [`ApiErrorBody`] when valid.
@@ -75,6 +86,27 @@ pub fn parse_error_reply(status: u16, body: &str) -> ApiError {
             trimmed.to_owned()
         },
     }
+}
+
+thread_local! {
+    static NOT_ALLOWLISTED: std::cell::RefCell<Option<std::rc::Rc<dyn Fn()>>> =
+        const { std::cell::RefCell::new(None) };
+}
+
+/// Sets what to do when the server says the account is not on the allowlist.
+pub fn on_not_allowlisted(hook: impl Fn() + 'static) {
+    NOT_ALLOWLISTED.set(Some(std::rc::Rc::new(hook)));
+}
+
+/// [`parse_error_reply`] for a reply the server has just sent.
+pub fn reply_error(status: u16, body: &str) -> ApiError {
+    let error = parse_error_reply(status, body);
+    if error.is_not_allowlisted()
+        && let Some(hook) = NOT_ALLOWLISTED.with_borrow(Clone::clone)
+    {
+        hook();
+    }
+    error
 }
 
 /// Percent-encodes a query parameter value for use in REST URLs.
@@ -355,6 +387,449 @@ pub fn user_agent() -> Option<String> {
     }
 }
 
+/// A key press as the composer needs it.
+#[derive(Debug, Clone, Default)]
+pub struct KeyPress {
+    pub key: String,
+    pub composing: bool,
+    pub code: u32,
+    pub shift: bool,
+}
+
+/// Reads a `keydown` event.
+pub fn key_press(event: &weave::Event) -> KeyPress {
+    #[cfg(target_arch = "wasm32")]
+    {
+        use wasm_bindgen::JsCast;
+        event
+            .raw()
+            .dyn_ref::<web_sys::KeyboardEvent>()
+            .map(|k| KeyPress {
+                key: k.key(),
+                composing: k.is_composing(),
+                code: k.key_code(),
+                shift: k.shift_key(),
+            })
+            .unwrap_or_default()
+    }
+    #[cfg(not(target_arch = "wasm32"))]
+    {
+        let _ = event;
+        KeyPress::default()
+    }
+}
+
+/// `selectionStart` of the textarea an event came from, in UTF-16 units.
+pub fn caret_of(event: &weave::Event) -> Option<usize> {
+    #[cfg(target_arch = "wasm32")]
+    {
+        use wasm_bindgen::JsCast;
+        let target = event.raw().target()?;
+        let area = target.dyn_ref::<web_sys::HtmlTextAreaElement>()?;
+        area.selection_start().ok()?.map(|n| n as usize)
+    }
+    #[cfg(not(target_arch = "wasm32"))]
+    {
+        let _ = event;
+        None
+    }
+}
+
+#[cfg(target_arch = "wasm32")]
+fn element(id: &str) -> Option<web_sys::HtmlElement> {
+    use wasm_bindgen::JsCast;
+    web_sys::window()?
+        .document()?
+        .get_element_by_id(id)?
+        .dyn_into()
+        .ok()
+}
+
+/// Focuses the element with this id (no effect while it is not displayed).
+pub fn focus(id: &str) {
+    #[cfg(target_arch = "wasm32")]
+    if let Some(el) = element(id) {
+        let _ = el.focus();
+    }
+    #[cfg(not(target_arch = "wasm32"))]
+    let _ = id;
+}
+
+/// Opens the `<dialog>` with this id as a modal, once it is on the page.
+pub fn show_modal(id: &str) {
+    #[cfg(target_arch = "wasm32")]
+    {
+        let open = move |id: &str| {
+            use wasm_bindgen::JsCast;
+            if let Some(dialog) =
+                element(id).and_then(|el| el.dyn_into::<web_sys::HtmlDialogElement>().ok())
+                && !dialog.open()
+            {
+                let _ = dialog.show_modal();
+            }
+        };
+        open(id);
+        // A dialog that is being drawn now is not on the page until later.
+        let id = id.to_owned();
+        spawn_local(async move { open(&id) });
+    }
+    #[cfg(not(target_arch = "wasm32"))]
+    let _ = id;
+}
+
+/// Closes the `<dialog>` with this id, if it is open.
+pub fn close_modal(id: &str) {
+    #[cfg(target_arch = "wasm32")]
+    {
+        use wasm_bindgen::JsCast;
+        if let Some(dialog) =
+            element(id).and_then(|el| el.dyn_into::<web_sys::HtmlDialogElement>().ok())
+            && dialog.open()
+        {
+            dialog.close();
+        }
+    }
+    #[cfg(not(target_arch = "wasm32"))]
+    let _ = id;
+}
+
+/// Focuses `id` after the page is drawn again, or `fallback` if it is gone.
+pub fn focus_or(id: &str, fallback: &'static str) {
+    #[cfg(target_arch = "wasm32")]
+    {
+        use wasm_bindgen::JsCast;
+        let id = id.to_owned();
+        // A timer runs after the lists are drawn again; a task may run before.
+        let choose = wasm_bindgen::closure::Closure::once_into_js(move || {
+            if element(&id).is_some() {
+                focus(&id);
+            } else {
+                focus(fallback);
+            }
+        });
+        if let Some(window) = web_sys::window() {
+            let _ = window
+                .set_timeout_with_callback_and_timeout_and_arguments_0(choose.unchecked_ref(), 0);
+        }
+    }
+    #[cfg(not(target_arch = "wasm32"))]
+    let _ = (id, fallback);
+}
+
+/// Writes text to the clipboard.
+#[allow(clippy::unused_async)]
+pub async fn copy_text(text: &str) -> Result<(), String> {
+    #[cfg(target_arch = "wasm32")]
+    {
+        js::copy_text(text).await
+    }
+    #[cfg(not(target_arch = "wasm32"))]
+    {
+        let _ = text;
+        Err("browser only".to_owned())
+    }
+}
+
+/// Clicks the element with this id.
+pub fn click(id: &str) {
+    #[cfg(target_arch = "wasm32")]
+    if let Some(el) = element(id) {
+        el.click();
+    }
+    #[cfg(not(target_arch = "wasm32"))]
+    let _ = id;
+}
+
+/// Milliseconds since the Unix epoch.
+pub fn now_ms() -> f64 {
+    #[cfg(target_arch = "wasm32")]
+    {
+        js_sys::Date::now()
+    }
+    #[cfg(not(target_arch = "wasm32"))]
+    {
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map_or(0.0, |d| d.as_secs_f64() * 1000.0)
+    }
+}
+
+/// The click count of a mouse event: 0 when a key made the click.
+pub fn click_count(event: &weave::Event) -> i32 {
+    #[cfg(target_arch = "wasm32")]
+    {
+        use wasm_bindgen::JsCast;
+        event
+            .raw()
+            .dyn_ref::<web_sys::MouseEvent>()
+            .map_or(0, |mouse| mouse.detail())
+    }
+    #[cfg(not(target_arch = "wasm32"))]
+    {
+        let _ = event;
+        0
+    }
+}
+
+/// The browser's clock.
+pub fn now() -> DateTime<Utc> {
+    #[cfg(target_arch = "wasm32")]
+    {
+        DateTime::from_timestamp_millis(js_sys::Date::now() as i64).unwrap_or_default()
+    }
+    #[cfg(not(target_arch = "wasm32"))]
+    Utc::now()
+}
+
+/// The browser's offset from UTC at `ts`. The server never reads its own time
+/// zone: what it renders would differ from what the browser renders.
+pub fn utc_offset_at(ts: DateTime<Utc>) -> FixedOffset {
+    #[cfg(target_arch = "wasm32")]
+    {
+        let date = js_sys::Date::new(&(ts.timestamp_millis() as f64).into());
+        // Minutes, positive west of Greenwich.
+        let west = date.get_timezone_offset() as i32;
+        FixedOffset::west_opt(west * 60).unwrap_or_else(|| Utc.fix())
+    }
+    #[cfg(not(target_arch = "wasm32"))]
+    {
+        let _ = ts;
+        Utc.fix()
+    }
+}
+
+/// Gives each `<time>` on the page the text that `text` makes from its `datetime`.
+pub fn rewrite_times(text: impl Fn(&str) -> Option<String>) {
+    #[cfg(target_arch = "wasm32")]
+    {
+        use wasm_bindgen::JsCast;
+        let Some(times) = web_sys::window()
+            .and_then(|w| w.document())
+            .and_then(|d| d.query_selector_all("time.ember-time").ok())
+        else {
+            return;
+        };
+        for index in 0..times.length() {
+            let Some(time) = times
+                .get(index)
+                .and_then(|n| n.dyn_into::<web_sys::Element>().ok())
+            else {
+                continue;
+            };
+            if let Some(shown) = time.get_attribute("datetime").and_then(|at| text(&at))
+                && let Some(short) = time.first_element_child()
+                && short.text_content().as_deref() != Some(shown.as_str())
+            {
+                short.set_text_content(Some(&shown));
+            }
+        }
+    }
+    #[cfg(not(target_arch = "wasm32"))]
+    let _ = text;
+}
+
+/// Runs `task` once a minute for as long as the page is open.
+pub fn every_minute(task: fn()) {
+    #[cfg(target_arch = "wasm32")]
+    if let Some(window) = web_sys::window() {
+        use wasm_bindgen::JsCast;
+        let tick = wasm_bindgen::closure::Closure::<dyn FnMut()>::new(task);
+        let set = window.set_interval_with_callback_and_timeout_and_arguments_0(
+            tick.as_ref().unchecked_ref(),
+            60_000,
+        );
+        if set.is_ok() {
+            tick.forget();
+        }
+    }
+    #[cfg(not(target_arch = "wasm32"))]
+    let _ = task;
+}
+
+/// The width at which the styles switch to the phone layout.
+pub fn is_phone() -> bool {
+    #[cfg(target_arch = "wasm32")]
+    {
+        web_sys::window()
+            .and_then(|w| w.inner_width().ok())
+            .and_then(|w| w.as_f64())
+            .is_some_and(|w| w <= 860.0)
+    }
+    #[cfg(not(target_arch = "wasm32"))]
+    false
+}
+
+/// The id of the element that has the focus, if it has one.
+pub fn focused_id() -> Option<String> {
+    #[cfg(target_arch = "wasm32")]
+    {
+        web_sys::window()
+            .and_then(|w| w.document())
+            .and_then(|d| d.active_element())
+            .map(|el| el.id())
+            .filter(|id| !id.is_empty())
+    }
+    #[cfg(not(target_arch = "wasm32"))]
+    None
+}
+
+/// Puts the focus back after the list that holds it is drawn again.
+pub fn keep_focus() {
+    restore_focus(true);
+}
+
+/// Like [`keep_focus`], but the page stays where it is: scrolling to the focused
+/// element would move other things under the pointer.
+pub fn keep_focus_in_place() {
+    restore_focus(false);
+}
+
+fn restore_focus(scroll: bool) {
+    #[cfg(not(target_arch = "wasm32"))]
+    let _ = scroll;
+    #[cfg(target_arch = "wasm32")]
+    if let Some(active) = web_sys::window()
+        .and_then(|w| w.document())
+        .and_then(|d| d.active_element())
+    {
+        use wasm_bindgen::JsCast;
+        let id = active.id();
+        if id.is_empty() {
+            return;
+        }
+        // A field that is drawn again would take the caret back to the start.
+        let caret = active
+            .dyn_ref::<web_sys::HtmlInputElement>()
+            .and_then(|input| {
+                input
+                    .selection_start()
+                    .ok()
+                    .flatten()
+                    .zip(input.selection_end().ok().flatten())
+            });
+        spawn_local(async move {
+            let at = web_sys::window()
+                .filter(|_| !scroll)
+                .and_then(|w| Some((w.scroll_x().ok()?, w.scroll_y().ok()?, w)));
+            focus(&id);
+            if let Some((x, y, window)) = at {
+                window.scroll_to_with_x_and_y(x, y);
+            }
+            if let Some((start, end)) = caret
+                && let Some(input) =
+                    element(&id).and_then(|el| el.dyn_into::<web_sys::HtmlInputElement>().ok())
+            {
+                let _ = input.set_selection_range(start, end);
+            }
+        });
+    }
+}
+
+/// Replaces a textarea's text and caret without drawing it again.
+pub fn set_textarea(id: &str, value: &str, caret_utf16: usize) {
+    #[cfg(target_arch = "wasm32")]
+    {
+        use wasm_bindgen::JsCast;
+        if let Some(area) =
+            element(id).and_then(|el| el.dyn_into::<web_sys::HtmlTextAreaElement>().ok())
+        {
+            area.set_value(value);
+            let caret = u32::try_from(caret_utf16).unwrap_or(u32::MAX);
+            let _ = area.set_selection_range(caret, caret);
+        }
+    }
+    #[cfg(not(target_arch = "wasm32"))]
+    let _ = (id, value, caret_utf16);
+}
+
+/// A file taken from a file input; the bytes stay in the browser under `key`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PickedFile {
+    pub key: u64,
+    pub name: String,
+    pub size_bytes: u64,
+}
+
+#[cfg(target_arch = "wasm32")]
+thread_local! {
+    /// Each picked file and, while it uploads, the function that aborts it.
+    static FILES: std::cell::RefCell<
+        std::collections::HashMap<u64, (web_sys::File, Option<js_sys::Function>)>,
+    > = std::cell::RefCell::new(std::collections::HashMap::new());
+}
+
+/// Takes the files of `<input type="file">`, numbering them from `first_key`.
+pub fn take_files(input_id: &str, first_key: u64) -> Vec<PickedFile> {
+    #[cfg(target_arch = "wasm32")]
+    {
+        use wasm_bindgen::JsCast;
+        let Some(input) =
+            element(input_id).and_then(|el| el.dyn_into::<web_sys::HtmlInputElement>().ok())
+        else {
+            return Vec::new();
+        };
+        let Some(list) = input.files() else {
+            return Vec::new();
+        };
+        let picked = (0..list.length())
+            .filter_map(|i| list.get(i))
+            .zip(first_key..)
+            .map(|(file, key)| {
+                let picked = PickedFile {
+                    key,
+                    name: file.name(),
+                    size_bytes: file.size() as u64,
+                };
+                FILES.with(|f| f.borrow_mut().insert(key, (file, None)));
+                picked
+            })
+            .collect();
+        // So that the same file can be picked again.
+        input.set_value("");
+        picked
+    }
+    #[cfg(not(target_arch = "wasm32"))]
+    {
+        let _ = (input_id, first_key);
+        Vec::new()
+    }
+}
+
+/// Uploads a picked file to `POST /api/v1/artifacts`, reporting the percent sent.
+#[allow(clippy::unused_async)]
+pub async fn upload_file(
+    key: u64,
+    filename_header: &str,
+    on_progress: impl FnMut(u8) + 'static,
+) -> Result<ArtifactMeta, ApiError> {
+    #[cfg(target_arch = "wasm32")]
+    {
+        js::upload(key, filename_header, on_progress).await
+    }
+    #[cfg(not(target_arch = "wasm32"))]
+    {
+        let _ = (key, filename_header, on_progress);
+        Err(ApiError {
+            status: 0,
+            code: "NOT_IN_BROWSER".to_owned(),
+            message: "uploads run only in the browser".to_owned(),
+        })
+    }
+}
+
+/// Aborts the upload of a picked file and forgets it.
+pub fn drop_file(key: u64) {
+    #[cfg(target_arch = "wasm32")]
+    {
+        let removed = FILES.with(|f| f.borrow_mut().remove(&key));
+        if let Some((_, Some(abort))) = removed {
+            let _ = abort.call0(&wasm_bindgen::JsValue::NULL);
+        }
+    }
+    #[cfg(not(target_arch = "wasm32"))]
+    let _ = key;
+}
+
 /// Performs an authenticated JSON `GET` request to `ember-api`.
 pub async fn api_get<Resp: DeserializeOwned>(path: &str) -> Result<Resp, ApiError> {
     api_request::<(), Resp>("GET", path, None).await
@@ -422,7 +897,7 @@ pub async fn api_request<Req: Serialize, Resp: DeserializeOwned>(
     {
         let (status, text) = js::fetch_json(method, path, json_body.as_deref()).await?;
         if !(200..300).contains(&status) {
-            return Err(parse_error_reply(status, &text));
+            return Err(reply_error(status, &text));
         }
         serde_json::from_str(&text).map_err(|err| ApiError {
             status,
@@ -461,7 +936,7 @@ pub async fn api_request_empty<Req: Serialize>(
     {
         let (status, text) = js::fetch_json(method, path, json_body.as_deref()).await?;
         if !(200..300).contains(&status) {
-            return Err(parse_error_reply(status, &text));
+            return Err(reply_error(status, &text));
         }
         Ok(())
     }
@@ -759,6 +1234,18 @@ mod js {
         Ok(text.as_string().unwrap_or_default())
     }
 
+    pub(super) async fn copy_text(text: &str) -> Result<(), String> {
+        let window = web_sys::window().ok_or("no window")?;
+        // Missing on a page that is not served securely.
+        let clipboard = Reflect::get(window.navigator().as_ref(), &"clipboard".into())
+            .ok()
+            .filter(|c| !c.is_undefined() && !c.is_null())
+            .ok_or("no clipboard")?;
+        let written = invoke(&clipboard, "writeText", &[&JsValue::from_str(text)])
+            .map_err(|err| err.message)?;
+        resolve(written).await.map(drop).map_err(|err| err.message)
+    }
+
     pub(super) async fn fetch_json(
         method: &str,
         path: &str,
@@ -777,13 +1264,57 @@ mod js {
         Ok((status, response_text(&response).await?))
     }
 
+    pub(super) async fn upload(
+        key: u64,
+        filename_header: &str,
+        mut on_progress: impl FnMut(u8) + 'static,
+    ) -> Result<super::ArtifactMeta, ApiError> {
+        let file = super::FILES
+            .with(|f| f.borrow().get(&key).map(|(file, _)| file.clone()))
+            .ok_or_else(|| net_err("the file is no longer available".to_owned()))?;
+        let bridge = get_bridge().ok_or_else(|| net_err("Firebase bridge not loaded".into()))?;
+        let progress = Closure::<dyn FnMut(f64)>::new(move |percent: f64| {
+            on_progress(percent.clamp(0.0, 100.0) as u8);
+        });
+        let upload = invoke(
+            &bridge,
+            "uploadArtifact",
+            &[
+                &file,
+                &JsValue::from_str(filename_header),
+                progress.as_ref(),
+            ],
+        )?;
+        let abort = get_fn(&upload, "abort");
+        super::FILES.with(|f| {
+            if let Some(entry) = f.borrow_mut().get_mut(&key) {
+                entry.1 = abort;
+            }
+        });
+        let done = Reflect::get(&upload, &JsValue::from_str("done")).map_err(js_err)?;
+        let reply = resolve(done).await?;
+        let status = Reflect::get(&reply, &JsValue::from_str("status"))
+            .ok()
+            .and_then(|s| s.as_f64())
+            .map_or(0, |s| s as u16);
+        let body = Reflect::get(&reply, &JsValue::from_str("body"))
+            .ok()
+            .and_then(|b| b.as_string())
+            .unwrap_or_default();
+        if !(200..300).contains(&status) {
+            return Err(super::reply_error(status, &body));
+        }
+        serde_json::from_str(&body).map_err(|err| ApiError {
+            status,
+            code: "DECODE_ERROR".to_owned(),
+            message: format!("failed to parse response: {err}"),
+        })
+    }
+
     pub(super) async fn download(path: &str, fallback_name: &str) -> Result<(), ApiError> {
         let (status, response) = authed_fetch("GET", path, Object::new(), None).await?;
         if !(200..300).contains(&status) {
-            return Err(super::parse_error_reply(
-                status,
-                &response_text(&response).await?,
-            ));
+            return Err(super::reply_error(status, &response_text(&response).await?));
         }
 
         let headers = Reflect::get(&response, &JsValue::from_str("headers")).map_err(js_err)?;
@@ -897,6 +1428,7 @@ mod tests {
             email: "a@example.com".into(),
             display_name: "Alice".into(),
             is_demo: false,
+            token_sign_in: None,
         };
         assert_eq!(u1.label(), "Alice");
 
@@ -905,6 +1437,7 @@ mod tests {
             email: "b@example.com".into(),
             display_name: String::new(),
             is_demo: true,
+            token_sign_in: None,
         };
         assert_eq!(u2.label(), "b@example.com");
 
@@ -913,7 +1446,27 @@ mod tests {
             email: String::new(),
             display_name: String::new(),
             is_demo: true,
+            token_sign_in: None,
         };
         assert_eq!(u3.label(), "u3");
+    }
+}
+
+#[cfg(test)]
+mod access_tests {
+    use super::*;
+
+    #[test]
+    fn only_an_allowlist_refusal_calls_the_hook() {
+        let calls = std::rc::Rc::new(std::cell::Cell::new(0));
+        let seen = calls.clone();
+        on_not_allowlisted(move || seen.set(seen.get() + 1));
+        for (status, code) in [(403, "FORBIDDEN"), (500, "INTERNAL_ERROR")] {
+            let body = format!(r#"{{"code":"{code}","message":"m"}}"#);
+            assert_eq!(reply_error(status, &body).code, code);
+        }
+        assert_eq!(calls.get(), 0);
+        reply_error(403, r#"{"code":"NOT_ALLOWLISTED","message":"m"}"#);
+        assert_eq!(calls.get(), 1);
     }
 }

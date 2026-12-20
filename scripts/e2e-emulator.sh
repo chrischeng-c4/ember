@@ -20,30 +20,83 @@ export PATH="$HOME/.cargo/bin:$PATH"
 #      plus the memory access tests against the Firestore emulator
 #  10. Task completion (`ember complete`) & key revocation -> 401 on `ember whoami`
 #
+# The scenarios run twice, against the Firestore database "(default)" and against
+# a named one. In the named run, "(default)" must stay empty. Set
+# EMBER_FIRESTORE_DATABASE to run once, against that database only.
+#
+# Ports: the variables of dev-local.sh, with the same defaults, except
+# EMBER_PORT (3088). The script stops if one is in use. To run twice at the same
+# time, give one run other values for all of them.
+#
 # Usage:
 #   ./scripts/e2e-emulator.sh
 
 ROOT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 HUB_DIR="${ROOT_DIR}/examples/hub"
-TMP_DIR="$(mktemp -d "${TMPDIR:-/tmp}/ember-e2e.XXXXXX")"
+# shellcheck source=scripts/emulator-lib.sh
+source "${ROOT_DIR}/scripts/emulator-lib.sh"
+setup_ports 3088
+
+if [[ -z "${E2E_DATABASE:-}" ]]; then
+  if [[ -n "${EMBER_FIRESTORE_DATABASE:-}" ]]; then
+    export E2E_DATABASE="${EMBER_FIRESTORE_DATABASE}"
+  else
+    require_free_ports
+    CHILD_PID=""
+    # Each run has its own process group, which gets the signals of this shell.
+    trap '[[ -z "${CHILD_PID}" ]] || kill -INT -- "-${CHILD_PID}" 2>/dev/null' INT
+    trap '[[ -z "${CHILD_PID}" ]] || kill -TERM -- "-${CHILD_PID}" 2>/dev/null' HUP TERM
+    for database in "(default)" "named-db"; do
+      # The ports of the run before may need a moment to close.
+      for _ in $(seq 1 50); do
+        require_free_ports 2>/dev/null && break
+        sleep 0.2
+      done
+      echo "######## Firestore database: ${database}"
+      set -m
+      E2E_DATABASE="${database}" bash "${BASH_SOURCE[0]}" </dev/null &
+      CHILD_PID=$!
+      set +m
+      # A signal ends `wait` early; wait again until the run has cleaned up.
+      while :; do
+        status=0
+        wait "${CHILD_PID}" || status=$?
+        kill -0 "${CHILD_PID}" 2>/dev/null || break
+      done
+      [[ "${status}" -eq 0 ]] || exit "${status}"
+    done
+    exit 0
+  fi
+fi
+# The "(default)" run leaves the variable unset, to cover the unconfigured hub.
+if [[ "${E2E_DATABASE}" == "(default)" ]]; then
+  unset EMBER_FIRESTORE_DATABASE
+else
+  export EMBER_FIRESTORE_DATABASE="${E2E_DATABASE}"
+fi
+
+require_free_ports
 
 export EMBER_PROJECT_ID="${EMBER_PROJECT_ID:-demo-ember-e2e}"
-export FIREBASE_AUTH_EMULATOR_HOST="${FIREBASE_AUTH_EMULATOR_HOST:-127.0.0.1:9099}"
-export FIRESTORE_EMULATOR_HOST="${FIRESTORE_EMULATOR_HOST:-127.0.0.1:8080}"
-export EMBER_PORT="${EMBER_PORT:-3088}"
-export PORT="${EMBER_PORT}"
-export EMBER_LOCAL_DATA_DIR="${TMP_DIR}/data"
-export RUST_LOG="${RUST_LOG:-info,ember=debug}"
+# The last filter keeps the line that shows that our hub listens.
+export RUST_LOG="${RUST_LOG:-info,ember=debug},ember_hub::server=info"
 
 HUB_URL="http://127.0.0.1:${EMBER_PORT}"
 AUTH_EMU_URL="http://${FIREBASE_AUTH_EMULATOR_HOST}"
-AGENT1_CONFIG="${TMP_DIR}/agent1-config.json"
-
+FS_DATABASES_URL="http://${FIRESTORE_EMULATOR_HOST}/v1/projects/${EMBER_PROJECT_ID}/databases"
+FS_DOCS_URL="${FS_DATABASES_URL}/${E2E_DATABASE}/documents"
+TMP_DIR=""
 EMULATOR_PID=""
 HUB_PID=""
+WATCH_PID=""
 
 cleanup() {
   local exit_code=$?
+  trap '' HUP INT TERM
+  if [[ -n "${WATCH_PID}" ]]; then
+    kill "${WATCH_PID}" 2>/dev/null || true
+    wait "${WATCH_PID}" 2>/dev/null || true
+  fi
   if [[ "${exit_code}" -ne 0 ]]; then
     echo "--- E2E failed (exit=${exit_code}); dumping logs ---" >&2
     if [[ -f "${TMP_DIR}/hub.log" ]]; then
@@ -55,17 +108,15 @@ cleanup() {
       tail -n 80 "${TMP_DIR}/emulators.log" >&2 || true
     fi
   fi
-  if [[ -n "${HUB_PID}" ]] && kill -0 "${HUB_PID}" 2>/dev/null; then
-    kill "${HUB_PID}" 2>/dev/null || true
-    wait "${HUB_PID}" 2>/dev/null || true
-  fi
-  if [[ -n "${EMULATOR_PID}" ]] && kill -0 "${EMULATOR_PID}" 2>/dev/null; then
-    kill "${EMULATOR_PID}" 2>/dev/null || true
-    wait "${EMULATOR_PID}" 2>/dev/null || true
-  fi
-  rm -rf "${TMP_DIR}"
+  stop_group "${HUB_PID}"
+  stop_group "${EMULATOR_PID}"
+  [[ -z "${TMP_DIR}" ]] || rm -rf "${TMP_DIR}"
 }
-trap cleanup EXIT INT TERM
+trap cleanup EXIT
+exit_on_signals
+TMP_DIR="$(mktemp -d "${TMPDIR:-/tmp}/ember-e2e.XXXXXX")"
+export EMBER_LOCAL_DATA_DIR="${TMP_DIR}/data"
+AGENT1_CONFIG="${TMP_DIR}/agent1-config.json"
 
 if command -v firebase >/dev/null 2>&1; then
   FIREBASE_CMD=(firebase)
@@ -95,22 +146,6 @@ wait_for_http() {
     sleep 1
   done
   echo "error: timed out waiting for ${name} at ${url}" >&2
-  return 1
-}
-
-wait_for_port() {
-  local host="$1"
-  local port="$2"
-  local name="$3"
-  local retries="${4:-60}"
-  for _ in $(seq 1 "${retries}"); do
-    if (echo >/dev/tcp/"${host}"/"${port}") 2>/dev/null; then
-      echo "[ok] ${name} listening on ${host}:${port}"
-      return 0
-    fi
-    sleep 1
-  done
-  echo "error: timed out waiting for ${name} on ${host}:${port}" >&2
   return 1
 }
 
@@ -145,6 +180,20 @@ assert_cli_fails_with_status() {
   echo "PASS [${label}]: rejected with HTTP ${expected_status}"
 }
 
+b64url() {
+  printf '%s' "$1" | base64 | tr '+/' '-_' | tr -d '=\n'
+}
+
+# An unsigned ID token, which the emulators accept, for a UID named in firestore.rules.
+rules_token() {
+  local now
+  now="$(date +%s)"
+  printf '%s.%s.' "$(b64url '{"alg":"none","typ":"JWT"}')" "$(b64url "$(jq -nc \
+    --arg p "${EMBER_PROJECT_ID}" --arg u "$1" --argjson n "${now}" \
+    '{iss: ("https://securetoken.google.com/" + $p), aud: $p, sub: $u,
+      iat: $n, auth_time: $n, exp: ($n + 3600)}')")"
+}
+
 create_emulator_user() {
   local email="$1"
   local password="$2"
@@ -155,6 +204,8 @@ create_emulator_user() {
     -d "$(jq -nc --arg e "${email}" --arg p "${password}" --arg d "${display_name}" \
       '{email: $e, password: $p, displayName: $d, returnSecureToken: true}')"
 }
+
+write_firebase_config "${HUB_DIR}" "${TMP_DIR}"
 
 echo "==> Building ember-hub and ember-cli..."
 (cd "${ROOT_DIR}" && cargo build -p ember-hub -p ember-cli)
@@ -174,16 +225,28 @@ if [[ ! -x "${EMBER_CLI}" ]]; then
   exit 1
 fi
 
+# The build takes long: check again.
+require_free_ports
+
 echo "==> Starting Firebase Emulators..."
+set -m
 "${FIREBASE_CMD[@]}" emulators:start \
   --only auth,firestore \
   --project "${EMBER_PROJECT_ID}" \
-  --config "${HUB_DIR}/firebase.json" \
-  >"${TMP_DIR}/emulators.log" 2>&1 &
+  --config "${FIREBASE_CONFIG_FILE}" \
+  </dev/null >"${TMP_DIR}/emulators.log" 2>&1 &
 EMULATOR_PID=$!
+set +m
 
-wait_for_port "127.0.0.1" "9099" "Firebase Auth Emulator"
-wait_for_port "127.0.0.1" "8080" "Firestore Emulator"
+wait_for_log "${EMULATOR_PID}" "${TMP_DIR}/emulators.log" "All emulators ready" "Firebase Emulators"
+
+# Stop at once if they stop: the port may then belong to another program.
+(
+  while kill -0 "${EMULATOR_PID}" 2>/dev/null; do sleep 1; done
+  echo "error: the Firebase emulators stopped" >&2
+  kill -TERM $$
+) &
+WATCH_PID=$!
 
 echo "==> Creating allowlisted and disallowed demo users in Auth Emulator..."
 ALLOWED_USER_JSON="$(create_emulator_user "owner@example.com" "password123" "Hub Owner")"
@@ -196,9 +259,12 @@ DISALLOWED_TOKEN="$(echo "${DISALLOWED_USER_JSON}" | jq -r '.idToken')"
 export EMBER_ALLOWED_UIDS="${ALLOWED_UID}"
 
 echo "==> Starting Ember Hub (${EMBER_HUB})..."
-(cd "${ROOT_DIR}" && exec "${EMBER_HUB}") >"${TMP_DIR}/hub.log" 2>&1 &
+set -m
+(cd "${ROOT_DIR}" && exec "${EMBER_HUB}") </dev/null >"${TMP_DIR}/hub.log" 2>&1 &
 HUB_PID=$!
+set +m
 
+wait_for_log "${HUB_PID}" "${TMP_DIR}/hub.log" "Ember Hub listening" "Ember Hub"
 wait_for_http "${HUB_URL}/healthz" "Ember Hub"
 
 # -----------------------------------------------------------------------------
@@ -210,6 +276,7 @@ assert_status "200" "${STATUS}" "GET /healthz"
 
 CONFIG_JSON="$(curl -fsS "${HUB_URL}/api/v1/config")"
 echo "${CONFIG_JSON}" | jq -e '.firebase_project_id' >/dev/null
+echo "${CONFIG_JSON}" | jq -e --arg db "${E2E_DATABASE}" '.firestore_database == $db' >/dev/null
 echo "PASS [GET /api/v1/config]: returned client config"
 
 # -----------------------------------------------------------------------------
@@ -262,9 +329,25 @@ fi
 # Directly inspect Firestore Emulator document to verify real Firestore persistence and secret isolation.
 FS_AGENT_DOC="$(curl -fsS \
   -H "Authorization: Bearer owner" \
-  "http://${FIRESTORE_EMULATOR_HOST}/v1/projects/${EMBER_PROJECT_ID}/databases/(default)/documents/agents/${AGENT1_ID}")"
+  "${FS_DOCS_URL}/agents/${AGENT1_ID}")"
 echo "${FS_AGENT_DOC}" | jq -e '.fields != null and (.fields | has("key_hash") | not)' >/dev/null
 echo "PASS [Agent Registration]: id=${AGENT1_ID} slug=${AGENT1_SLUG} (verified in Firestore without key_hash)"
+
+# firestore.rules in force on this database: what a browser may do directly.
+assert_rules() {
+  local expected="$1" label="$2" status
+  shift 2
+  status="$(curl -s -o /dev/null -w '%{http_code}' "$@")"
+  assert_status "${expected}" "${status}" "rules: ${label}"
+}
+assert_rules 200 "allowed UID reads" -H "Authorization: Bearer $(rules_token demo-user-a)" \
+  "${FS_DOCS_URL}/agents/${AGENT1_ID}"
+assert_rules 403 "other UID cannot read" -H "Authorization: Bearer $(rules_token intruder)" \
+  "${FS_DOCS_URL}/agents/${AGENT1_ID}"
+assert_rules 403 "signed out cannot read" "${FS_DOCS_URL}/agents/${AGENT1_ID}"
+assert_rules 403 "allowed UID cannot write" -X PATCH \
+  -H "Authorization: Bearer $(rules_token demo-user-a)" -H "Content-Type: application/json" \
+  -d '{"fields":{}}' "${FS_DOCS_URL}/agents/${AGENT1_ID}"
 
 # -----------------------------------------------------------------------------
 # Scenario 4: Thread creation & message with @mention + task dispatch
@@ -321,6 +404,12 @@ AGENTS_AFTER_POLL="$(curl -fsS -H "Authorization: Bearer ${ALLOWED_TOKEN}" "${HU
 echo "${AGENTS_AFTER_POLL}" | jq -e --arg id "${AGENT1_ID}" \
   '.[] | select(.id == $id) | .last_polled_at != null' >/dev/null
 echo "PASS [ember poll]: received task_id=${TASK_ID} and updated last_polled_at"
+
+echo "${POLL_JSON}" | jq -e --arg tid "${THREAD_ID}" \
+  '.unread_mentions | length == 1 and .[0].thread_id == $tid' >/dev/null ||
+  { echo "FAIL [ember poll]: the mention is missing: ${POLL_JSON}" >&2; exit 1; }
+"${EMBER_CLI}" --config "${AGENT1_CONFIG}" --json poll | jq -e '.unread_mentions == []' >/dev/null
+echo "PASS [ember poll]: the mention came once"
 
 # -----------------------------------------------------------------------------
 # Scenario 6: Task claim & concurrent double-claim conflict (HTTP 409)
@@ -456,6 +545,9 @@ echo "PASS [Memories]: own and shared memories via ember CLI"
 # Memory access rules against the Firestore repository, including concurrent writes.
 (cd "${ROOT_DIR}" && cargo test -p ember-api --test api_contract --locked -- --ignored)
 echo "PASS [Memories]: access rules on Firestore"
+(cd "${ROOT_DIR}" && cargo test -p ember-infra --test firestore_database \
+  --test firestore_group_queries --locked -- --ignored)
+echo "PASS [Database]: subcollections and collection group queries use the configured database"
 
 # -----------------------------------------------------------------------------
 # Scenario 10: Task completion & key revocation
@@ -473,5 +565,19 @@ curl -fsS -X POST "${HUB_URL}/api/v1/agents/${AGENT1_ID}/revoke" \
 assert_cli_fails_with_status "401" "Revoked agent key rejected on ember whoami" \
   "${EMBER_CLI}" --config "${AGENT1_CONFIG}" whoami
 
+if [[ "${E2E_DATABASE}" != "(default)" ]]; then
+  # Every collection with a document under it is listed, so none means empty.
+  curl -fsS -X POST -H "Authorization: Bearer owner" -H "Content-Type: application/json" \
+    -d '{}' "${FS_DATABASES_URL}/(default)/documents:listCollectionIds" |
+    jq -e '(.collectionIds // []) | length == 0' >/dev/null ||
+    { echo "FAIL: the (default) database has documents" >&2; exit 1; }
+  echo "PASS [isolation]: the (default) database has no documents"
+fi
+
+if ! kill -0 "${EMULATOR_PID}" 2>/dev/null; then
+  echo "FAIL: the Firebase emulators stopped during the run" >&2
+  exit 1
+fi
+
 echo ""
-echo "All 10 E2E emulator scenarios passed!"
+echo "All 10 E2E emulator scenarios passed against ${E2E_DATABASE}!"

@@ -10,9 +10,10 @@ use ember_domain::{
 use firestore::errors::FirestoreError;
 use firestore::{
     FirestoreConsistencySelector, FirestoreDb, FirestoreDbOptions, FirestoreQueryCollection,
-    FirestoreQueryDirection, FirestoreWritePrecondition,
+    FirestoreQueryDirection, FirestoreTransaction, FirestoreWritePrecondition,
 };
 use gcloud_sdk::{ExternalJwtFunctionSource, SecretValue, Token, TokenSourceType};
+use uuid::Uuid;
 
 use crate::repo::{Repository, apply_thread_update, filter_memories, is_poll_claimable};
 
@@ -38,17 +39,19 @@ pub struct FirestoreRepository {
 }
 
 impl FirestoreRepository {
-    /// Connects to Firestore for `project_id`.
+    /// Connects to the database `database_id` of `project_id`.
     ///
     /// When `emulator_host` is `Some`, routes gRPC traffic to that emulator host
     /// (adding an `http://` scheme if omitted). Otherwise `firestore-rs` checks
     /// `FIRESTORE_EMULATOR_HOST` and falls back to production Firestore with ADC.
     pub async fn connect(
         project_id: impl Into<String>,
+        database_id: &str,
         emulator_host: Option<&str>,
     ) -> Result<Self, DomainError> {
         crate::install_crypto_provider();
-        let mut options = FirestoreDbOptions::new(project_id.into());
+        let mut options =
+            FirestoreDbOptions::new(project_id.into()).with_database_id(database_id.to_owned());
         let resolved_emulator = emulator_host
             .map(str::trim)
             .filter(|s| !s.is_empty())
@@ -106,14 +109,12 @@ impl FirestoreRepository {
             .map_err(map_fs_err)
     }
 
-    /// One transaction of `put_memory`. The outer error is the store's, the inner
-    /// one is the access rule's, so that only the former is retried.
-    async fn try_put_memory(
+    /// Starts a transaction and reads the memory in it, which locks the document.
+    async fn begin_memory_tx(
         &self,
-        actor: &MemoryActor,
-        entry: MemoryEntry,
-    ) -> Result<Result<MemoryEntry, DomainError>, DomainError> {
-        let mut tx = self.db.begin_transaction().await.map_err(map_fs_err)?;
+        memory_id: &str,
+    ) -> Result<(FirestoreTransaction<'_>, Option<MemoryEntry>), DomainError> {
+        let tx = self.db.begin_transaction().await.map_err(map_fs_err)?;
         let tx_db =
             self.db
                 .clone_with_consistency_selector(FirestoreConsistencySelector::Transaction(
@@ -121,14 +122,31 @@ impl FirestoreRepository {
                 ));
 
         // Only a confirmed absence counts as new: any read error propagates.
-        let existing = tx_db
+        let read = tx_db
             .fluent()
             .select()
             .by_id_in(COL_MEMORIES)
             .obj::<MemoryEntry>()
-            .one(&entry.id)
-            .await
-            .map_err(map_fs_err)?;
+            .one(memory_id)
+            .await;
+        match read {
+            Ok(existing) => Ok((tx, existing)),
+            Err(err) => {
+                // Dropping the transaction would leave the document locked.
+                let _ = tx.rollback().await;
+                Err(map_fs_err(err))
+            }
+        }
+    }
+
+    /// One transaction of `put_memory`. The outer error is the store's, the inner
+    /// one is the access rule's, so that only the former is retried.
+    async fn try_put_memory(
+        &self,
+        actor: &MemoryActor,
+        entry: MemoryEntry,
+    ) -> Result<Result<MemoryEntry, DomainError>, DomainError> {
+        let (mut tx, existing) = self.begin_memory_tx(&entry.id).await?;
         let entry = match authorize_memory_put(actor, existing.as_ref(), entry) {
             Ok(entry) => entry,
             Err(denied) => {
@@ -155,21 +173,7 @@ impl FirestoreRepository {
         actor: &MemoryActor,
         memory_id: &str,
     ) -> Result<Result<(), DomainError>, DomainError> {
-        let mut tx = self.db.begin_transaction().await.map_err(map_fs_err)?;
-        let tx_db =
-            self.db
-                .clone_with_consistency_selector(FirestoreConsistencySelector::Transaction(
-                    tx.transaction_id().clone(),
-                ));
-
-        let existing = tx_db
-            .fluent()
-            .select()
-            .by_id_in(COL_MEMORIES)
-            .obj::<MemoryEntry>()
-            .one(memory_id)
-            .await
-            .map_err(map_fs_err)?;
+        let (mut tx, existing) = self.begin_memory_tx(memory_id).await?;
         let allowed = existing
             .ok_or_else(|| DomainError::NotFound(format!("memory {memory_id}")))
             .and_then(|existing| authorize_memory_delete(actor, &existing));
@@ -189,6 +193,132 @@ impl FirestoreRepository {
         Ok(Ok(()))
     }
 
+    /// Starts a transaction and reads an agent and its secret in it, which
+    /// locks both documents.
+    async fn begin_agent_tx(
+        &self,
+        agent_id: &str,
+    ) -> Result<
+        (
+            FirestoreTransaction<'_>,
+            Option<AgentProfile>,
+            Option<AgentSecret>,
+        ),
+        DomainError,
+    > {
+        let tx = self.db.begin_transaction().await.map_err(map_fs_err)?;
+        let tx_db =
+            self.db
+                .clone_with_consistency_selector(FirestoreConsistencySelector::Transaction(
+                    tx.transaction_id().clone(),
+                ));
+        let read = async {
+            let profile = tx_db
+                .fluent()
+                .select()
+                .by_id_in(COL_AGENTS)
+                .obj::<AgentProfile>()
+                .one(agent_id)
+                .await?;
+            let secret = tx_db
+                .fluent()
+                .select()
+                .by_id_in(COL_AGENT_SECRETS)
+                .obj::<AgentSecret>()
+                .one(agent_id)
+                .await?;
+            Ok::<_, FirestoreError>((profile, secret))
+        }
+        .await;
+        match read {
+            Ok((profile, secret)) => Ok((tx, profile, secret)),
+            Err(err) => {
+                let _ = tx.rollback().await;
+                Err(map_fs_err(err))
+            }
+        }
+    }
+
+    /// Writes an agent and, if given, its secret, then commits.
+    async fn commit_agent_tx(
+        &self,
+        mut tx: FirestoreTransaction<'_>,
+        profile: &AgentProfile,
+        secret: Option<&AgentSecret>,
+    ) -> Result<(), DomainError> {
+        let mut staged = self
+            .db
+            .fluent()
+            .update()
+            .in_col(COL_AGENTS)
+            .document_id(&profile.id)
+            .object(profile)
+            .add_to_transaction(&mut tx)
+            .map(drop);
+        if let (Ok(()), Some(secret)) = (&staged, secret) {
+            staged = self
+                .db
+                .fluent()
+                .update()
+                .in_col(COL_AGENT_SECRETS)
+                .document_id(&profile.id)
+                .object(secret)
+                .add_to_transaction(&mut tx)
+                .map(drop);
+        }
+        if let Err(err) = staged {
+            let _ = tx.rollback().await;
+            return Err(map_fs_err(err));
+        }
+        tx.commit().await.map_err(map_fs_err)?;
+        Ok(())
+    }
+
+    /// One transaction of `rotate_agent_key`. Errors split as in `try_put_memory`.
+    async fn try_rotate_agent_key(
+        &self,
+        agent_id: &str,
+        new_secret: &AgentSecret,
+    ) -> Result<Result<AgentProfile, DomainError>, DomainError> {
+        let (tx, profile, secret) = self.begin_agent_tx(agent_id).await?;
+        let Some(mut profile) = profile else {
+            let _ = tx.rollback().await;
+            return Ok(Err(DomainError::NotFound(format!("agent {agent_id}"))));
+        };
+        if profile.status == AgentStatus::Revoked || secret.is_some_and(|s| s.revoked_at.is_some())
+        {
+            let _ = tx.rollback().await;
+            return Ok(Err(DomainError::Conflict(format!(
+                "agent {agent_id} is revoked"
+            ))));
+        }
+        profile.key_prefix = new_secret.key_prefix.clone();
+        profile.updated_at = new_secret.created_at;
+        self.commit_agent_tx(tx, &profile, Some(new_secret)).await?;
+        Ok(Ok(profile))
+    }
+
+    /// One transaction of `revoke_agent`.
+    async fn try_revoke_agent(
+        &self,
+        agent_id: &str,
+        now: DateTime<Utc>,
+    ) -> Result<Result<AgentProfile, DomainError>, DomainError> {
+        let (tx, profile, mut secret) = self.begin_agent_tx(agent_id).await?;
+        let Some(mut profile) = profile else {
+            let _ = tx.rollback().await;
+            return Ok(Err(DomainError::NotFound(format!("agent {agent_id}"))));
+        };
+        profile.status = AgentStatus::Revoked;
+        profile.revoked_at = Some(now);
+        profile.updated_at = now;
+        if let Some(secret) = secret.as_mut() {
+            secret.revoked_at = Some(now);
+        }
+        self.commit_agent_tx(tx, &profile, secret.as_ref()).await?;
+        Ok(Ok(profile))
+    }
+
     fn user_parent(&self, uid: &str) -> Result<String, DomainError> {
         self.db
             .parent_path(COL_USERS, uid)
@@ -197,52 +327,89 @@ impl FirestoreRepository {
     }
 }
 
-const CONTENTION_ATTEMPTS: u64 = 5;
+const CONTENTION_ATTEMPTS: u32 = 6;
+/// Upper bound of the first wait. It doubles each time, so all waits together
+/// stay under 1.6 seconds.
+const CONTENTION_WAIT_MS: u64 = 50;
 
 /// Reruns a transaction that lost to a concurrent one.
+///
+/// `attempt` reports a lost transaction as [`DomainError::Conflict`]; what the
+/// access rules refuse belongs in `T`, so that it is never retried. The waits are
+/// random: writers that collided would otherwise collide again. When every
+/// attempt is lost, the error is [`DomainError::Busy`].
 async fn retry_contention<T, F, Fut>(mut attempt: F) -> Result<T, DomainError>
 where
     F: FnMut() -> Fut,
     Fut: Future<Output = Result<T, DomainError>>,
 {
-    for tried in 1..CONTENTION_ATTEMPTS {
+    let mut window = CONTENTION_WAIT_MS;
+    let mut tried = 1;
+    loop {
         match attempt().await {
+            Err(DomainError::Conflict(lost)) if tried == CONTENTION_ATTEMPTS => {
+                tracing::warn!(attempts = tried, error = %lost, "gave up on a contended write");
+                return Err(DomainError::Busy(
+                    "nothing was written; try again later".into(),
+                ));
+            }
             Err(DomainError::Conflict(_)) => {
-                tokio::time::sleep(std::time::Duration::from_millis(20 * tried)).await;
+                let wait = Uuid::new_v4().as_u128() % u128::from(window + 1);
+                tokio::time::sleep(std::time::Duration::from_millis(wait as u64)).await;
+                window *= 2;
+                tried += 1;
             }
             outcome => return outcome,
         }
     }
-    attempt().await
 }
 
+/// Maps a store error to its kind. The store's own text names internal
+/// resources, so it goes to the log and never into the error.
 fn map_fs_err(err: FirestoreError) -> DomainError {
-    let msg = err.to_string();
-    match &err {
+    let kind: fn(String) -> DomainError = match &err {
         FirestoreError::DatabaseError(db_err) => {
-            let code = db_err.public.code.to_ascii_uppercase();
-            if code.contains("NOT_FOUND") {
-                DomainError::NotFound(msg)
-            } else if code.contains("ALREADY_EXISTS")
+            // The crate writes `FailedPrecondition`, gRPC `FAILED_PRECONDITION`.
+            let code = db_err.public.code.to_ascii_uppercase().replace('_', "");
+            if code.contains("NOTFOUND") {
+                DomainError::NotFound
+            } else if code.contains("FAILEDPRECONDITION") && db_err.details.contains("index") {
+                // A query without its index: a fault of the deployment.
+                DomainError::Internal
+            } else if code.contains("ALREADYEXISTS")
                 || code.contains("ABORTED")
-                || code.contains("FAILED_PRECONDITION")
+                || code.contains("FAILEDPRECONDITION")
+                // A transaction that lost a lock may only be reported as
+                // closed by its next request, as an invalid argument.
+                || (code.contains("INVALIDARGUMENT")
+                    && db_err.details.contains("Transaction is invalid or closed"))
             {
-                DomainError::Conflict(msg)
-            } else if code.contains("PERMISSION_DENIED") {
-                DomainError::Forbidden(msg)
-            } else if code.contains("UNAUTHENTICATED") {
-                DomainError::Unauthorized(msg)
-            } else if code.contains("INVALID_ARGUMENT") {
-                DomainError::InvalidInput(msg)
+                DomainError::Conflict
+            } else if code.contains("INVALIDARGUMENT") {
+                DomainError::InvalidInput
             } else {
-                DomainError::Internal(msg)
+                // Includes `PermissionDenied` and `Unauthenticated`: they are
+                // about the server's access to the store, not the caller's.
+                DomainError::Internal
             }
         }
-        FirestoreError::DataConflictError(_) => DomainError::Conflict(msg),
-        FirestoreError::DataNotFoundError(_) => DomainError::NotFound(msg),
-        FirestoreError::InvalidParametersError(_) => DomainError::InvalidInput(msg),
-        _ => DomainError::Internal(msg),
+        FirestoreError::DataConflictError(_) => DomainError::Conflict,
+        FirestoreError::DataNotFoundError(_) => DomainError::NotFound,
+        FirestoreError::InvalidParametersError(_) => DomainError::InvalidInput,
+        _ => DomainError::Internal,
+    };
+    let mut shown = kind("the store refused the request".to_owned());
+    if let DomainError::NotFound(what) = &mut shown {
+        "the requested item".clone_into(what);
     }
+    match shown {
+        // Expected under concurrent writes; the caller retries or reports it.
+        DomainError::Conflict(_) | DomainError::NotFound(_) => {
+            tracing::debug!(error = %err, "store error");
+        }
+        _ => tracing::warn!(error = %err, "store error"),
+    }
+    shown
 }
 
 #[async_trait]
@@ -269,6 +436,7 @@ impl Repository for FirestoreRepository {
             .fluent()
             .update()
             .in_col(COL_AGENTS)
+            .precondition(FirestoreWritePrecondition::Exists(false))
             .document_id(&profile.id)
             .object(&profile)
             .add_to_transaction(&mut tx)
@@ -281,6 +449,7 @@ impl Repository for FirestoreRepository {
             .fluent()
             .update()
             .in_col(COL_AGENT_SECRETS)
+            .precondition(FirestoreWritePrecondition::Exists(false))
             .document_id(&profile.id)
             .object(&secret)
             .add_to_transaction(&mut tx)
@@ -362,62 +531,7 @@ impl Repository for FirestoreRepository {
         agent_id: &str,
         new_secret: AgentSecret,
     ) -> Result<AgentProfile, DomainError> {
-        let mut tx = self.db.begin_transaction().await.map_err(map_fs_err)?;
-        let tx_db =
-            self.db
-                .clone_with_consistency_selector(FirestoreConsistencySelector::Transaction(
-                    tx.transaction_id().clone(),
-                ));
-
-        let Some(mut profile) = tx_db
-            .fluent()
-            .select()
-            .by_id_in(COL_AGENTS)
-            .obj::<AgentProfile>()
-            .one(agent_id)
-            .await
-            .map_err(map_fs_err)?
-        else {
-            let _ = tx.rollback().await;
-            return Err(DomainError::NotFound(format!("agent {agent_id}")));
-        };
-
-        if profile.status == AgentStatus::Revoked {
-            let _ = tx.rollback().await;
-            return Err(DomainError::Conflict(format!(
-                "agent {agent_id} is revoked"
-            )));
-        }
-
-        profile.key_prefix = new_secret.key_prefix.clone();
-        profile.updated_at = new_secret.created_at;
-
-        if let Err(err) = self
-            .db
-            .fluent()
-            .update()
-            .in_col(COL_AGENTS)
-            .document_id(agent_id)
-            .object(&profile)
-            .add_to_transaction(&mut tx)
-        {
-            let _ = tx.rollback().await;
-            return Err(map_fs_err(err));
-        }
-        if let Err(err) = self
-            .db
-            .fluent()
-            .update()
-            .in_col(COL_AGENT_SECRETS)
-            .document_id(agent_id)
-            .object(&new_secret)
-            .add_to_transaction(&mut tx)
-        {
-            let _ = tx.rollback().await;
-            return Err(map_fs_err(err));
-        }
-        tx.commit().await.map_err(map_fs_err)?;
-        Ok(profile)
+        retry_contention(|| self.try_rotate_agent_key(agent_id, &new_secret)).await?
     }
 
     async fn revoke_agent(
@@ -425,69 +539,7 @@ impl Repository for FirestoreRepository {
         agent_id: &str,
         now: DateTime<Utc>,
     ) -> Result<AgentProfile, DomainError> {
-        let mut tx = self.db.begin_transaction().await.map_err(map_fs_err)?;
-        let tx_db =
-            self.db
-                .clone_with_consistency_selector(FirestoreConsistencySelector::Transaction(
-                    tx.transaction_id().clone(),
-                ));
-
-        let Some(mut profile) = tx_db
-            .fluent()
-            .select()
-            .by_id_in(COL_AGENTS)
-            .obj::<AgentProfile>()
-            .one(agent_id)
-            .await
-            .map_err(map_fs_err)?
-        else {
-            let _ = tx.rollback().await;
-            return Err(DomainError::NotFound(format!("agent {agent_id}")));
-        };
-
-        profile.status = AgentStatus::Revoked;
-        profile.revoked_at = Some(now);
-        profile.updated_at = now;
-
-        if let Err(err) = self
-            .db
-            .fluent()
-            .update()
-            .in_col(COL_AGENTS)
-            .document_id(agent_id)
-            .object(&profile)
-            .add_to_transaction(&mut tx)
-        {
-            let _ = tx.rollback().await;
-            return Err(map_fs_err(err));
-        }
-
-        if let Some(mut secret) = tx_db
-            .fluent()
-            .select()
-            .by_id_in(COL_AGENT_SECRETS)
-            .obj::<AgentSecret>()
-            .one(agent_id)
-            .await
-            .map_err(map_fs_err)?
-        {
-            secret.revoked_at = Some(now);
-            if let Err(err) = self
-                .db
-                .fluent()
-                .update()
-                .in_col(COL_AGENT_SECRETS)
-                .document_id(agent_id)
-                .object(&secret)
-                .add_to_transaction(&mut tx)
-            {
-                let _ = tx.rollback().await;
-                return Err(map_fs_err(err));
-            }
-        }
-
-        tx.commit().await.map_err(map_fs_err)?;
-        Ok(profile)
+        retry_contention(|| self.try_revoke_agent(agent_id, now)).await?
     }
 
     async fn touch_agent_poll(
@@ -498,10 +550,13 @@ impl Repository for FirestoreRepository {
         let mut profile = self.get_agent(agent_id).await?;
         profile.last_polled_at = Some(now);
         profile.updated_at = now;
+        // Only these two fields: the rest of what was read may be stale by now.
         self.db
             .fluent()
             .update()
+            .fields(["last_polled_at", "updated_at"])
             .in_col(COL_AGENTS)
+            .precondition(FirestoreWritePrecondition::Exists(true))
             .document_id(agent_id)
             .object(&profile)
             .execute::<AgentProfile>()
@@ -658,25 +713,35 @@ impl Repository for FirestoreRepository {
         limit: usize,
     ) -> Result<Vec<Message>, DomainError> {
         let slug_lower = agent_slug.to_ascii_lowercase();
-        let mut msgs: Vec<Message> = self
+        // `created_at` is stored as RFC 3339 text with a varying number of
+        // decimals, so the store compares whole seconds and the exact cutoff is
+        // applied below. See `docs/design/firestore-queries.md`.
+        let since_second = since.map(|cutoff| cutoff.format("%Y-%m-%dT%H:%M:%S").to_string());
+        let mut builder = self
             .db
             .fluent()
             .select()
             .from(FirestoreQueryCollection::Group(vec![
                 COL_MESSAGES.to_owned(),
             ]))
-            .filter(|q| q.field("mentions").array_contains(&slug_lower))
-            .obj()
-            .query()
-            .await
-            .map_err(map_fs_err)?;
+            .all_descendants()
+            .filter(|q| {
+                q.for_all([
+                    q.field("mentions").array_contains(&slug_lower),
+                    since_second
+                        .as_ref()
+                        .and_then(|second| q.field("created_at").greater_than_or_equal(second)),
+                ])
+            })
+            .order_by([("created_at", FirestoreQueryDirection::Descending)]);
+        if limit > 0 {
+            builder = builder.limit(limit as u32);
+        }
+        let mut msgs: Vec<Message> = builder.obj().query().await.map_err(map_fs_err)?;
         if let Some(cutoff) = since {
             msgs.retain(|m| m.created_at > cutoff);
         }
         msgs.sort_by_key(|a| std::cmp::Reverse(a.created_at));
-        if limit > 0 {
-            msgs.truncate(limit);
-        }
         Ok(msgs)
     }
 
@@ -1278,14 +1343,193 @@ impl Repository for FirestoreRepository {
             .from(FirestoreQueryCollection::Group(vec![
                 COL_DEVICES.to_owned(),
             ]))
+            .all_descendants()
             .filter(|q| q.field("fcm_token").eq(fcm_token))
             .obj()
             .query()
             .await
             .map_err(map_fs_err)?;
+        // One failure does not keep the other stale records.
+        let mut outcome = Ok(());
         for dev in matches {
-            let _ = self.delete_device(&dev.uid, &dev.id).await;
+            outcome = outcome.and(self.delete_device(&dev.uid, &dev.id).await);
         }
-        Ok(())
+        outcome
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::Mutex;
+    use std::sync::atomic::{AtomicU32, Ordering};
+    use std::time::Duration as StdDuration;
+
+    use tokio::time::Instant;
+
+    use super::*;
+
+    #[test]
+    fn storage_error_text_stays_out_of_the_error() {
+        for code in [
+            "NotFound",
+            "Aborted",
+            "PermissionDenied",
+            "Unauthenticated",
+            "InvalidArgument",
+            "Unavailable",
+        ] {
+            let raw =
+                FirestoreError::DatabaseError(firestore::errors::FirestoreDatabaseError::new(
+                    firestore::errors::FirestoreErrorPublicGenericDetails::new(code.to_owned()),
+                    "projects/some-project/databases/x".to_owned(),
+                    false,
+                ));
+            let shown = map_fs_err(raw).to_api_body().message;
+            assert!(!shown.contains("some-project"), "{code}: {shown}");
+        }
+    }
+
+    #[test]
+    fn a_closed_transaction_is_a_lost_one() {
+        let error = |details: &str| {
+            map_fs_err(FirestoreError::DatabaseError(
+                firestore::errors::FirestoreDatabaseError::new(
+                    firestore::errors::FirestoreErrorPublicGenericDetails::new(
+                        "InvalidArgument".to_owned(),
+                    ),
+                    details.to_owned(),
+                    false,
+                ),
+            ))
+        };
+        let closed = error("message: \"Transaction is invalid or closed.\"");
+        assert!(matches!(closed, DomainError::Conflict(_)), "{closed:?}");
+        let other = error("message: \"bad value\"");
+        assert!(!matches!(other, DomainError::Conflict(_)), "{other:?}");
+    }
+
+    /// A store error as the crate reports it: the code is the `Debug` form of
+    /// the gRPC code, such as `FailedPrecondition`.
+    fn store_error(code: &str, details: &str) -> DomainError {
+        map_fs_err(FirestoreError::DatabaseError(
+            firestore::errors::FirestoreDatabaseError::new(
+                firestore::errors::FirestoreErrorPublicGenericDetails::new(code.to_owned()),
+                details.to_owned(),
+                false,
+            ),
+        ))
+    }
+
+    #[test]
+    fn codes_are_read_as_the_crate_spells_them() {
+        let status = |code| store_error(code, "").status_code();
+        assert_eq!(status("FailedPrecondition"), 409);
+        assert_eq!(status("AlreadyExists"), 409);
+        assert_eq!(status("Aborted"), 409);
+        assert_eq!(status("NotFound"), 404);
+        assert_eq!(status("InvalidArgument"), 400);
+        // The server's own access to the store, not the caller's.
+        assert_eq!(status("PermissionDenied"), 500);
+        assert_eq!(status("Unauthenticated"), 500);
+        // A query without its index is a deployment fault, not a lost write.
+        let missing = store_error("FailedPrecondition", "The query requires an index.");
+        assert_eq!(missing.status_code(), 500);
+        let missing = store_error(
+            "FailedPrecondition",
+            "The query requires a COLLECTION_GROUP_ASC index for collection messages.",
+        );
+        assert_eq!(missing.status_code(), 500);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_failed_precondition_is_retried() {
+        let calls = AtomicU32::new(0);
+        let outcome = retry_contention(|| {
+            let call = calls.fetch_add(1, Ordering::SeqCst);
+            async move {
+                match call {
+                    0 => Err(store_error("FailedPrecondition", "stale")),
+                    _ => Ok(()),
+                }
+            }
+        })
+        .await;
+        assert_eq!((outcome, calls.into_inner()), (Ok(()), 2));
+    }
+
+    #[test]
+    fn only_an_invalid_argument_reports_a_closed_transaction() {
+        let error = store_error("Internal", "Transaction is invalid or closed.");
+        assert_eq!(error.status_code(), 500, "{error:?}");
+    }
+
+    #[test]
+    fn a_missing_document_is_reported_in_plain_words() {
+        let shown = store_error("NotFound", "projects/some-project").to_api_body();
+        assert_eq!(shown.message, "not found: the requested item");
+    }
+
+    fn lost() -> DomainError {
+        DomainError::Conflict("Aborted: Transaction lock timeout.".into())
+    }
+
+    /// Runs an attempt that fails `failures` times, then returns `then`.
+    async fn run(failures: u32, then: Result<(), DomainError>) -> (Result<(), DomainError>, u32) {
+        let calls = AtomicU32::new(0);
+        let outcome = retry_contention(|| {
+            let call = calls.fetch_add(1, Ordering::SeqCst);
+            let then = then.clone();
+            async move { if call < failures { Err(lost()) } else { then } }
+        })
+        .await;
+        (outcome, calls.into_inner())
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn contention_is_retried() {
+        let (outcome, calls) = run(2, Ok(())).await;
+        assert_eq!(outcome, Ok(()));
+        assert_eq!(calls, 3);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn other_errors_are_not_retried() {
+        let broken = DomainError::Internal("broken".into());
+        let (outcome, calls) = run(0, Err(broken.clone())).await;
+        assert_eq!(outcome, Err(broken));
+        assert_eq!(calls, 1);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn giving_up_says_retry_later_and_not_that_the_id_is_taken() {
+        let started = Instant::now();
+        let (outcome, calls) = run(u32::MAX, Ok(())).await;
+        let error = outcome.expect_err("never succeeds");
+        assert_eq!((error.status_code(), error.error_code()), (503, "BUSY"));
+        assert!((2..=8).contains(&calls), "{calls} attempts");
+        assert!(started.elapsed() <= StdDuration::from_secs(2));
+    }
+
+    /// Two writers that the store aborts whenever their transactions overlap, as
+    /// the emulator does. Equal waits keep them in step until both give up.
+    #[tokio::test(start_paused = true)]
+    async fn writers_that_collide_do_not_stay_in_step() {
+        const TRANSACTION: StdDuration = StdDuration::from_millis(2);
+        let started_at: Mutex<[Option<Instant>; 2]> = Mutex::new([None; 2]);
+        let writer = |me: usize| {
+            let started_at = &started_at;
+            retry_contention(move || async move {
+                let now = Instant::now();
+                started_at.lock().unwrap()[me] = Some(now);
+                tokio::time::sleep(TRANSACTION).await;
+                let other = started_at.lock().unwrap()[1 - me];
+                match other {
+                    Some(other) if other.max(now) - other.min(now) < TRANSACTION => Err(lost()),
+                    _ => Ok(()),
+                }
+            })
+        };
+        let (first, second) = tokio::join!(writer(0), writer(1));
+        assert_eq!((first, second), (Ok(()), Ok(())));
     }
 }

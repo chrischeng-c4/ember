@@ -13,10 +13,10 @@ use weave_surface::{
 use super::agents::render_agents_tab;
 use super::icons::{self, logo, outline};
 use super::memories::render_memories_tab;
-use super::state::{Tab, WorkspaceState};
+use super::state::{Access, Tab, WorkspaceState};
 use super::tasks::render_tasks_tab;
 use super::threads::render_threads_tab;
-use crate::bridge;
+use crate::bridge::{self, AuthUser};
 use crate::reactive::reactive_slot;
 
 pub(super) fn render_header(app_name: String, state: WorkspaceState) -> View {
@@ -46,13 +46,26 @@ fn render_header_actions(state: WorkspaceState) -> View {
     let Some(user) = state.auth_user.0.get() else {
         return View::Empty;
     };
+    if state.access.0.get() != Access::Allowed {
+        return View::Empty;
+    }
     let push_label = if state.push_enabled.0.get() {
         "Push Active"
     } else {
         "Enable Push"
     };
-    let name = user.label().to_owned();
-    let email = user.email.clone();
+    let (name, email) = account_lines(&user);
+    let name_title = email.is_none().then(|| name.clone());
+    let pill_email = email.clone().map_or(View::Empty, |email| {
+        let title = email.clone();
+        view! { <span class="ember-user-email" title=title>{email}</span> }
+    });
+    let pill_name = match name_title {
+        Some(title) => {
+            view! { <span class="ember-user-name" title=title>{name.clone()}</span> }
+        }
+        None => view! { <span class="ember-user-name">{name.clone()}</span> },
+    };
 
     let push = button(
         ButtonOptions::new(
@@ -79,19 +92,17 @@ fn render_header_actions(state: WorkspaceState) -> View {
         ButtonAction::Command(WeaveHandler::noop()),
     ));
     let account = trigger.and_then(|trigger| {
-        // The name and email are disabled items, so keyboard focus skips them.
+        // The account lines are disabled items, so keyboard focus skips them.
+        let mut options = MenuOptions::new("ember-account", trigger)
+            .label("Account")
+            .placement(MenuPlacement::BottomEnd);
+        for line in std::iter::once(&name).chain(email.as_ref()) {
+            options = options.item(
+                MenuItem::new(line, MenuItemAction::Command(WeaveHandler::noop())).disabled(true),
+            );
+        }
         menu(
-            MenuOptions::new("ember-account", trigger)
-                .label("Account")
-                .placement(MenuPlacement::BottomEnd)
-                .item(
-                    MenuItem::new(&name, MenuItemAction::Command(WeaveHandler::noop()))
-                        .disabled(true),
-                )
-                .item(
-                    MenuItem::new(&email, MenuItemAction::Command(WeaveHandler::noop()))
-                        .disabled(true),
-                )
+            options
                 .divider()
                 .item(
                     MenuItem::new(
@@ -116,8 +127,8 @@ fn render_header_actions(state: WorkspaceState) -> View {
         <div class="ember-actions-wide">
             {push}
             <div class="ember-user-pill">
-                <span class="ember-user-name">{name.clone()}</span>
-                <span class="ember-user-email">{email.clone()}</span>
+                {pill_name}
+                {pill_email}
             </div>
             {out}
         </div>
@@ -125,7 +136,20 @@ fn render_header_actions(state: WorkspaceState) -> View {
     }
 }
 
-fn sign_out(state: WorkspaceState) {
+/// The name, and the email when it says something the name does not.
+fn account_lines(user: &AuthUser) -> (String, Option<String>) {
+    let name = user.display_name.trim();
+    let email = user.email.trim();
+    if email.is_empty() {
+        (user.label().to_owned(), None)
+    } else if name.is_empty() || name.eq_ignore_ascii_case(email) {
+        (email.to_owned(), None)
+    } else {
+        (name.to_owned(), Some(email.to_owned()))
+    }
+}
+
+pub(super) fn sign_out(state: WorkspaceState) {
     bridge::spawn_local(async move {
         if let Err(err) = bridge::sign_out().await {
             state.set_error(format!("Sign out failed: {err}"));
@@ -138,15 +162,18 @@ fn sign_out(state: WorkspaceState) {
 
 fn trigger_enable_push(state: WorkspaceState) {
     state.clear_error();
+    let session = state.session.0.get_untracked();
     bridge::spawn_local(async move {
+        let same = move || session == state.session.0.get_untracked();
         match bridge::enable_push().await {
-            Ok(fcm_token) => {
+            Ok(fcm_token) if same() => {
                 let req = RegisterDeviceRequest {
                     fcm_token,
                     platform: DevicePlatform::WebPwa,
                     user_agent: bridge::user_agent(),
                 };
                 match bridge::api_post::<_, serde_json::Value>("/api/v1/devices", &req).await {
+                    _ if !same() => {}
                     Ok(_) => {
                         state.push_enabled.1.set(true);
                         state.set_notice("Push notifications enabled for this device.");
@@ -156,9 +183,10 @@ fn trigger_enable_push(state: WorkspaceState) {
                     }
                 }
             }
-            Err(err) => {
+            Err(err) if same() => {
                 state.set_error(format!("Push notifications unavailable: {err}"));
             }
+            _ => {}
         }
     });
 }
@@ -251,7 +279,7 @@ fn render_nav(state: WorkspaceState) -> View {
                 type="button"
                 class="ember-nav-item"
                 aria-current=current
-                on:click=move |_| state.active_tab.1.set(tab)
+                on:click=move |_| state.show_tab(tab)
             >
                 <span class="ember-nav-indicator">
                     {outline(icon)}
@@ -327,6 +355,20 @@ pub(super) fn render_loading() -> View {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn header_offers_nothing_until_access_is_allowed() {
+        use super::super::state::Access;
+        for access in [
+            Access::Checking,
+            Access::Denied,
+            Access::Failed { rejected: false },
+        ] {
+            let state = signed_in();
+            state.access.1.set(access);
+            assert_eq!(html(render_header_actions(state)), "", "{access:?}");
+        }
+    }
+
     use super::*;
     use crate::bridge::AuthUser;
     use chrono::Utc;
@@ -364,11 +406,13 @@ mod tests {
 
     fn signed_in() -> WorkspaceState {
         let state = WorkspaceState::new();
+        state.access.1.set(super::super::state::Access::Allowed);
         state.auth_user.1.set(Some(AuthUser {
             uid: "uid-a".into(),
             email: "owner@example.test".into(),
             display_name: "Sample Owner".into(),
             is_demo: false,
+            token_sign_in: None,
         }));
         state
     }
@@ -390,7 +434,8 @@ mod tests {
             "owner@example.test",
             "Sign Out",
         ] {
-            assert_eq!(out.matches(text).count(), 2, "{text}: {out}");
+            let shown = out.replace(&format!("title=\"{text}\""), "");
+            assert_eq!(shown.matches(text).count(), 2, "{text}: {out}");
         }
     }
 
@@ -439,5 +484,45 @@ mod tests {
         let out = html(render_loading());
         assert!(out.contains("role=\"progressbar\""), "{out}");
         assert!(out.contains("Connecting to Ember Hub..."), "{out}");
+    }
+
+    fn header_for(email: &str, display_name: &str) -> String {
+        let state = signed_in();
+        state.auth_user.1.update(|user| {
+            let user = user.as_mut().unwrap();
+            user.email = email.into();
+            user.display_name = display_name.into();
+        });
+        html(render_header_actions(state))
+    }
+
+    #[test]
+    fn an_email_without_another_name_appears_once_per_layout() {
+        let long = "a.very.long.address.for.the.header@subdomain.example.test";
+        for (email, name) in [
+            ("sam@example.test", ""),
+            ("sam@example.test", "sam@example.test"),
+            ("sam@example.test", " Sam@Example.test "),
+            (long, ""),
+        ] {
+            let out = header_for(email, name);
+            // Desktop: the text and its title. Phone: one menu item.
+            let title = format!("title=\"{email}\"");
+            assert_eq!(out.matches(&title).count(), 1, "{name:?}: {out}");
+            let shown = out.replace(&title, "");
+            assert_eq!(
+                shown.to_lowercase().matches(email).count(),
+                2,
+                "{name:?}: {out}"
+            );
+            assert!(!out.contains("ember-user-email"), "{out}");
+        }
+    }
+
+    #[test]
+    fn a_name_and_an_email_take_two_lines() {
+        let out = header_for("sam@example.test", "Sam Doe");
+        assert_eq!(out.matches("Sam Doe").count(), 2, "{out}");
+        assert!(out.contains("ember-user-email"), "{out}");
     }
 }
