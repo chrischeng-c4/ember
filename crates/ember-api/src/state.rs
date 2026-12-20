@@ -92,13 +92,16 @@ impl AppState {
         }
     }
 
-    /// `agent` as people see it: last polled when it was last seen. Without a
-    /// presence document, or if it cannot be read, the stored time: the change
-    /// that returns the agent has been made.
+    /// `agent` as people see it: last polled when it was last seen, or at the
+    /// stored time if that is later (an older version writes it after a
+    /// rollback) or presence cannot be read: the change that returns the agent
+    /// has been made.
     pub(crate) async fn with_presence(&self, mut agent: AgentProfile) -> AgentProfile {
         match self.repo.get_presence(&agent.id).await {
-            Ok(Some(presence)) => agent.last_polled_at = Some(presence.last_seen_at),
-            Ok(None) => {}
+            Ok(presence) => {
+                let seen = presence.map(|presence| presence.last_seen_at);
+                agent.last_polled_at = agent.last_polled_at.max(seen);
+            }
             Err(err) => warn!(%err, "presence was not read"),
         }
         agent

@@ -34,9 +34,10 @@ collection group 查詢會搜尋所有同名的 collection，包括 subcollectio
 
 ### 目前的限制（API 行為，本次不改）
 
-- 游標是 agent 的 `mentions_read_at`（舊紀錄沒有時用 `last_polled_at`）。只有回傳至少一則時才寫入，值是回傳訊息中最大的 `created_at`，而且在其他步驟都成功之後。查詢失敗不會移動游標；回應遺失時，那些提及不會再回傳。
+- 游標取 agent 的 `mentions_read_at` 和 `last_polled_at` 兩者較晚的（退回舊版再升級時，只有後者往前走）。只有回傳至少一則時才寫入 `mentions_read_at`，值是回傳訊息中最大的 `created_at`，而且在其他步驟都成功之後。查詢失敗不會移動游標；回應遺失時，那些提及不會再回傳。
 - 上次 poll 之後超過 50 則提及時，只回傳最新的 50 則，其餘不會再回傳。
-- `created_at` 在訊息寫入之前決定。剛好在兩者之間 poll 時，這則訊息可能不會回傳。
+- 同一個 agent 的兩個 poll 同時進行時，兩者可能讀到同一個游標，同一則提及可能重複回傳一次。
+- `created_at` 在訊息寫入之前決定。訊息的時間早於游標、卻在那次查詢之後才寫入完成時，這則提及不會回傳。這是原本就有的限制。
 
 ## 2. 依 token 刪除裝置
 
@@ -62,7 +63,10 @@ collection group 查詢會搜尋所有同名的 collection，包括 subcollectio
 | 上限 | 10 |
 | index | composite，`COLLECTION`：`poll_keys` CONTAINS、`claimable_at` ASCENDING |
 
-找到的每一筆再讀 task 本身，由 task 決定能不能拿。所以讀取數只和可拿的任務有關，不隨已結束的任務增加。
+找到的每一筆再讀 task 本身，由 task 決定能不能拿。一次最多讀 10 筆記錄和 10 個 task，不隨已結束的任務增加。
+
+記錄和 task 不一致時（例如舊版 hub 只寫了 task），poll 依 task 修正記錄：移除不能拿的 agent，或改寫 `status` 和 `claimable_at`。
+寫入以「記錄讀取後沒有變過」為前提，失敗就留給下次。一次 poll 最多多寫 10 次，讀取數不變。
 
 `backfill-runs` 另外用 `status in (...)` 查 `tasks` 和 `task_runs`，建立任務時用 `status == "active"` 查 `agents`。
 這兩個只用單欄的自動 index。

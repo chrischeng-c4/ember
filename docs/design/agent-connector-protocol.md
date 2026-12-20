@@ -175,7 +175,7 @@ A task that the function does not allow for an agent is never in that agent's `p
 
 Every change to a task also writes its run record, in the same transaction. That includes the cancel of an archive, which P4 adds after C1.
 
-**Invariant.** After every write path, `status`, `project_id`, `started_by_uid` and `claimable_at` of the run record equal the values that follow from the task, and `poll_keys` equals the result of the function at that write. One test helper checks this, and every write path calls it in its tests. The run record is still only an index for the poll and the claim: they read the task itself and trust its status. **A renewal does not read the task. It trusts the status of the run record.** A difference can come only from a version that writes the task without the record, for example while old and new versions run together; `backfill-runs` repairs it (16.1).
+**Invariant.** After every write path, `status`, `project_id`, `started_by_uid` and `claimable_at` of the run record equal the values that follow from the task, and `poll_keys` equals the result of the function at that write. One test helper checks this, and every write path calls it in its tests. The run record is still only an index for the poll and the claim: they read the task itself and trust its status. **A renewal does not read the task. It trusts the status of the run record.** A difference can come only from a version that writes the task without the record, for example while old and new versions run together; `backfill-runs` repairs it (16.1). A poll that finds such a record also corrects it: it removes an agent that may not take the task, and it writes the `status` copy and `claimable_at` that follow from the task, only if the record has not changed since the poll read it.
 
 ### 5.2 The slot
 
@@ -340,7 +340,7 @@ A task released back to the queue is `unavailable` for the connector that releas
 `unread_mentions` is removed in C5, when a mention arrives as a task. Until then:
 
 - A **registered agent** always gets an empty list, and no query runs.
-- A **hand-made agent** gets the messages of its project since its own cursor, `mentions_read_at` on the agent record. The cursor is written **only when a response returns at least one message**, so an idle poll writes nothing. A record without it starts from the stored `last_polled_at`. It is needed because C1 stops writing `last_polled_at`: with that as the cursor, every poll would send the same messages again.
+- A **hand-made agent** gets the messages of its project since its own cursor, `mentions_read_at` on the agent record. The cursor is written **only when a response returns at least one message**, so an idle poll writes nothing. The cursor starts from the **later** of `mentions_read_at` and the stored `last_polled_at`: a record without the first has only the second, and after a rollback to before C1 only `last_polled_at` has moved. C1 and later do not write `last_polled_at`, so this changes nothing otherwise. It is needed because C1 stops writing `last_polled_at`: with that as the cursor, every poll would send the same messages again.
 
 ### 7.3 `POST /agent/tasks/{id}/claim`
 
@@ -886,8 +886,8 @@ It looks at every open task and every run record that says it is open. For each,
 |---|---|
 | Open task without a run record | The record is created, with attempt 0 and no claim |
 | Open record, but the task has ended (an older instance ended it) | The record is closed: no `claimable_at`, empty `poll_keys` |
-| Running task | `claimable_at` is the lease end of the run record; before C2, or without one, the lease end of the task; without both, now |
-| Rolling deployment | An older instance changes only the task. So the command runs **after all older instances have stopped**. Until then an old task may not be offered; a stale record starts nothing, because poll and claim read the task. |
+| Running task | `claimable_at` is the lease end of the run record; before C2, or without one, the lease end of the task; without both, what the record already says as a running task, else now. Keeping the set value makes a repeated run give the same result, and the poll and this command do not move it back and forth. Such a task counts as one whose lease has ended, so a poll offers it and any eligible agent can claim it |
+| Rolling deployment | An older instance changes only the task. So the command runs **after all older instances have stopped**. Until then an old task may not be offered; a stale record starts nothing, because poll and claim read the task. A stale record can take one of the 10 places of a poll; that poll corrects it (5.1), so a task behind it is offered at the next poll. The repair is at most 10 writes in one poll and no extra read. |
 | Run again, also after a rollback to before C1 | The same result. It is required after each such upgrade. |
 | Data of C2 exists | Claims, leases, attempts and slots stay as they are |
 | Projects backfill | Normally it ran already (projects section 8.5, step 2 of the order in section 18). Either order gives the same, because a missing project can only mean `default`. |

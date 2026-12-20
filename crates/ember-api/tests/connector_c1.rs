@@ -362,7 +362,14 @@ async fn the_cursor_starts_at_the_stored_poll_time() {
 #[tokio::test]
 async fn the_later_of_both_times_starts_the_cursor() {
     let hub = hub();
-    for (name, read, polled) in [("back", Utc::now(), soon()), ("ahead", soon(), Utc::now())] {
+    for name in ["back", "ahead"] {
+        // The later one is `polled` for one agent and `read` for the other.
+        let (now, later) = (Utc::now(), soon());
+        let (read, polled) = if name == "back" {
+            (now, later)
+        } else {
+            (later, now)
+        };
         let times = json!({"mentions_read_at": read, "last_polled_at": polled});
         let key = hub.stored(name, times).await;
         hub.say(&format!("@{name} seen already")).await;

@@ -219,7 +219,8 @@ pub fn can_claim_task(task: &Task, agent_id: &str, now: DateTime<Utc>) -> Result
             if task.claimed_by_agent_id.as_deref() == Some(agent_id) {
                 return Ok(());
             }
-            if task.lease_expires_at.is_some_and(|exp| exp <= now) {
+            // Without a lease it counts as ended (connector protocol, 16.1).
+            if task.lease_expires_at.is_none_or(|exp| exp <= now) {
                 return Ok(());
             }
             Err(DomainError::Conflict(format!(

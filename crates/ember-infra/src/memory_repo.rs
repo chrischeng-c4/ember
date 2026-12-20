@@ -23,7 +23,8 @@ use crate::projects::{
     prepare_project, project_exists,
 };
 use crate::repo::{
-    POLL_TASK_LIMIT, Polled, Repository, apply_thread_update, filter_memories, is_claimable_at,
+    POLL_TASK_LIMIT, Polled, Repository, apply_thread_update, claimable_at_of, filter_memories,
+    is_claimable_at,
 };
 
 const PREVIEW_MAX_BYTES: usize = 160;
@@ -461,10 +462,16 @@ impl Repository for InMemoryRepository {
             tasks: Vec::new(),
         };
         for (_, id) in offered {
+            let state = &mut *state;
             match state.tasks.get(&id) {
                 Some(task) if may_take(task, agent) => {
                     if is_claimable_at(task, now) {
                         polled.tasks.push(task.clone());
+                    }
+                    // A record that says something else would be found again.
+                    if let Some(run) = state.task_runs.get_mut(&id) {
+                        run.claimable_at = claimable_at_of(task, Some(run), None, now);
+                        run.status = task.status;
                     }
                 }
                 _ => {

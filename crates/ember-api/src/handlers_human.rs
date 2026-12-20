@@ -54,9 +54,8 @@ pub async fn list_agents(
     let mut agents = state.repo.list_agents().await?;
     let presence = state.repo.list_presence().await?;
     for agent in &mut agents {
-        if let Some(seen) = presence.get(&agent.id) {
-            agent.last_polled_at = Some(seen.last_seen_at);
-        }
+        let seen = presence.get(&agent.id).map(|seen| seen.last_seen_at);
+        agent.last_polled_at = agent.last_polled_at.max(seen);
     }
     Ok(Json(agents))
 }

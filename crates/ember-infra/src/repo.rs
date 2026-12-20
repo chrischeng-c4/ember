@@ -1,7 +1,7 @@
 use std::collections::HashMap;
 
 use async_trait::async_trait;
-use chrono::{DateTime, Utc};
+use chrono::{DateTime, SubsecRound, Utc};
 use ember_domain::{
     AgentPresence, AgentProfile, AgentScope, AgentSecret, AskApprovalRequest,
     CheckpointTaskRequest, CompleteTaskRequest, DecideApprovalRequest, DeviceRegistration,
@@ -10,6 +10,7 @@ use ember_domain::{
 };
 
 use crate::projects::ProjectStore;
+use ember_domain::run_of;
 
 /// The most tasks that one poll returns.
 pub const POLL_TASK_LIMIT: usize = 10;
@@ -342,12 +343,37 @@ pub(crate) fn filter_memories(
     matched
 }
 
+/// The `claimable_at` that the run record of `task` should have, given what it
+/// says now (connector protocol, 16.1). The poll and `backfill-runs` both use
+/// it, so that neither undoes the other. `record_lease` is that of a claim of a
+/// later version.
+pub(crate) fn claimable_at_of(
+    task: &Task,
+    record: Option<&TaskRun>,
+    record_lease: Option<DateTime<Utc>>,
+    now: DateTime<Utc>,
+) -> Option<DateTime<Utc>> {
+    let of_task = run_of(task, &[]).claimable_at;
+    if task.status != TaskStatus::Running {
+        return of_task;
+    }
+    record_lease
+        .or(of_task)
+        // Without a lease, what was set before: else each run would move it.
+        .or_else(|| {
+            record
+                .filter(|record| record.status == TaskStatus::Running)
+                .and_then(|record| record.claimable_at)
+        })
+        .or_else(|| Some(now.trunc_subsecs(6)))
+}
+
 /// Whether a task that an agent may take can be claimed at `now`: it is queued,
-/// or its lease has ended.
+/// or its lease has ended. A running task without a lease counts as ended.
 pub(crate) fn is_claimable_at(task: &Task, now: DateTime<Utc>) -> bool {
     match task.status {
         TaskStatus::Queued => true,
-        TaskStatus::Running => task.lease_expires_at.is_some_and(|exp| exp <= now),
+        TaskStatus::Running => task.lease_expires_at.is_none_or(|exp| exp <= now),
         TaskStatus::WaitingApproval
         | TaskStatus::Completed
         | TaskStatus::Failed

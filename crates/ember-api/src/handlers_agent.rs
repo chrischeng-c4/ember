@@ -118,8 +118,9 @@ pub async fn agent_poll(
     let unread_mentions = if agent.machine_id.is_some() {
         Vec::new()
     } else {
-        // A record from before the cursor starts at its stored poll time.
-        let since = agent.mentions_read_at.or(agent.last_polled_at);
+        // The later one: a record from before the cursor has only the poll
+        // time, and an older version, after a rollback, moves only that.
+        let since = agent.mentions_read_at.max(agent.last_polled_at);
         unread_mentions(&state, AgentScope::from(&agent), &agent.slug, since).await?
     };
     let presence = AgentPresence {

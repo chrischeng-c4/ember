@@ -1,5 +1,5 @@
 use async_trait::async_trait;
-use chrono::{DateTime, Duration, SubsecRound, Utc};
+use chrono::{DateTime, Duration, Utc};
 use ember_domain::{
     AgentPresence, AgentProfile, AgentScope, AgentSecret, AgentStatus, ApprovalDecision,
     ApprovalRequest, AskApprovalRequest, CheckpointTaskRequest, CompleteTaskRequest,
@@ -34,7 +34,8 @@ use crate::projects::{
     prepare_project, project_exists,
 };
 use crate::repo::{
-    POLL_TASK_LIMIT, Polled, Repository, apply_thread_update, filter_memories, is_claimable_at,
+    POLL_TASK_LIMIT, Polled, Repository, apply_thread_update, claimable_at_of, filter_memories,
+    is_claimable_at,
 };
 
 const COL_AGENTS: &str = "agents";
@@ -1458,6 +1459,7 @@ impl Repository for FirestoreRepository {
             // The record only finds the task, which says what is true.
             match read_in::<Task>(&self.db, COL_TASKS, id).await? {
                 Some(task) if may_take(&task, agent) => {
+                    self.correct_record(id, &record, &task, now).await;
                     if is_claimable_at(&task, now) {
                         polled.tasks.push(task);
                     }
@@ -1930,27 +1932,51 @@ impl FirestoreRepository {
     }
 
     /// Takes an agent that may not take the task out of its record, so that the
-    /// record is in the way only once. Not if the record changed since.
+    /// record is in the way only once.
     async fn drop_poll_key(&self, task_id: &str, record: &StoredRun, agent_id: &str) {
+        let mut run = record.run();
+        run.poll_keys.retain(|key| key != agent_id);
+        self.repair_run(task_id, record, &["poll_keys"], &run).await;
+    }
+
+    /// Writes the status and `claimable_at` that follow from `task`, if the
+    /// record says something else. Else a task that cannot be claimed yet would
+    /// stay in front of those that can.
+    async fn correct_record(
+        &self,
+        task_id: &str,
+        record: &StoredRun,
+        task: &Task,
+        now: DateTime<Utc>,
+    ) {
+        let mut run = record.run();
+        run.claimable_at = claimable_at_of(task, Some(&run), record.lease_expires_at, now);
+        run.status = task.status;
+        if run != record.run() {
+            self.repair_run(task_id, record, &["status", "claimable_at"], &run)
+                .await;
+        }
+    }
+
+    /// Writes `fields` of a record that has not changed since it was read.
+    async fn repair_run(&self, task_id: &str, record: &StoredRun, fields: &[&str], run: &TaskRun) {
         let Ok(unchanged) = unchanged_since(record.stored_at) else {
             return;
         };
-        let mut run = record.run();
-        run.poll_keys.retain(|key| key != agent_id);
         let written = self
             .db
             .fluent()
             .update()
-            .fields(["poll_keys"])
+            .fields(fields.iter().copied())
             .in_col(COL_TASK_RUNS)
             .precondition(unchanged)
             .document_id(task_id)
-            .object(&StoredRun::from(&run))
+            .object(&StoredRun::from(run))
             .execute::<serde_json::Value>()
             .await;
         if let Err(err) = written {
             // The next poll tries again.
-            tracing::debug!(error = %err, "a poll key was not removed");
+            tracing::debug!(error = %err, "a run record was not repaired");
         }
     }
 }
@@ -2567,18 +2593,12 @@ fn backfilled(
         return None;
     }
     let mut run = run_of(task, agents);
-    if task.status == TaskStatus::Running {
-        run.claimable_at = stored
-            .and_then(|stored| stored.lease_expires_at)
-            .or(run.claimable_at)
-            // Without a lease, what an earlier run has set.
-            .or_else(|| {
-                stored
-                    .filter(|stored| stored.status == TaskStatus::Running)
-                    .and_then(|stored| stored.claimable_at)
-            })
-            .or_else(|| Some(now.trunc_subsecs(6)));
-    }
+    run.claimable_at = claimable_at_of(
+        task,
+        stored.map(StoredRun::run).as_ref(),
+        stored.and_then(|stored| stored.lease_expires_at),
+        now,
+    );
     (stored.map(StoredRun::run).as_ref() != Some(&run)).then_some(run)
 }
 
