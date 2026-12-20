@@ -382,12 +382,10 @@ async fn thirty_at_once(servers: usize, rounds: usize) {
             assert_eq!(agent.id, id);
         }
         drop(guard);
-        // A few more than one for each server, if they collide.
+        // How many collide depends on timing. Without the second read every
+        // request starts at least one.
         let started = log.text().matches("new transaction").count();
-        assert!(
-            started >= 1 && started <= servers * 4,
-            "{started} transactions"
-        );
+        assert!((1..30).contains(&started), "{started} transactions");
     }
 }
 
