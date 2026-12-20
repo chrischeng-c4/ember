@@ -3,7 +3,7 @@
 **Status: Approved by the repository owner on 2026-12-20, with the design. Implemented so far: P1 (section 13).**
 Issue: [#49](https://github.com/chrischeng-c4/ember/issues/49), epic [#48](https://github.com/chrischeng-c4/ember/issues/48).
 
-*Connector protocol* means the draft in [agent-connector-protocol.md](agent-connector-protocol.md) (epic [#23](https://github.com/chrischeng-c4/ember/issues/23)).
+*Connector protocol* means the approved design in [agent-connector-protocol.md](agent-connector-protocol.md) (epic [#23](https://github.com/chrischeng-c4/ember/issues/23)).
 *Agent enrollment* means the approved design in [agent-enrollment.md](agent-enrollment.md) (epic [#42](https://github.com/chrischeng-c4/ember/issues/42)).
 Section 14 lists what the connector protocol must change. Agent enrollment has no open changes (section 15).
 
@@ -537,7 +537,7 @@ The allowlist stays in the rules as it is. Every list in the UI is for people wh
 
 **Later**, when the collections are too large for this, queries with `project_id ==` replace the filters, for agents and for one chosen project. They need P6 and a complete backfill. "No project" then needs its own list. For the memories of an agent these are two queries (`project_id ==` with `scope ==`, and its own), which are merged and sorted **before** the limit. How `scope` is stored decides whether `scope ==` finds anything. P3 has a test in the emulator for the stored form, so that this way stays open.
 
-The poll of the connector protocol reads `task_runs` with `poll_keys` and `claimable_at`. The index of that draft does not change, because `poll_keys` only contains agents of the project.
+The poll of the connector protocol reads `task_runs` with `poll_keys` and `claimable_at`. The index of that design does not change, because `poll_keys` only contains agents of the project.
 
 Pages sorted by time would need `threads (project_id ASC, updated_at DESC)` and `tasks (project_id ASC, created_at DESC)`. Add them with that feature, not now. The emulator does not check composite indexes, so each new query runs once against a real database before its PR is deployed.
 
@@ -725,7 +725,7 @@ For the [connector protocol](agent-connector-protocol.md), which contains these 
 | 7.11 | Assignment, retry with another agent: same project, else `409 AGENT_NOT_IN_PROJECT`. Approve and retry in an archived project: `409 PROJECT_ARCHIVED`. Reject and cancel are allowed there. |
 | 9, 10 | Handoff works only inside a project. For a person, the system message says that the agent is in another project. For an agent it says only "not found". |
 | 11 | No new limit. The limits count in the hub, not for each project. |
-| 13 | Access to files and memories is limited to the project. The draft says now that it does not change it. Add: a project is no isolation on the machine. |
+| 13 | Access to files and memories is limited to the project. Add: a project is no isolation on the machine. |
 | 14 | Claim, renew, checkpoint, release, complete, fail and ask for approval: one read more each. Poll: no change. |
 | 18 | PR 1 depends on P1 and P3. PR 5 uses the project check for mentions. |
 

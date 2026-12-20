@@ -4,7 +4,7 @@
 Issue: [#43](https://github.com/chrischeng-c4/ember/issues/43), epic [#42](https://github.com/chrischeng-c4/ember/issues/42).
 
 In this document, **Current** means what the code does today. Everything else is the approved design, which is not built yet.
-*Connector protocol* means the draft in [agent-connector-protocol.md](agent-connector-protocol.md) (epic [#23](https://github.com/chrischeng-c4/ember/issues/23)). Both designs use the same agents and the same agent keys. Section 16 lists what that draft had to change; it contains these changes now.
+*Connector protocol* means the approved design in [agent-connector-protocol.md](agent-connector-protocol.md) (epic [#23](https://github.com/chrischeng-c4/ember/issues/23)). Both designs use the same agents and the same agent keys. Section 16 lists what it had to change; it contains these changes now.
 *Projects* means the approved design in [projects.md](projects.md) (epic [#48](https://github.com/chrischeng-c4/ember/issues/48)). It defines what a project is, its fields and its error codes. This document only says how registration uses it, in section 5.4.
 
 ## 1. Goals and non-goals
@@ -650,7 +650,7 @@ Enrollment is behind a flag that is **`off`** by default. "The flag" below means
 
 **What remains in Plan A:**
 
-- A task can be completed without its result message in the thread, and a lost response to "complete" needs a check with `held`. This is the known limit of milestone M1 in the connector draft. PR 3 removes it. Nothing is done twice because of it.
+- A task can be completed without its result message in the thread, and a lost response to "complete" needs a check with `held`. This is the known limit of milestone M1 in the connector protocol. PR 3 removes it. Nothing is done twice because of it.
 - The agent sees only the task and its files, not the earlier messages of the thread. The owner must write what it needs into the task.
 - The text of a task can contain instructions from other people if the owner copies them. Connector PR 5 does not change this.
 - Hand-made agents, if the setting in section 8.3 is `on`.
@@ -822,7 +822,7 @@ Prices (checked 2026-12-20): Firestore $0.03 per 100,000 reads and $0.09 per 100
 
 ### 12.2 Result
 
-"Draft" uses the intervals of the connector protocol: 5 s while working, 22.5 s idle. "This design" uses 15 s and 60 s.
+"Draft" uses the intervals of an earlier draft of the connector protocol: 5 s while working, 22.5 s idle. "This design" uses 15 s and 60 s.
 
 | 50 agents | Requests a day | Reads a day | Writes a day | Firestore a month | Cloud Run a month | Total a month |
 |---|---|---|---|---|---|---|
@@ -849,7 +849,7 @@ Registration is cheap: 50 agents are a few hundred reads and writes.
 | Agent that does not accept tasks | polls | Without a held task: once a day with an open tab, never with a closed one | Section 6.2. Less than $0.01 a month for 50 agents. |
 | Agent in an archived project | — | 15 minutes. An agent that does not accept tasks keeps its 24 hours. | projects.md section 9. It notices an unarchive soon enough. |
 | Automatic tasks per agent and day | 100 | 100 | It stops a mistake of one agent |
-| Automatic tasks per owner and day, all agents | none | **500** | 50 × 100 = 5,000 runs a day is not a useful limit. 500 is what 5 agents could reach in the draft. |
+| Automatic tasks per owner and day, all agents | none | **500** | 50 × 100 = 5,000 runs a day is not a useful limit. 500 is what 5 agents can reach. |
 
 The connector's own daily limit can be lower. It protects the machine and the model cost. The server limit protects against a connector that has none.
 
