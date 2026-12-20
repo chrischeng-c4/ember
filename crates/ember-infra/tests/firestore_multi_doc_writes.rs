@@ -642,3 +642,49 @@ async fn a_read_or_a_rename_does_not_create_a_thread() {
         );
     }
 }
+
+/// A thread from before projects gets the default project with any write.
+#[tokio::test]
+#[ignore = "needs the Firestore emulator"]
+async fn a_write_gives_an_old_thread_the_default_project() {
+    let old = json!({"id": "t1", "title": "T", "status": "open", "created_by": ALICE,
+        "created_at": EPOCH, "updated_at": EPOCH});
+    for database in DATABASES {
+        for write in ["message", "read", "rename"] {
+            let repo = firestore(database).await;
+            repo.db()
+                .fluent()
+                .insert()
+                .into("threads")
+                .document_id("t1")
+                .object(&old)
+                .execute::<Value>()
+                .await
+                .expect("insert");
+            match write {
+                "message" => drop(
+                    repo.append_message(timed("m1", "hi", minute(1)), &[])
+                        .await
+                        .expect("append"),
+                ),
+                "read" => drop(repo.mark_thread_read("t1", BOB).await.expect("read")),
+                _ => drop(
+                    repo.update_thread("t1", rename("renamed"), minute(1))
+                        .await
+                        .expect("rename"),
+                ),
+            }
+            let stored: Value = repo
+                .db()
+                .fluent()
+                .select()
+                .by_id_in("threads")
+                .obj::<Value>()
+                .one("t1")
+                .await
+                .expect("read")
+                .expect("thread document");
+            assert_eq!(stored["project_id"], "default", "{database}, {write}");
+        }
+    }
+}
