@@ -1,6 +1,6 @@
 # Projects
 
-**Status: Approved by the repository owner on 2026-12-20, with the design. Implemented so far: P1 and P2 (section 13).**
+**Status: Approved by the repository owner on 2026-12-20, with the design. Implemented so far: P1, P2 and P3 (section 13).**
 Issue: [#49](https://github.com/chrischeng-c4/ember/issues/49), epic [#48](https://github.com/chrischeng-c4/ember/issues/48).
 
 *Connector protocol* means the approved design in [agent-connector-protocol.md](agent-connector-protocol.md) (epic [#23](https://github.com/chrischeng-c4/ember/issues/23)).
@@ -101,6 +101,8 @@ The server checks these for people and for agents:
 
 For the `400` cases, "does not exist" and "is in another project" have the same response. The attachment rule is for messages of people and of agents. P3 brings both.
 
+The two `409` rows treat an agent that does not exist like one of another project: it is not in the project.
+
 **When a person names a project that does not exist**, in a path, a body, a header or a filter, the answer is `404 NOT_FOUND`. For new content in an archived project it is `409 PROJECT_ARCHIVED`.
 
 ### 3.3 No moving in version 1
@@ -153,6 +155,8 @@ The connector protocol and agent enrollment have more rules: trigger list, owner
 | `POST /memories` without `id` | — | The server writes `P` |
 | `POST /memories` with `id` | Updates a memory that the agent can see. It no longer creates one. | `404 NOT_FOUND` |
 | `DELETE /memories/{id}` | Memory in `P`, then today's rules | `404 NOT_FOUND` |
+
+`GET /agent/poll` has the same `project` object, so that `ember poll` can show it (section 12.4).
 
 The second paths of the same actions (`/agents/me…`, `/tasks/{id}/claim` and so on) use the same handlers. Every path exists below `/api/v1` and below `/api`. The route tests run with both.
 `GET /projects`, `/threads`, `/tasks`, `/agents` stay closed to agents.
