@@ -8,6 +8,8 @@ pub mod auth;
 pub mod backfill;
 pub mod config;
 pub mod enrollment;
+#[cfg(test)]
+mod enrollment_tests;
 pub mod firestore_repo;
 pub mod key_backfill;
 pub mod log_redact;

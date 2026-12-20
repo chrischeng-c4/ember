@@ -354,6 +354,7 @@ impl FirestoreRepository {
         })))
     }
 
+    #[expect(clippy::too_many_arguments, reason = "the values of one request")]
     async fn stage_change(
         &self,
         tx: &mut FirestoreTransaction<'_>,
@@ -500,3 +501,7 @@ impl EnrollmentStore for FirestoreRepository {
         Ok(stored.into_iter().map(AuditEvent::from).collect())
     }
 }
+
+#[cfg(test)]
+#[path = "enrollment/tests.rs"]
+mod tests;

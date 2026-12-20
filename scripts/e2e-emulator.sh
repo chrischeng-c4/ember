@@ -258,6 +258,10 @@ DISALLOWED_TOKEN="$(echo "${DISALLOWED_USER_JSON}" | jq -r '.idToken')"
 
 export EMBER_ALLOWED_UIDS="${ALLOWED_UID}"
 export EMBER_PROJECTS=on
+export EMBER_ENROLLMENT=on
+export EMBER_CLIENT_IP_FROM_RIGHT=off
+# With enrollment on, the hub starts only after this mark is set.
+(cd "${ROOT_DIR}" && "${EMBER_HUB}" agents backfill-keys >/dev/null)
 
 echo "==> Starting Ember Hub (${EMBER_HUB})..."
 set -m
@@ -568,6 +572,7 @@ echo "PASS [Memories]: access rules on Firestore"
 (cd "${ROOT_DIR}" && cargo test -p ember-infra --lib backfill_write --locked -- --ignored)
 (cd "${ROOT_DIR}" && cargo test -p ember-infra --lib run_write --locked -- --ignored)
 (cd "${ROOT_DIR}" && cargo test -p ember-infra --lib agent_key --locked -- --ignored)
+(cd "${ROOT_DIR}" && cargo test -p ember-infra --lib enrollment --locked -- --ignored)
 (cd "${ROOT_DIR}" && cargo test -p ember-infra --test project_archive --locked -- --ignored)
 (cd "${ROOT_DIR}" && cargo test -p ember-infra --lib firestore_repo::projects --locked -- --ignored)
 (cd "${ROOT_DIR}" && cargo test -p ember-hub --test backfill_command --locked -- --ignored)
@@ -663,6 +668,9 @@ assert_rules 403 "allowed UID cannot read project counters" -H "${BROWSER_AUTH}"
 person POST "/projects/${ATLAS_PROJECT}/unarchive" | jq -e '.status == "active"' >/dev/null
 atlas --json poll | jq -e '.tasks == []' >/dev/null
 echo "PASS [Projects]: archive cancels the tasks of a project, and unarchive opens it again"
+
+# shellcheck source=scripts/e2e-enrollment.sh
+source "${ROOT_DIR}/scripts/e2e-enrollment.sh"
 
 # -----------------------------------------------------------------------------
 # Scenario 10: Task completion & key revocation

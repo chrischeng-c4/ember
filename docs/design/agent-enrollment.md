@@ -1,9 +1,9 @@
 # Agent enrollment
 
-**Status: Approved by the repository owner on 2026-12-20, with the design boards. Of the delivery plan in section 17, E1 is built; no machine can register yet.** Section 18.1 has the decisions.
+**Status: Approved by the repository owner on 2026-12-20, with the design boards. Of the delivery plan in section 17, E1 and E2 are built: a machine can be connected and renewed, but cannot register agents yet.** Section 18.1 has the decisions.
 Issue: [#43](https://github.com/chrischeng-c4/ember/issues/43), epic [#42](https://github.com/chrischeng-c4/ember/issues/42).
 
-In this document, **Current** means what the code does today. Apart from E1 (section 17), everything else is the approved design, which is not built yet.
+In this document, **Current** means what the code does today. Apart from E1 and E2 (section 17), everything else is the approved design, which is not built yet.
 *Connector protocol* means the approved design in [agent-connector-protocol.md](agent-connector-protocol.md) (epic [#23](https://github.com/chrischeng-c4/ember/issues/23)). Both designs use the same agents and the same agent keys. Section 16 lists what it had to change; it contains these changes now.
 *Projects* means the approved design in [projects.md](projects.md) (epic [#48](https://github.com/chrischeng-c4/ember/issues/48)). It defines what a project is, its fields and its error codes. This document only says how registration uses it, in section 5.4.
 

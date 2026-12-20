@@ -701,16 +701,9 @@ async fn bad_requests_are_refused_and_not_echoed() {
     }
     let large = format!("{{\"machine_name\":\"{}\"}}", "x".repeat(5000));
     for path in ["/machine-requests", "/machine-requests/status"] {
+        let bearer = path.ends_with("status").then_some(&*machine.secret);
         let reply = hub
-            .raw(
-                Method::POST,
-                path,
-                Some(&machine.secret)
-                    .filter(|_| path.ends_with("status"))
-                    .map(String::as_str),
-                &[],
-                Some(large.clone()),
-            )
+            .raw(Method::POST, path, bearer, &[], Some(large.clone()))
             .await;
         assert_eq!(reply.status, 413, "{path}: {}", reply.body);
     }
