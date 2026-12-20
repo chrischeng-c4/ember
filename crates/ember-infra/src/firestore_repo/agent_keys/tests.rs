@@ -2,17 +2,23 @@
 //! between the reads and the write of another transaction. Needs the emulator:
 //! `cargo test -p ember-infra --lib agent_key -- --ignored`.
 
+use std::cell::RefCell;
 use std::future::Future;
+use std::sync::{Arc, Mutex, Once};
 use std::time::Duration;
 
 use chrono::Utc;
 use ember_domain::{AgentKey, AgentProfile, AgentSecret, DomainError, KeyState};
 use uuid::Uuid;
 
-use super::super::{COL_AGENT_SECRETS, COL_AGENTS, FirestoreRepository, read_in, retry_contention};
+use super::super::{
+    COL_AGENT_SECRETS, COL_AGENTS, FirestoreRepository, map_fs_err, read_in, retry_contention,
+};
 use super::COL_AGENT_KEYS;
 use crate::agent_key_tests::{Harness, hash, old_agent, profile, scenarios, secret};
 use crate::agent_keys::{active_key, key_version};
+use crate::key_backfill::backfill_keys;
+use crate::log_redact::RedactHashes;
 use crate::repo::Repository;
 
 #[async_trait::async_trait]
@@ -353,4 +359,176 @@ async fn a_broken_agent_does_not_hold_up_itself_or_others() {
         .await
         .expect("held up");
     assert_writable(&repo, COL_AGENT_SECRETS, &broken).await;
+}
+
+#[tokio::test]
+#[ignore = "needs the Firestore emulator"]
+async fn thirty_first_requests_at_once_all_succeed() {
+    let repo = firestore().await;
+    for round in 0..10 {
+        let (id, key) = old_agent(&repo).await;
+        let mut asked = tokio::task::JoinSet::new();
+        for _ in 0..30 {
+            let (repo, key) = (repo.clone(), key.clone());
+            asked.spawn(async move { repo.authenticate_agent_key(&key).await });
+        }
+        for (n, outcome) in asked.join_all().await.into_iter().enumerate() {
+            let agent = outcome.unwrap_or_else(|err| panic!("round {round}, {n}: {err}"));
+            assert_eq!(agent.id, id);
+        }
+    }
+}
+
+// Key hashes are not for the log.
+
+#[derive(Clone, Default)]
+struct Log(Arc<Mutex<Vec<u8>>>);
+
+impl std::io::Write for Log {
+    fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+        self.0.lock().expect("log").extend_from_slice(bytes);
+        Ok(bytes.len())
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+
+impl Log {
+    fn text(&self) -> String {
+        String::from_utf8_lossy(&self.0.lock().expect("log")).into_owned()
+    }
+}
+
+thread_local! {
+    /// Where this thread logs to, and whether through the writer of the server.
+    static CAPTURE: RefCell<Option<(Log, bool)>> = const { RefCell::new(None) };
+}
+
+struct ThisThread;
+
+impl std::io::Write for ThisThread {
+    fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+        CAPTURE.with_borrow(|capture| match capture {
+            Some((log, true)) => RedactHashes(log.clone()).write(bytes),
+            Some((log, false)) => log.clone().write(bytes),
+            None => Ok(bytes.len()),
+        })
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+
+struct Capturing;
+
+impl Drop for Capturing {
+    fn drop(&mut self) {
+        CAPTURE.set(None);
+    }
+}
+
+/// What this thread logs, at every level, until the guard is dropped. One
+/// subscriber for all tests: one per thread loses events of tests that run at
+/// the same time.
+fn capture(masked: bool) -> (Log, Capturing) {
+    static SUBSCRIBER: Once = Once::new();
+    SUBSCRIBER.call_once(|| {
+        tracing_subscriber::fmt()
+            .with_env_filter("trace")
+            .with_ansi(false)
+            .with_writer(|| ThisThread)
+            .init();
+    });
+    let log = Log::default();
+    CAPTURE.set(Some((log.clone(), masked)));
+    (log, Capturing)
+}
+
+/// Makes the store report an unreadable document and one that exists.
+async fn two_store_errors(repo: &FirestoreRepository, key: &str) {
+    assert_failed(repo.authenticate_agent_key(key).await);
+    let exists = repo
+        .db
+        .fluent()
+        .insert()
+        .into(COL_AGENT_KEYS)
+        .document_id(key)
+        .object(&serde_json::json!({}))
+        .execute::<serde_json::Value>()
+        .await
+        .expect_err("it exists");
+    assert!(matches!(map_fs_err(exists), DomainError::Conflict(_)));
+}
+
+#[tokio::test]
+#[ignore = "needs the Firestore emulator"]
+async fn no_log_names_a_key_hash() {
+    let repo = firestore().await;
+    let key = hash();
+    spoil(&repo, COL_AGENT_KEYS, &key).await;
+    // What this crate logs itself, with any writer, and everything with that of
+    // the server.
+    for masked in [false, true] {
+        let (log, guard) = capture(masked);
+        two_store_errors(&repo, &key).await;
+        drop(guard);
+        let text = log.text();
+        let ours: Vec<&str> = text.lines().filter(|l| l.contains("store error")).collect();
+        assert_eq!(ours.len(), 2, "{text}");
+        let checked = if masked {
+            text.clone()
+        } else {
+            ours.join("\n")
+        };
+        assert!(!checked.contains(&key), "{checked}");
+    }
+}
+
+/// A key that was revoked before the upgrade is refused without locking
+/// anything.
+#[tokio::test]
+#[ignore = "needs the Firestore emulator"]
+async fn a_key_revoked_before_the_upgrade_starts_no_transaction() {
+    let repo = firestore().await;
+    let (id, key) = old_agent(&repo).await;
+    let mut agent = repo.get_agent(&id).await.expect("agent");
+    agent.status = ember_domain::AgentStatus::Revoked;
+    let mut stored = repo.secret_of(&id).await.expect("secret");
+    stored.revoked_at = Some(Utc::now());
+    repo.older_release_writes(agent, Some(stored)).await;
+
+    let (log, guard) = capture(false);
+    let outcome = repo.authenticate_agent_key(&key).await;
+    drop(guard);
+    assert_eq!(outcome, Err(crate::agent_keys::revoked_key()));
+    assert!(!log.text().contains("new transaction"), "a transaction");
+
+    // The line that the check looks for is logged when there is one.
+    let (_, fresh) = old_agent(&repo).await;
+    let (log, guard) = capture(false);
+    repo.authenticate_agent_key(&fresh).await.expect("accepted");
+    drop(guard);
+    assert!(log.text().contains("new transaction"));
+}
+
+#[tokio::test]
+#[ignore = "needs the Firestore emulator"]
+async fn an_unreadable_agent_keeps_the_mark_off_and_stops_no_other() {
+    let repo = firestore().await;
+    let (_, broken) = old_agent(&repo).await;
+    let others = [old_agent(&repo).await, old_agent(&repo).await];
+    spoil(&repo, COL_AGENT_KEYS, &broken).await;
+    repo.set_agent_keys_mark(Some(Utc::now()))
+        .await
+        .expect("mark");
+    let report = backfill_keys(&repo, false, Utc::now()).await.expect("run");
+    assert_eq!((report.created, report.failures), (2, 1));
+    assert!(!report.success());
+    assert!(!repo.agent_keys_complete().await.expect("mark"));
+    for (_, key) in &others {
+        assert_eq!(repo.key_state(key).await, Some(KeyState::Active));
+    }
 }

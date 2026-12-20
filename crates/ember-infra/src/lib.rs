@@ -9,6 +9,7 @@ pub mod backfill;
 pub mod config;
 pub mod firestore_repo;
 pub mod key_backfill;
+pub mod log_redact;
 pub mod memory_repo;
 pub mod projects;
 pub mod push;

@@ -268,3 +268,59 @@ async fn backfill_keys_of_an_existing_agent_lets_the_server_start() {
     let _ = server.wait();
     started.expect("the server listens");
 }
+
+/// One agent whose key document cannot be read: the command fails, the others
+/// get theirs, and the log names no hash.
+#[tokio::test]
+#[ignore = "needs the Firestore emulator"]
+async fn backfill_keys_with_an_unreadable_document_fails() {
+    let host = std::env::var("FIRESTORE_EMULATOR_HOST").expect("FIRESTORE_EMULATOR_HOST");
+    let database = std::env::var("EMBER_FIRESTORE_DATABASE").unwrap_or("(default)".into());
+    let nonce = std::time::UNIX_EPOCH.elapsed().expect("clock").as_nanos();
+    let project = format!("demo-bad-{}", nonce % 1_000_000_000_000);
+    let repo = FirestoreRepository::connect(project.clone(), &database, Some(&host))
+        .await
+        .expect("connect");
+    let now = "2026-12-01T00:00:00Z";
+    let (bad, good) = ("cd".repeat(32), "ef".repeat(32));
+    let mut documents = vec![("agent_keys", bad.clone(), json!({ "broken": true }))];
+    for (id, hash) in [("bad", &bad), ("good", &good)] {
+        documents.push((
+            "agents",
+            id.to_owned(),
+            json!({"id": id, "name": id, "slug": id, "status": "active",
+                   "key_prefix": "emb_", "created_at": now, "updated_at": now}),
+        ));
+        documents.push((
+            "agent_secrets",
+            id.to_owned(),
+            json!({"agent_id": id, "key_hash": hash, "key_prefix": "emb_", "created_at": now}),
+        ));
+    }
+    for (collection, id, document) in &documents {
+        repo.db()
+            .fluent()
+            .update()
+            .in_col(collection)
+            .document_id(id)
+            .object(document)
+            .execute::<Value>()
+            .await
+            .expect("seed");
+    }
+    let vars = [
+        ("EMBER_PROJECT_ID", project.as_str()),
+        ("FIRESTORE_EMULATOR_HOST", host.as_str()),
+        ("EMBER_FIRESTORE_DATABASE", database.as_str()),
+        ("RUST_LOG", "trace"),
+    ];
+    let done = hub(&["agents", "backfill-keys"], &vars);
+    assert_eq!(done.status.code(), Some(1));
+    let out = String::from_utf8_lossy(&done.stdout).into_owned() + &stderr(&done);
+    assert!(out.contains("key documents created: 1"), "{out}");
+    assert!(out.contains("agents that failed: 1"), "{out}");
+    assert!(
+        !out.contains(&bad) && !out.contains(&good),
+        "a hash in the output"
+    );
+}

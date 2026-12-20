@@ -291,6 +291,47 @@ pub(crate) async fn a_key_of_another_agent_cannot_be_taken(repo: &dyn Harness) {
     );
 }
 
+/// Only the present key makes a replacement a repeat.
+pub(crate) async fn an_earlier_key_of_the_agent_is_not_taken_again(repo: &dyn Harness) {
+    let (id, first) = old_agent(repo).await;
+    let second = rotate(repo, &id).await;
+    let repeated = repo
+        .rotate_agent_key(&id, secret(&id, &second))
+        .await
+        .expect("the same replacement again");
+    assert_eq!(repeated.key_version, Some(2));
+    let back = repo.rotate_agent_key(&id, secret(&id, &first)).await;
+    assert!(matches!(back, Err(DomainError::KeyInUse(_))), "{back:?}");
+    refused(repo, &first).await;
+    works(repo, &second, &id).await;
+
+    // An older release replaced the key, so its document still says `active`.
+    let (id, first) = old_agent(repo).await;
+    works(repo, &first, &id).await;
+    let second = older_rotates(repo, &id).await;
+    let back = repo.rotate_agent_key(&id, secret(&id, &first)).await;
+    assert!(matches!(back, Err(DomainError::KeyInUse(_))), "{back:?}");
+    refused(repo, &first).await;
+    works(repo, &second, &id).await;
+
+    // The same for a registered agent, by the version.
+    let id = Uuid::new_v4().simple().to_string();
+    let (earlier, present) = (hash(), hash());
+    let mut agent = profile(&id, "coder-2222");
+    agent.machine_id = Some("machine".into());
+    agent.key_version = Some(1);
+    repo.register(agent.clone(), &earlier).await;
+    agent.key_version = Some(2);
+    repo.register(agent, &present).await;
+    let back = repo.rotate_agent_key(&id, secret(&id, &earlier)).await;
+    assert!(matches!(back, Err(DomainError::KeyInUse(_))), "{back:?}");
+    let same = repo
+        .rotate_agent_key(&id, secret(&id, &present))
+        .await
+        .expect("the same replacement again");
+    assert_eq!(same.key_version, Some(2));
+}
+
 pub(crate) async fn the_creator_stays(repo: &dyn Harness) {
     let (id, key) = (new_id(), hash());
     let mut agent = profile(&id, "owned");
@@ -427,6 +468,7 @@ macro_rules! scenarios {
             after_a_rollback_the_old_key_is_refused
             one_slug_and_one_key_go_to_one_agent
             a_key_of_another_agent_cannot_be_taken
+            an_earlier_key_of_the_agent_is_not_taken_again
             the_creator_stays
             replacing_and_revoking_a_registered_agent_writes_no_secret
             the_backfill_sets_the_mark_only_when_nothing_is_left);
