@@ -1,3 +1,4 @@
+use ember_domain::Enrollment;
 use std::path::PathBuf;
 use std::sync::Arc;
 
@@ -21,6 +22,7 @@ const DEFAULT_PORT: u16 = 8080;
 /// Optional JSON file mounted at `EMBER_CONFIG_PATH` (e.g. `/etc/ember/config.json`).
 #[derive(Debug, Default, Deserialize)]
 struct FileConfigOverlay {
+    enrollment: Option<String>,
     #[serde(default)]
     project_id: Option<String>,
     #[serde(default)]
@@ -75,6 +77,8 @@ pub struct EmberRuntimeConfig {
     pub vapid_key: Option<String>,
     pub demo_users: Vec<DemoUser>,
     pub use_in_memory_repo: bool,
+    /// Whether machines can register agents. `off` unless configured.
+    pub enrollment: Enrollment,
 }
 
 /// Assembled infrastructure dependencies ready to inject into the HTTP API layer.
@@ -129,6 +133,19 @@ fn format_emulator_url(host: &str) -> String {
     } else {
         format!("http://{host}")
     }
+}
+
+/// With enrollment `on`, the server does not start while an existing agent may
+/// have no key document.
+async fn check_agent_keys(flag: Enrollment, repo: &dyn Repository) -> Result<(), DomainError> {
+    if flag == Enrollment::On && !repo.agent_keys_complete().await? {
+        return Err(DomainError::InvalidInput(
+            "EMBER_ENROLLMENT is `on`, but not every agent has a key document: \
+             run `ember-hub agents backfill-keys` first"
+                .into(),
+        ));
+    }
+    Ok(())
 }
 
 impl EmberRuntimeConfig {
@@ -225,6 +242,12 @@ impl EmberRuntimeConfig {
 
         let demo_users = overlay.demo_users.unwrap_or_default();
 
+        let enrollment = env_non_empty("EMBER_ENROLLMENT")
+            .or(overlay.enrollment)
+            .map(|flag| flag.parse())
+            .transpose()?
+            .unwrap_or_default();
+
         let explicit_in_memory = env_non_empty("EMBER_IN_MEMORY")
             .is_some_and(|v| matches!(v.to_ascii_lowercase().as_str(), "1" | "true" | "yes"));
         let explicit_firestore = env_non_empty("EMBER_USE_FIRESTORE")
@@ -257,6 +280,7 @@ impl EmberRuntimeConfig {
             vapid_key,
             demo_users,
             use_in_memory_repo,
+            enrollment,
         })
     }
 
@@ -336,6 +360,8 @@ impl EmberRuntimeConfig {
             )
         };
 
+        check_agent_keys(self.enrollment, repo.as_ref()).await?;
+
         let artifacts: Arc<dyn ArtifactStore> = match &self.artifact_bucket {
             Some(bucket) => {
                 info!(%bucket, "Using GcsArtifactStore");
@@ -408,6 +434,7 @@ mod tests {
             vapid_key: None,
             demo_users: Vec::new(),
             use_in_memory_repo: true,
+            enrollment: Enrollment::Off,
         };
 
         let client = cfg.client_config();
@@ -445,6 +472,7 @@ mod tests {
             vapid_key: None,
             demo_users: Vec::new(),
             use_in_memory_repo: true,
+            enrollment: Enrollment::Off,
         };
 
         let infra = cfg.build_infra().await.expect("build infra");
@@ -474,6 +502,7 @@ mod tests {
             vapid_key: None,
             demo_users: Vec::new(),
             use_in_memory_repo: true,
+            enrollment: Enrollment::Off,
         }
     }
 
@@ -667,5 +696,63 @@ mod tests {
         let mut cfg = in_memory_config("demo-ember", None);
         cfg.firestore_database = "named-db".into();
         assert_eq!(cfg.client_config().firestore_database, "named-db");
+    }
+}
+
+#[cfg(test)]
+mod enrollment_tests {
+    use super::*;
+    use crate::repo::Repository;
+
+    fn flag(pairs: &[(&str, &str)]) -> Result<Enrollment, DomainError> {
+        EmberRuntimeConfig::from_vars(|name| {
+            pairs
+                .iter()
+                .find(|(key, _)| *key == name)
+                .map(|(_, value)| (*value).to_owned())
+        })
+        .map(|config| config.enrollment)
+    }
+
+    #[test]
+    fn the_flag_is_off_unless_the_variable_or_the_file_says_otherwise() {
+        assert_eq!(flag(&[]).unwrap(), Enrollment::Off);
+        assert_eq!(flag(&[("EMBER_ENROLLMENT", " ")]).unwrap(), Enrollment::Off);
+        assert_eq!(
+            flag(&[("EMBER_ENROLLMENT", "paused")]).unwrap(),
+            Enrollment::Paused
+        );
+        let path = std::env::temp_dir().join(format!("ember-flag-{}.json", std::process::id()));
+        std::fs::write(&path, r#"{"enrollment":"on"}"#).unwrap();
+        let file = ("EMBER_CONFIG_PATH", path.to_str().unwrap());
+        assert_eq!(flag(&[file]).unwrap(), Enrollment::On);
+        assert_eq!(
+            flag(&[file, ("EMBER_ENROLLMENT", "off")]).unwrap(),
+            Enrollment::Off
+        );
+        std::fs::write(&path, r#"{"enrollment":"yes"}"#).unwrap();
+        for bad in [flag(&[file]), flag(&[("EMBER_ENROLLMENT", "enabled")])] {
+            let message = bad.unwrap_err().to_string();
+            assert!(message.contains("EMBER_ENROLLMENT"), "{message}");
+        }
+        std::fs::remove_file(&path).unwrap();
+    }
+
+    #[tokio::test]
+    async fn on_needs_the_mark_and_paused_does_not() {
+        let repo = InMemoryRepository::new();
+        repo.set_agent_keys_mark(None).await.unwrap();
+        for enrollment in [Enrollment::Off, Enrollment::Paused] {
+            check_agent_keys(enrollment, &repo).await.unwrap();
+        }
+        let message = check_agent_keys(Enrollment::On, &repo)
+            .await
+            .unwrap_err()
+            .to_string();
+        assert!(message.contains("backfill-keys"), "{message}");
+        repo.set_agent_keys_mark(Some(chrono::Utc::now()))
+            .await
+            .unwrap();
+        check_agent_keys(Enrollment::On, &repo).await.unwrap();
     }
 }

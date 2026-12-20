@@ -566,6 +566,7 @@ echo "PASS [Memories]: access rules on Firestore"
   --locked -- --ignored)
 (cd "${ROOT_DIR}" && cargo test -p ember-infra --lib backfill_write --locked -- --ignored)
 (cd "${ROOT_DIR}" && cargo test -p ember-infra --lib run_write --locked -- --ignored)
+(cd "${ROOT_DIR}" && cargo test -p ember-infra --lib agent_key --locked -- --ignored)
 (cd "${ROOT_DIR}" && cargo test -p ember-hub --test backfill_command --locked -- --ignored)
 echo "PASS [Database]: subcollections and collection group queries use the configured database"
 echo "PASS [Projects]: every write keeps project_id on Firestore"

@@ -31,3 +31,14 @@ fn run_records_are_for_the_server_only() {
         ["allow read, write: if false;"]
     );
 }
+
+#[test]
+fn key_documents_slugs_and_server_marks_are_for_the_server_only() {
+    for path in [
+        "agent_keys/{keyHash}",
+        "agent_slugs/{slug}",
+        "system/{document}",
+    ] {
+        assert_eq!(rules_of(path), ["allow read, write: if false;"], "{path}");
+    }
+}

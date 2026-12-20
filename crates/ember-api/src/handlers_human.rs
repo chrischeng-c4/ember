@@ -10,8 +10,8 @@ use ember_domain::{
     CreateTaskRequest, CreateThreadRequest, DEFAULT_PROJECT_ID, DecideApprovalRequest,
     DeviceRegistration, DomainError, MeResponse, Message, MessageRole, PostMessageRequest,
     RESERVED_AGENT_SLUGS, RegisterDeviceRequest, RotateKeyResponse, Task, TaskStatus, Thread,
-    ThreadStatus, UpdateThreadRequest, clamp_max_steps, device_id_for_token, generate_api_key,
-    slugify_agent_name, truncate_fcm_text,
+    ThreadStatus, UpdateThreadRequest, clamp_max_steps, clean_name, device_id_for_token,
+    generate_api_key, person_agent_slug, truncate_fcm_text,
 };
 use serde::Deserialize;
 use serde_json::{Value, json};
@@ -61,21 +61,13 @@ pub async fn list_agents(
 }
 
 pub async fn create_agent(
-    _user: HumanUser,
+    user: HumanUser,
     State(state): State<Arc<AppState>>,
     Json(req): Json<CreateAgentRequest>,
 ) -> Result<(StatusCode, Json<CreateAgentResponse>), ApiError> {
-    let name = req.name.trim();
-    if name.is_empty() {
-        return Err(DomainError::InvalidInput("agent name must not be empty".into()).into());
-    }
-    let slug = slugify_agent_name(name);
-    if slug.is_empty() {
-        return Err(DomainError::InvalidInput(
-            "agent name must contain at least one alphanumeric character".into(),
-        )
-        .into());
-    }
+    let name = clean_name(&req.name)?;
+    let id = Uuid::new_v4().to_string();
+    let slug = person_agent_slug(&name, &id);
     if RESERVED_AGENT_SLUGS.contains(&slug.as_str()) {
         return Err(DomainError::InvalidInput(
             "This name is reserved. Choose another name.".into(),
@@ -85,12 +77,11 @@ pub async fn create_agent(
 
     let (raw_key, key_prefix, key_hash) = generate_api_key();
     let now = Utc::now();
-    let id = Uuid::new_v4().to_string();
 
     let profile = AgentProfile {
         id: id.clone(),
         project_id: DEFAULT_PROJECT_ID.to_owned(),
-        name: name.to_owned(),
+        name,
         slug,
         description: req.description,
         capabilities: req.capabilities,
@@ -102,6 +93,8 @@ pub async fn create_agent(
         revoked_at: None,
         mentions_read_at: None,
         machine_id: None,
+        created_by: Some(user.uid().to_owned()),
+        key_version: None,
     };
     let secret = AgentSecret {
         agent_id: id,

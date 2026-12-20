@@ -188,6 +188,7 @@ impl Fixture {
             vapid_key: None,
             demo_users: Vec::new(),
             use_in_memory_repo: true,
+            enrollment: Default::default(),
         };
         let notifier = Arc::new(RecordingNotifier::new());
         let client_config = config.client_config();
@@ -257,6 +258,8 @@ impl Fixture {
             revoked_at: None,
             mentions_read_at: None,
             machine_id: None,
+            created_by: None,
+            key_version: None,
         };
         let secret = AgentSecret {
             agent_id: agent_id.clone(),

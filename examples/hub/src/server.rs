@@ -5,6 +5,7 @@ use std::sync::Arc;
 
 use ember_api::AppState;
 use ember_infra::EmberRuntimeConfig;
+use ember_infra::log_redact::RedactHashes;
 use serde_json::json;
 use tokio::net::TcpListener;
 use tracing::{info, warn};
@@ -91,7 +92,10 @@ pub fn web_app() -> weave::App {
 fn init_tracing() {
     let filter = tracing_subscriber::EnvFilter::try_from_default_env()
         .unwrap_or_else(|_| tracing_subscriber::EnvFilter::new("info,ember=debug"));
-    let _ = tracing_subscriber::fmt().with_env_filter(filter).try_init();
+    let _ = tracing_subscriber::fmt()
+        .with_env_filter(filter)
+        .with_writer(|| RedactHashes(std::io::stdout()))
+        .try_init();
 }
 
 async fn seed_emulator_demo_users(host: &str, project_id: &str) {

@@ -59,6 +59,8 @@ Set `EMBER_ALLOWED_UIDS` (comma-separated) or `allowed_uids` in the config file 
 
 Set `EMBER_FIRESTORE_DATABASE`, or `firestore_database` in the config file, to use a Firestore database other than `(default)`. The variable wins over the file, and a blank value counts as not set. The server and the browser then use only that database. The server does not start when the ID is not `(default)` and breaks the [Firestore database ID rules](https://firebase.google.com/docs/firestore/manage-databases#database_id). Create the database first, and deploy `examples/hub/firestore.rules` and `firestore.indexes.json` to it: Firestore keeps rules and indexes per database, so the `firestore` entry of the deployment's `firebase.json` must name it (`"database": "named-db"`). The emulator applies the rules of `firebase.json` to every database and does not check indexes, so test those on a real project.
 
+`EMBER_ENROLLMENT`, or `enrollment` in the config file, is `off` (default), `paused` or `on`. With `on` the server does not start until `ember-hub agents backfill-keys` has succeeded. Run that command after each upgrade to this version, as soon as all old instances have stopped, and again before you turn enrollment on. No machine can register yet. See [Agent enrollment](docs/design/agent-enrollment.md), sections 5.2 and 14.4.
+
 `ember-hub projects backfill` adds the project to what was stored before projects, and `ember-hub projects backfill --check` verifies it. It runs as a one-time job with the settings of the server. See [Projects](docs/design/projects.md), sections 8.2 and 8.6.
 
 When `EMBER_CONFIG_PATH` is set, the file must exist and be valid JSON, or the server does not start.

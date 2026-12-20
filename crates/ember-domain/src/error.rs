@@ -27,6 +27,10 @@ pub enum DomainError {
     #[error("conflict: {0}")]
     AgentNotInProject(String),
 
+    /// The key hash belongs to another agent.
+    #[error("conflict: {0}")]
+    KeyInUse(String),
+
     #[error("max steps exceeded: current {current} reached max {max}")]
     MaxStepsExceeded { current: u32, max: u32 },
 
@@ -57,7 +61,10 @@ impl DomainError {
             Self::Unauthorized(_) => 401,
             Self::Forbidden(_) | Self::NotAllowlisted(_) => 403,
             Self::InvalidInput(_) => 400,
-            Self::Conflict(_) | Self::AgentNotInProject(_) | Self::MaxStepsExceeded { .. } => 409,
+            Self::Conflict(_)
+            | Self::AgentNotInProject(_)
+            | Self::KeyInUse(_)
+            | Self::MaxStepsExceeded { .. } => 409,
             Self::PayloadTooLarge(_) => 413,
             Self::Busy(_) => 503,
             Self::Internal(_) => 500,
@@ -74,6 +81,7 @@ impl DomainError {
             Self::InvalidInput(_) => "INVALID_INPUT",
             Self::Conflict(_) => "CONFLICT",
             Self::AgentNotInProject(_) => "AGENT_NOT_IN_PROJECT",
+            Self::KeyInUse(_) => "KEY_IN_USE",
             Self::MaxStepsExceeded { .. } => "MAX_STEPS_EXCEEDED",
             Self::PayloadTooLarge(_) => "PAYLOAD_TOO_LARGE",
             Self::Busy(_) => "BUSY",
