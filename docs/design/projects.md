@@ -466,7 +466,7 @@ Rules for this:
 
 **No task can slip through.** Every transaction that leaves a task in `queued`, `running` or `waiting_approval` (and `needs_human` later) reads the project in the same transaction and refuses if it is archived. These are: create, also by `dispatch_task`; claim; checkpoint; ask for approval; approve; and later renew, release, retry, handoff and tasks from mentions. If it was first, the archive waits for it or comes after it, and the search finds the task. If the archive was first, it is refused. So an approval cannot move a task from "waiting" to "queued" between two searches and leave it there for the next unarchive.
 
-**Running work is lost, and the confirmation says so.** The result that an agent has not sent yet cannot be saved. The dialog shows the number of open tasks and the sentence "Running work stops. Results that were not sent yet are not saved." A task cancelled this way stores `cancel_reason: "project_archived"`, and its card shows "Cancelled because the project was archived".
+**Running work is lost, and the confirmation says so.** The result that an agent has not sent yet cannot be saved. The dialog shows the number of open tasks and the sentence "Running work stops. Results that were not sent yet are not saved." A task cancelled this way stores `cancel_reason: "project_archived"`, and its card shows "Cancelled because the project was archived". A task that was running is also marked `cancelled_while_running`, and its card says that the work may have continued ([connector protocol](agent-connector-protocol.md) section 7.11, a proposal that waits for the owner).
 
 **The agent always gets `409 PROJECT_ARCHIVED`**, also when its task is cancelled already, its lease has ended or the step limit is reached. The project check comes before those (section 4.1). So the agent does not take it for a lost lease and try again. Complete and fail therefore also read the project in their transaction.
 
@@ -480,7 +480,7 @@ Rules for this:
 | People approve | `409 PROJECT_ARCHIVED`, because the task would become open again |
 | Agent `GET /agent/me`, own and shared memories, files | Yes |
 | Agent poll | Empty, with `project.status: "archived"`. The client asks once every 15 minutes, so that an unarchive reaches it soon. A client that polls less often for another reason keeps that. |
-| Any other agent write, also on a running or cancelled task | `409 PROJECT_ARCHIVED`. The client stops the work. |
+| Any other agent write, also on a running or cancelled task | `409 PROJECT_ARCHIVED`. The client stops the work, as in [connector protocol](agent-connector-protocol.md) section 7.4. |
 | A new agent, a resume from dormant, or a repeated registration of a dormant agent | `409 PROJECT_ARCHIVED` |
 | Agent keys | Stay valid. They work again after unarchive. |
 | Notifications | None |

@@ -93,6 +93,9 @@
    - 次數和步數一律歸零。還沒選 agent 時：`What the next run starts with depends on the agent you choose.`
 
 每個 agent 選項在選之前就寫明 `continues from the saved progress` 或 `starts from the beginning`。
+- 選同一個 agent 且任務跑過時：`If it is still busy with earlier work, this task starts after that stops.` 伺服器無法確定舊的 session 是否停了，所以一律顯示。
+- 選不同擁有者的 agent 且任務有討論串時（C4 起，agent 能讀討論串後才顯示）：`<agent> can still read this thread, including the earlier agent’s messages.`
+
 3. 外部影響的提醒：寄送、發布、部署、付款這類步驟可能再做一次。從未開始的任務（伺服器回 `started: false`）改成說明不會重複任何事。
 4. `Who should do it`：同一個專案的 agent。
 
