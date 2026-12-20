@@ -333,6 +333,7 @@ mod tests {
 
         let profile = AgentProfile {
             id: "agent-1".into(),
+            project_id: "default".into(),
             name: "Worker".into(),
             slug: "worker".into(),
             description: String::new(),

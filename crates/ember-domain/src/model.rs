@@ -485,6 +485,7 @@ mod tests {
         let now = Utc::now();
         let profile = AgentProfile {
             id: "agent-1".into(),
+            project_id: "default".into(),
             name: "Research Bot".into(),
             slug: "research-bot".into(),
             description: "Finds papers".into(),

@@ -947,7 +947,13 @@ async fn artifact_download_filenames_are_escaped() {
     // Quotes, backslashes and newlines can only be stored below the HTTP layer.
     let store = LocalArtifactStore::new(&h.data_dir);
     let meta = store
-        .put("a\"b\\c\r\nd;e.txt", "text/html\r\nx: y", b"x", "test")
+        .put(
+            "a\"b\\c\r\nd;e.txt",
+            "text/html\r\nx: y",
+            b"x",
+            "test",
+            "default",
+        )
         .await
         .expect("put artifact");
     assert_eq!(
@@ -956,7 +962,7 @@ async fn artifact_download_filenames_are_escaped() {
     );
 
     let meta = store
-        .put("\r\n", "text/plain", b"y", "test")
+        .put("\r\n", "text/plain", b"y", "test", "default")
         .await
         .expect("put artifact");
     assert_eq!(
@@ -1432,6 +1438,7 @@ fn stored_agent(id: &str, revoked: bool) -> (AgentProfile, AgentSecret) {
     let revoked_at = revoked.then_some(now);
     let profile = AgentProfile {
         id: id.to_owned(),
+        project_id: "default".to_owned(),
         name: id.to_owned(),
         slug: id.to_owned(),
         description: String::new(),
@@ -1728,9 +1735,10 @@ impl ArtifactStore for CountingStore {
         content_type: &str,
         bytes: &[u8],
         created_by: &str,
+        project_id: &str,
     ) -> Result<ArtifactMeta, DomainError> {
         self.inner
-            .put(filename, content_type, bytes, created_by)
+            .put(filename, content_type, bytes, created_by, project_id)
             .await
     }
 
@@ -1776,3 +1784,249 @@ async fn agent_attachments_are_limited_and_read_once() {
     assert_eq!(parse_json::<Message>(&body).attachments.len(), 20);
     assert_eq!(store.reads.load(Ordering::SeqCst), 1);
 }
+
+// -----------------------------------------------------------------------------
+// Projects (P1). See `docs/design/projects.md`, section 3.1.
+// -----------------------------------------------------------------------------
+
+/// A project other than General. No endpoint creates one yet, so the tests
+/// store its thread and agent directly.
+const OTHER: &str = "p-atlas";
+
+/// Reads what was stored: the raw document on Firestore, else the record.
+struct Stored {
+    repo: Arc<dyn Repository>,
+    firestore: Option<FirestoreRepository>,
+}
+
+impl Stored {
+    async fn project(&self, collection: &str, id: &str) -> String {
+        if let Some(firestore) = &self.firestore {
+            let doc = firestore
+                .db()
+                .fluent()
+                .select()
+                .by_id_in(collection)
+                .obj::<Value>()
+                .one(id)
+                .await
+                .expect("read")
+                .expect("document");
+            return doc["project_id"].as_str().expect("a project").to_owned();
+        }
+        match collection {
+            "agents" => self.repo.get_agent(id).await.expect("agent").project_id,
+            "threads" => self.repo.get_thread(id).await.expect("thread").project_id,
+            "tasks" => self.repo.get_task(id).await.expect("task").project_id,
+            "memories" => {
+                let all = self
+                    .repo
+                    .query_memories(&ember_domain::MemoryActor::Human, &Default::default())
+                    .await
+                    .expect("memories");
+                all.into_iter()
+                    .find(|m| m.id == id)
+                    .expect("memory")
+                    .project_id
+            }
+            other => panic!("unknown collection {other}"),
+        }
+    }
+}
+
+/// The project in the stored metadata of a file.
+fn file_project(h: &TestHarness, id: &str) -> String {
+    let path = h.data_dir.join("artifacts").join(format!("{id}.json"));
+    let meta: Value = parse_json(&std::fs::read(path).expect("metadata"));
+    meta["project_id"].as_str().expect("a project").to_owned()
+}
+
+async fn other_agent(repo: &Arc<dyn Repository>) -> CreateAgentResponse {
+    let (api_key, key_prefix, key_hash) = ember_domain::generate_api_key();
+    let (mut profile, mut secret) = stored_agent("atlas-bot", false);
+    profile.project_id = OTHER.to_owned();
+    profile.key_prefix.clone_from(&key_prefix);
+    secret.key_hash = key_hash;
+    secret.key_prefix = key_prefix;
+    let agent = repo.create_agent(profile, secret).await.expect("agent");
+    CreateAgentResponse { agent, api_key }
+}
+
+async fn other_thread(repo: &Arc<dyn Repository>) -> String {
+    let now = Utc::now();
+    let thread = Thread {
+        id: Uuid::new_v4().to_string(),
+        project_id: OTHER.to_owned(),
+        title: "Atlas".to_owned(),
+        participants: vec!["demo-user-a".to_owned()],
+        active_agent_id: None,
+        status: ember_domain::ThreadStatus::Open,
+        last_message_at: None,
+        last_message_preview: None,
+        unread_by: BTreeMap::new(),
+        created_by: "demo-user-a".to_owned(),
+        created_at: now,
+        updated_at: now,
+    };
+    repo.create_thread(thread).await.expect("thread").id
+}
+
+async fn created(h: &TestHarness, bearer: &str, uri: &str, body: Value) -> Value {
+    let (status, reply) = send_json(&h.app, Method::POST, uri, Some(bearer), Some(body)).await;
+    assert_eq!(
+        status,
+        StatusCode::CREATED,
+        "{uri}: {}",
+        String::from_utf8_lossy(&reply)
+    );
+    parse_json(&reply)
+}
+
+fn id_of(value: &Value) -> &str {
+    value["id"].as_str().expect("id")
+}
+
+/// New agents, threads, tasks and memories name their project.
+async fn every_way_to_create_stores_the_project(h: TestHarness, stored: Stored) {
+    let human = h.allowed_token.clone();
+    let general = new_agent(&h, "General Bot").await;
+    assert_eq!(stored.project("agents", &general.agent.id).await, "default");
+    let atlas = other_agent(&stored.repo).await;
+
+    let thread = created(&h, &human, "/api/v1/threads", json!({"title": "New"})).await;
+    assert_eq!(thread["project_id"], "default");
+    assert_eq!(stored.project("threads", id_of(&thread)).await, "default");
+
+    // A task takes the project of its thread, whatever the client sends.
+    let atlas_thread = other_thread(&stored.repo).await;
+    for (thread_id, project) in [(id_of(&thread), "default"), (&atlas_thread, OTHER)] {
+        let body = json!({"thread_id": thread_id, "title": "Direct", "project_id": "x"});
+        let task = created(&h, &human, "/api/v1/tasks", body).await;
+        assert_eq!(stored.project("tasks", id_of(&task)).await, project);
+
+        let uri = format!("/api/v1/threads/{thread_id}/messages");
+        let body = json!({"content": "go", "dispatch_task": {}});
+        let message = created(&h, &human, &uri, body).await;
+        let task_id = message["task_id"].as_str().expect("task");
+        assert_eq!(stored.project("tasks", task_id).await, project);
+    }
+
+    let shared = |title: &str| json!({"scope": "shared", "title": title, "summary": "s"});
+    let scoped = |agent: &CreateAgentResponse| json!({"scope": own_scope(agent), "title": "own", "summary": "s"});
+    for (bearer, body, project) in [
+        (&human, shared("by a person"), "default"),
+        (&human, scoped(&atlas), OTHER),
+        (&general.api_key, shared("by general"), "default"),
+        (&atlas.api_key, shared("by atlas"), OTHER),
+        (&atlas.api_key, scoped(&atlas), OTHER),
+    ] {
+        let memory = created(&h, bearer, "/api/v1/memories", body.clone()).await;
+        assert_eq!(
+            stored.project("memories", id_of(&memory)).await,
+            project,
+            "{body}"
+        );
+
+        // A change by a person keeps the project.
+        let mut change = body;
+        change["id"] = json!(id_of(&memory));
+        created(&h, &human, "/api/v1/memories", change).await;
+        assert_eq!(stored.project("memories", id_of(&memory)).await, project);
+    }
+}
+
+/// New files name their project, also those made from long messages.
+async fn every_new_file_stores_its_project(h: TestHarness, stored: Stored) {
+    let human = h.allowed_token.clone();
+    let general = new_agent(&h, "General Bot").await;
+    let atlas = other_agent(&stored.repo).await;
+    let atlas_thread = other_thread(&stored.repo).await;
+
+    for (bearer, project) in [
+        (&human, "default"),
+        (&general.api_key, "default"),
+        (&atlas.api_key, OTHER),
+    ] {
+        let meta = created(&h, bearer, "/api/v1/artifacts", json!({})).await;
+        assert_eq!(meta["project_id"], project);
+        assert_eq!(file_project(&h, id_of(&meta)), project);
+    }
+
+    let long = "x".repeat(INLINE_CONTENT_LIMIT_BYTES + 1);
+    let stored_file = |message: &Value| {
+        let file = &message["attachments"][0]["artifact_id"];
+        file_project(&h, file.as_str().expect("an offloaded file"))
+    };
+
+    // The thread decides: the person has no project, the agent is in General.
+    for (bearer, uri) in [
+        (&human, format!("/api/v1/threads/{atlas_thread}/messages")),
+        (
+            &general.api_key,
+            format!("/api/v1/agent/threads/{atlas_thread}/messages"),
+        ),
+    ] {
+        let message = created(&h, bearer, &uri, json!({"content": long})).await;
+        assert_eq!(stored_file(&message), OTHER, "{uri}");
+    }
+
+    let body = json!({"thread_id": atlas_thread, "title": "Report"});
+    let task = created(&h, &human, "/api/v1/tasks", body).await;
+    let task_id = id_of(&task);
+    let uri = format!("/api/v1/agent/tasks/{task_id}/claim");
+    let (status, _) = send_json(&h.app, Method::POST, &uri, Some(&general.api_key), None).await;
+    assert_eq!(status, StatusCode::OK);
+    let uri = format!("/api/v1/agent/tasks/{task_id}/complete?post_to_thread=true");
+    let body = json!({"result_summary": long});
+    let (status, _) = send_json(
+        &h.app,
+        Method::POST,
+        &uri,
+        Some(&general.api_key),
+        Some(body),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    let uri = format!("/api/v1/threads/{atlas_thread}/messages");
+    let (_, reply) = send_json(&h.app, Method::GET, &uri, Some(&human), None).await;
+    let messages: Vec<Value> = parse_json(&reply);
+    let posted = messages
+        .iter()
+        .find(|m| m["task_id"] == task_id)
+        .expect("the posted result");
+    assert_eq!(stored_file(posted), OTHER);
+}
+
+macro_rules! projects_on_both_repositories {
+    ($($scenario:ident),+ $(,)?) => {
+        mod projects_in_memory {
+            $(
+                #[tokio::test(flavor = "multi_thread")]
+                async fn $scenario() {
+                    let (h, repo) = super::memory_backed().await;
+                    let stored = super::Stored { repo, firestore: None };
+                    super::$scenario(h, stored).await;
+                }
+            )+
+        }
+        mod projects_on_firestore {
+            $(
+                #[tokio::test(flavor = "multi_thread")]
+                #[ignore = "needs the Firestore emulator"]
+                async fn $scenario() {
+                    let (h, firestore) = super::firestore_harness().await;
+                    let stored = super::Stored {
+                        repo: std::sync::Arc::new(firestore.clone()),
+                        firestore: Some(firestore),
+                    };
+                    super::$scenario(h, stored).await;
+                }
+            )+
+        }
+    };
+}
+
+projects_on_both_repositories!(
+    every_way_to_create_stores_the_project,
+    every_new_file_stores_its_project,
+);

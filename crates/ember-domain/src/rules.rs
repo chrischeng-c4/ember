@@ -290,6 +290,7 @@ mod tests {
         let now = Utc::now();
         Task {
             id: "task-1".into(),
+            project_id: "default".into(),
             thread_id: "thread-1".into(),
             title: "Run tests".into(),
             description: String::new(),

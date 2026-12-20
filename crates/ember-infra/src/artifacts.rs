@@ -369,9 +369,21 @@ mod tests {
         let store = LocalArtifactStore::new(&dir);
 
         let meta = store
-            .put("report.txt", "text/plain", b"hello ember", "uid-1")
+            .put(
+                "report.txt",
+                "text/plain",
+                b"hello ember",
+                "uid-1",
+                "p-atlas",
+            )
             .await
             .expect("put artifact");
+        assert_eq!(meta.project_id, "p-atlas");
+        let stored = fs::read(store.meta_path(&meta.id))
+            .await
+            .expect("meta file");
+        let stored: serde_json::Value = serde_json::from_slice(&stored).expect("json");
+        assert_eq!(stored["project_id"], "p-atlas");
         assert_eq!(meta.filename, "report.txt");
         assert_eq!(meta.size_bytes, 11);
         assert!(meta.gcs_uri.is_none());
@@ -392,5 +404,53 @@ mod tests {
         ));
 
         let _ = fs::remove_dir_all(&dir).await;
+    }
+
+    #[tokio::test]
+    async fn local_metadata_without_a_project_reads_as_default() {
+        let dir = std::env::temp_dir().join(format!("ember-artifacts-test-{}", Uuid::new_v4()));
+        let store = LocalArtifactStore::new(&dir);
+        fs::create_dir_all(&store.root).await.expect("dir");
+        let old = r#"{"id":"old","filename":"f","content_type":"t","size_bytes":1,
+            "created_by":"u","created_at":"2026-01-02T03:04:05Z"}"#;
+        fs::write(store.meta_path("old"), old).await.expect("write");
+
+        assert_eq!(store.meta("old").await.expect("meta").project_id, "default");
+        let _ = fs::remove_dir_all(&dir).await;
+    }
+
+    #[tokio::test]
+    async fn gcs_metadata_names_the_project() {
+        let uploads = Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
+        let seen = Arc::clone(&uploads);
+        let app = axum::Router::new().fallback(move |body: String| {
+            let seen = Arc::clone(&seen);
+            async move {
+                seen.lock().unwrap().push(body);
+                "{}"
+            }
+        });
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind");
+        let address = listener.local_addr().expect("address");
+        let server = tokio::spawn(async move { axum::serve(listener, app).await });
+
+        let mut store = GcsArtifactStore::new("bucket");
+        store.api_base = format!("http://{address}");
+        *store.token_cache.write().await = Some(CachedAccessToken {
+            token: "test".into(),
+            expires_at: Instant::now() + Duration::from_secs(600),
+        });
+        let meta = store
+            .put("f.txt", "text/plain", b"bytes", "uid-1", "p-atlas")
+            .await
+            .expect("put");
+        server.abort();
+
+        assert_eq!(meta.project_id, "p-atlas");
+        let uploads = uploads.lock().unwrap();
+        let stored: serde_json::Value = serde_json::from_str(&uploads[1]).expect("metadata");
+        assert_eq!(stored["project_id"], "p-atlas");
     }
 }
