@@ -25,7 +25,7 @@ use tokio::sync::{Mutex, MutexGuard};
 
 use ember_domain::{
     DEFAULT_PROJECT_ID, NewProject, Project, ProjectCounter, can_be_document_id, ensure_assignable,
-    same_project,
+    ensure_project_open, same_project,
 };
 use ember_domain::{PollState, may_take, run_of};
 
@@ -66,6 +66,12 @@ pub struct FirestoreRepository {
     db: FirestoreDb,
     /// See [`Self::thread_turn`].
     thread_turns: Arc<[Mutex<()>]>,
+    /// See [`Self::pause_next`].
+    #[cfg(test)]
+    held: Arc<std::sync::Mutex<Option<crate::memory_repo::Gate>>>,
+    /// For tests: a request is about to wait for its turn.
+    #[cfg(test)]
+    queued: Arc<tokio::sync::Notify>,
 }
 
 /// How many threads of one server can be written at the same time, at most.
@@ -210,6 +216,10 @@ impl FirestoreRepository {
         Self {
             db,
             thread_turns: new_thread_turns(),
+            #[cfg(test)]
+            held: Arc::default(),
+            #[cfg(test)]
+            queued: Arc::default(),
         }
     }
 
@@ -221,7 +231,27 @@ impl FirestoreRepository {
         let mut hasher = DefaultHasher::new();
         thread_id.hash(&mut hasher);
         let turn = hasher.finish() % self.thread_turns.len() as u64;
+        #[cfg(test)]
+        self.queued.notify_one();
         self.thread_turns[turn as usize].lock().await
+    }
+
+    /// For tests: the next transaction that gets to a point where it can be
+    /// held waits there: after it has read the status of a project, or, for the
+    /// first request of a key, before it writes.
+    #[cfg(test)]
+    fn pause_next(&self) -> crate::memory_repo::Gate {
+        let gate = crate::memory_repo::Gate::default();
+        *self.held.lock().expect("gate") = Some(gate.clone());
+        gate
+    }
+
+    #[cfg(test)]
+    async fn hold_if_asked(&self) {
+        let gate = self.held.lock().expect("gate").take();
+        if let Some(gate) = gate {
+            gate.hold().await;
+        }
     }
 
     /// Returns a reference to the underlying [`FirestoreDb`].
@@ -256,7 +286,15 @@ impl FirestoreRepository {
             checked(read_in(&self.db, COL_TASKS, task_id).await?)?;
         }
         let (tx, tx_db) = self.begin_tx().await?;
-        match read_in(&tx_db, COL_TASKS, task_id).await.and_then(checked) {
+        let read = async {
+            let task = checked(read_in(&tx_db, COL_TASKS, task_id).await?)?;
+            if let Some(agent) = agent {
+                self.ensure_open_in(&tx_db, agent.project_id).await?;
+            }
+            Ok::<_, DomainError>(task)
+        }
+        .await;
+        match read {
             Ok(task) => Ok((tx, tx_db, task)),
             Err(err) => {
                 let _ = tx.rollback().await;
@@ -303,25 +341,24 @@ impl FirestoreRepository {
         entry: MemoryEntry,
     ) -> Result<Result<MemoryEntry, DomainError>, DomainError> {
         let (mut tx, existing) = self.begin_memory_tx(&entry.id).await?;
-        let entry = match authorize_memory_put(actor, existing.as_ref(), entry) {
-            Ok(entry) => entry,
-            Err(denied) => {
-                let _ = tx.rollback().await;
-                return Ok(Err(denied));
-            }
-        };
-
-        self.db
-            .fluent()
-            .update()
-            .in_col(COL_MEMORIES)
-            .precondition(FirestoreWritePrecondition::Exists(existing.is_some()))
-            .document_id(&entry.id)
-            .object(&entry)
-            .add_to_transaction(&mut tx)
-            .map_err(map_fs_err)?;
-        tx.commit().await.map_err(map_fs_err)?;
-        Ok(Ok(entry))
+        let staged = async {
+            let entry = match authorize_memory_put(actor, existing.as_ref(), entry) {
+                Ok(entry) => entry,
+                Err(denied) => return Ok(End::Rollback(Err(denied))),
+            };
+            self.db
+                .fluent()
+                .update()
+                .in_col(COL_MEMORIES)
+                .precondition(FirestoreWritePrecondition::Exists(existing.is_some()))
+                .document_id(&entry.id)
+                .object(&entry)
+                .add_to_transaction(&mut tx)
+                .map_err(map_fs_err)?;
+            Ok(End::Commit(Ok(entry)))
+        }
+        .await;
+        end_tx(tx, staged).await
     }
 
     async fn try_delete_memory(
@@ -330,23 +367,24 @@ impl FirestoreRepository {
         memory_id: &str,
     ) -> Result<Result<(), DomainError>, DomainError> {
         let (mut tx, existing) = self.begin_memory_tx(memory_id).await?;
-        let allowed = existing
-            .ok_or_else(|| DomainError::NotFound(format!("memory {memory_id}")))
-            .and_then(|existing| authorize_memory_delete(actor, &existing));
-        if let Err(denied) = allowed {
-            let _ = tx.rollback().await;
-            return Ok(Err(denied));
+        let staged = async {
+            let allowed = existing
+                .ok_or_else(|| DomainError::NotFound(format!("memory {memory_id}")))
+                .and_then(|existing| authorize_memory_delete(actor, &existing));
+            if let Err(denied) = allowed {
+                return Ok(End::Rollback(Err(denied)));
+            }
+            self.db
+                .fluent()
+                .delete()
+                .from(COL_MEMORIES)
+                .document_id(memory_id)
+                .add_to_transaction(&mut tx)
+                .map_err(map_fs_err)?;
+            Ok(End::Commit(Ok(())))
         }
-
-        self.db
-            .fluent()
-            .delete()
-            .from(COL_MEMORIES)
-            .document_id(memory_id)
-            .add_to_transaction(&mut tx)
-            .map_err(map_fs_err)?;
-        tx.commit().await.map_err(map_fs_err)?;
-        Ok(Ok(()))
+        .await;
+        end_tx(tx, staged).await
     }
 
     fn user_parent(&self, uid: &str) -> Result<String, DomainError> {
@@ -657,6 +695,7 @@ impl FirestoreRepository {
         if let Some(thread) = read_in::<Thread>(tx_db, COL_THREADS, &task.thread_id).await? {
             task.project_id = thread.project_id;
         }
+        self.ensure_open_in(tx_db, &task.project_id).await?;
         // An attempt whose answer was lost may have stored the task already.
         let mut found = read_in::<Task>(tx_db, COL_TASKS, &task.id).await?;
         if found.is_none()
@@ -709,24 +748,24 @@ impl FirestoreRepository {
     ) -> Result<Result<MemoryEntry, DomainError>, DomainError> {
         let id = entry.id.clone();
         let (mut tx, existing) = self.begin_memory_tx(&id).await?;
-        let entry = match authorize_memory_update(actor, &id, existing.as_ref(), entry) {
-            Ok(entry) => entry,
-            Err(denied) => {
-                let _ = tx.rollback().await;
-                return Ok(Err(denied));
-            }
-        };
-        self.db
-            .fluent()
-            .update()
-            .in_col(COL_MEMORIES)
-            .precondition(FirestoreWritePrecondition::Exists(true))
-            .document_id(&id)
-            .object(&entry)
-            .add_to_transaction(&mut tx)
-            .map_err(map_fs_err)?;
-        tx.commit().await.map_err(map_fs_err)?;
-        Ok(Ok(entry))
+        let staged = async {
+            let entry = match authorize_memory_update(actor, &id, existing.as_ref(), entry) {
+                Ok(entry) => entry,
+                Err(denied) => return Ok(End::Rollback(Err(denied))),
+            };
+            self.db
+                .fluent()
+                .update()
+                .in_col(COL_MEMORIES)
+                .precondition(FirestoreWritePrecondition::Exists(true))
+                .document_id(&id)
+                .object(&entry)
+                .add_to_transaction(&mut tx)
+                .map_err(map_fs_err)?;
+            Ok(End::Commit(Ok(entry)))
+        }
+        .await;
+        end_tx(tx, staged).await
     }
 
     /// One attempt of `append_message`: one commit of the message and of the
@@ -779,27 +818,30 @@ impl FirestoreRepository {
 
         let unchanged = unchanged_since(head.stored_at)?;
         let mut tx = self.db.begin_transaction().await.map_err(map_fs_err)?;
-        self.db
-            .fluent()
-            .update()
-            .in_col(COL_MESSAGES)
-            .document_id(&msg.id)
-            .parent(&parent)
-            .object(msg)
-            .add_to_transaction(&mut tx)
-            .map_err(map_fs_err)?;
-        self.db
-            .fluent()
-            .update()
-            .fields(fields)
-            .in_col(COL_THREADS)
-            .precondition(unchanged)
-            .document_id(&msg.thread_id)
-            .object(&patch)
-            .add_to_transaction(&mut tx)
-            .map_err(map_fs_err)?;
-        tx.commit().await.map_err(map_fs_err)?;
-        Ok(Ok(()))
+        let staged = async {
+            self.db
+                .fluent()
+                .update()
+                .in_col(COL_MESSAGES)
+                .document_id(&msg.id)
+                .parent(&parent)
+                .object(msg)
+                .add_to_transaction(&mut tx)
+                .map_err(map_fs_err)?;
+            self.db
+                .fluent()
+                .update()
+                .fields(fields)
+                .in_col(COL_THREADS)
+                .precondition(unchanged)
+                .document_id(&msg.thread_id)
+                .object(&patch)
+                .add_to_transaction(&mut tx)
+                .map_err(map_fs_err)?;
+            Ok(End::Commit(Ok(())))
+        }
+        .await;
+        end_tx(tx, staged).await
     }
 }
 
@@ -1432,6 +1474,13 @@ impl Repository for FirestoreRepository {
     ) -> Result<Task, DomainError> {
         let (tx, tx_db, mut task) = self.begin_task_tx(task_id, None).await?;
 
+        // Only an approval leaves the task open.
+        if req.approved
+            && let Err(refused) = self.ensure_open_in(&tx_db, &task.project_id).await
+        {
+            let _ = tx.rollback().await;
+            return Err(refused);
+        }
         if task.status != TaskStatus::WaitingApproval {
             let _ = tx.rollback().await;
             return Err(DomainError::Conflict(format!(
@@ -1901,6 +1950,34 @@ fn collection_of(kind: ContentKind) -> &'static str {
     }
 }
 
+/// What the reads and staged writes of a transaction leave to do.
+enum End<T> {
+    Commit(T),
+    Rollback(T),
+}
+
+/// The one place where a transaction built from [`End`] ends: also after an
+/// error, because a dropped transaction keeps its locks.
+async fn end_tx<T>(
+    tx: FirestoreTransaction<'_>,
+    staged: Result<End<T>, DomainError>,
+) -> Result<T, DomainError> {
+    match staged {
+        Ok(End::Commit(value)) => {
+            tx.commit().await.map_err(map_fs_err)?;
+            Ok(value)
+        }
+        Ok(End::Rollback(value)) => {
+            let _ = tx.rollback().await;
+            Ok(value)
+        }
+        Err(err) => {
+            let _ = tx.rollback().await;
+            Err(err)
+        }
+    }
+}
+
 /// Reads a document in the transaction that `tx_db` belongs to.
 async fn read_in<T>(
     tx_db: &FirestoreDb,
@@ -1954,86 +2031,151 @@ impl FirestoreRepository {
             .map_err(map_fs_err)
     }
 
+    fn stage_set<T>(
+        &self,
+        tx: &mut FirestoreTransaction<'_>,
+        collection: &str,
+        id: &str,
+        document: &T,
+    ) -> Result<(), DomainError>
+    where
+        T: serde::Serialize + Sync + Send,
+        for<'de> T: serde::Deserialize<'de>,
+    {
+        self.db
+            .fluent()
+            .update()
+            .in_col(collection)
+            .document_id(id)
+            .object(document)
+            .add_to_transaction(tx)
+            .map(drop)
+            .map_err(map_fs_err)
+    }
+
+    /// Refuses work in an archived project. Read in the transaction of the
+    /// write that depends on it, so that an archive comes before or after.
+    async fn ensure_open_in(
+        &self,
+        tx_db: &FirestoreDb,
+        project_id: &str,
+    ) -> Result<(), DomainError> {
+        let id = if project_id.is_empty() {
+            DEFAULT_PROJECT_ID
+        } else {
+            project_id
+        };
+        if !can_be_document_id(id) {
+            return Ok(());
+        }
+        let project: Option<Project> = read_in(tx_db, COL_PROJECTS, id).await?;
+        #[cfg(test)]
+        self.hold_if_asked().await;
+        ensure_project_open(project.as_ref())
+    }
+
     /// One transaction of `create_project`. Errors split as in `try_put_memory`.
-    /// Dropping the transaction on an error rolls it back.
     async fn try_create_project(
         &self,
-        mut project: Project,
+        project: Project,
         candidates: &[String],
     ) -> Result<Result<Project, DomainError>, DomainError> {
         let (mut tx, tx_db) = self.begin_tx().await?;
-        if read_in::<Project>(&tx_db, COL_PROJECTS, &project.id)
+        let staged = self
+            .stage_project(&mut tx, &tx_db, project, candidates)
+            .await;
+        end_tx(tx, staged).await
+    }
+
+    async fn stage_project(
+        &self,
+        tx: &mut FirestoreTransaction<'_>,
+        tx_db: &FirestoreDb,
+        mut project: Project,
+        candidates: &[String],
+    ) -> Result<End<Result<Project, DomainError>>, DomainError> {
+        if read_in::<Project>(tx_db, COL_PROJECTS, &project.id)
             .await?
             .is_some()
         {
-            let _ = tx.rollback().await;
-            return Ok(Err(project_exists(&project.id)));
+            return Ok(End::Rollback(Err(project_exists(&project.id))));
         }
-        let mut free = None;
+        let Some(slug) = Self::free_slug(tx_db, candidates).await? else {
+            return Ok(End::Rollback(Err(no_free_slug())));
+        };
+        project.slug = slug;
+        self.stage_project_and_slug(tx, &project)?;
+        Ok(End::Commit(Ok(project)))
+    }
+
+    /// The first of `candidates` that no project holds.
+    async fn free_slug(
+        tx_db: &FirestoreDb,
+        candidates: &[String],
+    ) -> Result<Option<String>, DomainError> {
         for slug in candidates {
-            if read_in::<SlugOwner>(&tx_db, COL_PROJECT_SLUGS, slug)
+            if read_in::<SlugOwner>(tx_db, COL_PROJECT_SLUGS, slug)
                 .await?
                 .is_none()
             {
-                free = Some(slug);
-                break;
+                return Ok(Some(slug.clone()));
             }
         }
-        let Some(slug) = free else {
-            let _ = tx.rollback().await;
-            return Ok(Err(no_free_slug()));
-        };
-        project.slug.clone_from(slug);
+        Ok(None)
+    }
+
+    fn stage_project_and_slug(
+        &self,
+        tx: &mut FirestoreTransaction<'_>,
+        project: &Project,
+    ) -> Result<(), DomainError> {
         let owner = SlugOwner {
             project_id: project.id.clone(),
         };
-        self.stage_new(&mut tx, COL_PROJECTS, &project.id, &project)?;
-        self.stage_new(&mut tx, COL_PROJECT_SLUGS, slug, &owner)?;
-        tx.commit().await.map_err(map_fs_err)?;
-        Ok(Ok(project))
+        self.stage_new(tx, COL_PROJECTS, &project.id, project)?;
+        self.stage_new(tx, COL_PROJECT_SLUGS, &project.slug, &owner)
     }
 
     async fn try_ensure_default_project(&self, now: DateTime<Utc>) -> Result<bool, DomainError> {
         let (mut tx, tx_db) = self.begin_tx().await?;
-        if read_in::<Project>(&tx_db, COL_PROJECTS, DEFAULT_PROJECT_ID)
-            .await?
-            .is_some()
-        {
-            let _ = tx.rollback().await;
-            return Ok(false);
+        let staged = async {
+            if read_in::<Project>(&tx_db, COL_PROJECTS, DEFAULT_PROJECT_ID)
+                .await?
+                .is_some()
+            {
+                return Ok(End::Rollback(false));
+            }
+            self.stage_project_and_slug(&mut tx, &default_project(now))?;
+            Ok(End::Commit(true))
         }
-        let project = default_project(now);
-        let owner = SlugOwner {
-            project_id: project.id.clone(),
-        };
-        self.stage_new(&mut tx, COL_PROJECTS, &project.id, &project)?;
-        self.stage_new(&mut tx, COL_PROJECT_SLUGS, &project.slug, &owner)?;
-        tx.commit().await.map_err(map_fs_err)?;
-        Ok(true)
+        .await;
+        end_tx(tx, staged).await
     }
 
     /// Reads the counter and all projects in one transaction.
     async fn try_ensure_project_counter(&self) -> Result<bool, DomainError> {
         let (mut tx, tx_db) = self.begin_tx().await?;
-        if read_in::<ProjectCounter>(&tx_db, COL_PROJECT_COUNTERS, DOC_COUNTER)
-            .await?
-            .is_some()
-        {
-            let _ = tx.rollback().await;
-            return Ok(false);
+        let staged = async {
+            if read_in::<ProjectCounter>(&tx_db, COL_PROJECT_COUNTERS, DOC_COUNTER)
+                .await?
+                .is_some()
+            {
+                return Ok(End::Rollback(false));
+            }
+            let projects: Vec<Project> = tx_db
+                .fluent()
+                .select()
+                .from(COL_PROJECTS)
+                .obj()
+                .query()
+                .await
+                .map_err(map_fs_err)?;
+            let counter = count_projects(projects.iter());
+            self.stage_new(&mut tx, COL_PROJECT_COUNTERS, DOC_COUNTER, &counter)?;
+            Ok(End::Commit(true))
         }
-        let projects: Vec<Project> = tx_db
-            .fluent()
-            .select()
-            .from(COL_PROJECTS)
-            .obj()
-            .query()
-            .await
-            .map_err(map_fs_err)?;
-        let counter = count_projects(projects.iter());
-        self.stage_new(&mut tx, COL_PROJECT_COUNTERS, DOC_COUNTER, &counter)?;
-        tx.commit().await.map_err(map_fs_err)?;
-        Ok(true)
+        .await;
+        end_tx(tx, staged).await
     }
 
     async fn try_accept_files(
@@ -2041,26 +2183,24 @@ impl FirestoreRepository {
         hashes: &BTreeSet<String>,
     ) -> Result<Result<(), DomainError>, DomainError> {
         let (mut tx, tx_db) = self.begin_tx().await?;
-        let stored = read_in::<AcceptedFiles>(&tx_db, COL_PROJECT_COUNTERS, DOC_BACKFILL)
-            .await?
-            .unwrap_or_default();
-        let accepted = match accepted_with(&stored.accepted, hashes) {
-            Ok(accepted) => accepted,
-            Err(refused) => {
-                let _ = tx.rollback().await;
-                return Ok(Err(refused));
-            }
-        };
-        self.db
-            .fluent()
-            .update()
-            .in_col(COL_PROJECT_COUNTERS)
-            .document_id(DOC_BACKFILL)
-            .object(&AcceptedFiles { accepted })
-            .add_to_transaction(&mut tx)
-            .map_err(map_fs_err)?;
-        tx.commit().await.map_err(map_fs_err)?;
-        Ok(Ok(()))
+        let staged = async {
+            let stored = read_in::<AcceptedFiles>(&tx_db, COL_PROJECT_COUNTERS, DOC_BACKFILL)
+                .await?
+                .unwrap_or_default();
+            let accepted = match accepted_with(&stored.accepted, hashes) {
+                Ok(accepted) => accepted,
+                Err(refused) => return Ok(End::Rollback(Err(refused))),
+            };
+            self.stage_set(
+                &mut tx,
+                COL_PROJECT_COUNTERS,
+                DOC_BACKFILL,
+                &AcceptedFiles { accepted },
+            )?;
+            Ok(End::Commit(Ok(())))
+        }
+        .await;
+        end_tx(tx, staged).await
     }
 
     /// Writes only `project_id`, and only to a document that still exists
@@ -2256,6 +2396,7 @@ impl ProjectStore for FirestoreRepository {
 }
 
 mod agent_keys;
+mod projects;
 
 #[cfg(test)]
 #[path = "firestore_repo/run_write_tests.rs"]

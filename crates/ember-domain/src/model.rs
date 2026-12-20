@@ -67,6 +67,8 @@ pub struct CreateAgentRequest {
     pub description: String,
     #[serde(default)]
     pub capabilities: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub project_id: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -118,6 +120,8 @@ pub struct CreateThreadRequest {
     pub participants: Vec<String>,
     #[serde(default)]
     pub active_agent_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub project_id: Option<String>,
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -130,6 +134,20 @@ pub struct UpdateThreadRequest {
     pub active_agent_id: Option<String>,
     #[serde(default)]
     pub participants: Option<Vec<String>>,
+    /// Never accepted. `Some` whenever the request has the field, also `null`.
+    #[serde(
+        default,
+        deserialize_with = "present",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub project_id: Option<Option<String>>,
+}
+
+fn present<'de, D: serde::Deserializer<'de>>(
+    deserializer: D,
+) -> Result<Option<Option<String>>, D::Error> {
+    let value = serde_json::Value::deserialize(deserializer)?;
+    Ok(Some(value.as_str().map(str::to_owned)))
 }
 
 /// Author role for a thread message.
@@ -263,6 +281,12 @@ pub struct Task {
     pub artifact_ids: Vec<String>,
     #[serde(default)]
     pub error_msg: Option<String>,
+    /// Why it was cancelled, if not by a person: `project_archived`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cancel_reason: Option<String>,
+    /// It was running when it was cancelled, so the work may have continued.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub cancelled_while_running: bool,
     pub created_by: String,
     pub created_at: DateTime<Utc>,
     pub updated_at: DateTime<Utc>,
@@ -381,6 +405,9 @@ pub struct MemoryEntry {
 pub struct PutMemoryRequest {
     #[serde(default)]
     pub id: Option<String>,
+    /// For people. An agent's memory gets the project of the agent.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub project_id: Option<String>,
     pub scope: MemoryScope,
     pub title: String,
     pub summary: String,

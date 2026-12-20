@@ -24,6 +24,8 @@ pub struct PushEvent {
     pub thread_id: Option<String>,
     #[serde(default)]
     pub task_id: Option<String>,
+    #[serde(default)]
+    pub project_id: Option<String>,
     pub event_type: String,
 }
 
@@ -117,11 +119,15 @@ pub(crate) fn build_fcm_payload(token: &str, event: &PushEvent) -> serde_json::V
         .saturating_sub(title.len())
         .saturating_sub(event.event_type.len())
         .saturating_sub(event.thread_id.as_deref().map_or(0, str::len))
-        .saturating_sub(event.task_id.as_deref().map_or(0, str::len));
+        .saturating_sub(event.task_id.as_deref().map_or(0, str::len))
+        .saturating_sub(event.project_id.as_deref().map_or(0, str::len));
     let body = truncate_fcm_text(&event.body, body_budget);
 
     let mut data = BTreeMap::new();
     data.insert("event_type", event.event_type.as_str());
+    if let Some(project_id) = event.project_id.as_deref() {
+        data.insert("project_id", project_id);
+    }
     if let Some(thread_id) = event.thread_id.as_deref() {
         data.insert("thread_id", thread_id);
     }
@@ -249,6 +255,7 @@ mod tests {
             body: "B".repeat(10_000),
             thread_id: Some("thread-1".into()),
             task_id: Some("task-1".into()),
+            project_id: Some("project-1".into()),
             event_type: "task_waiting_approval".into(),
         };
         let payload = build_fcm_payload("fcm-token-123", &event);
@@ -261,6 +268,22 @@ mod tests {
         );
     }
 
+    #[test]
+    fn the_data_part_names_the_project() {
+        let mut event = PushEvent {
+            title: "t".into(),
+            body: "b".into(),
+            thread_id: None,
+            task_id: None,
+            project_id: Some("project-1".into()),
+            event_type: "e".into(),
+        };
+        let data = |event: &PushEvent| build_fcm_payload("x", event)["message"]["data"].clone();
+        assert_eq!(data(&event)["project_id"], "project-1");
+        event.project_id = None;
+        assert!(data(&event).get("project_id").is_none());
+    }
+
     #[tokio::test]
     async fn recording_notifier_captures_events() {
         let notifier = RecordingNotifier::new();
@@ -269,6 +292,7 @@ mod tests {
             body: "Agent wants to deploy".into(),
             thread_id: Some("t-1".into()),
             task_id: Some("task-1".into()),
+            project_id: Some("project-1".into()),
             event_type: "approval".into(),
         };
         let count = notifier

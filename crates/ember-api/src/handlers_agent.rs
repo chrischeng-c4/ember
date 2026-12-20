@@ -9,7 +9,7 @@ use ember_domain::{
     AgentMe, AgentPresence, AgentScope, AskApprovalRequest, AttachmentRef, CheckpointTaskRequest,
     ClaimTaskRequest, CompleteTaskRequest, DomainError, FailTaskRequest, Message, MessageRole,
     PollResponse, PollState, PostMessageRequest, ProjectStatus, RESERVED_AGENT_SLUGS, Task,
-    clamp_lease_secs, same_project, task_artifact_ids,
+    clamp_lease_secs, ensure_project_open, same_project, task_artifact_ids,
 };
 use ember_infra::PushEvent;
 use serde::Deserialize;
@@ -114,8 +114,8 @@ pub async fn agent_poll(
     } else {
         state.repo.poll_claimable_tasks(&agent, now).await?.tasks
     };
-    // A registered agent gets no mentions.
-    let unread_mentions = if agent.machine_id.is_some() {
+    // A registered agent gets no mentions, an archived project none.
+    let unread_mentions = if agent.machine_id.is_some() || archived {
         Vec::new()
     } else {
         // The later one: a record from before the cursor has only the poll
@@ -197,6 +197,7 @@ pub async fn ask_approval(
                 body: summary,
                 thread_id: Some(task.thread_id.clone()),
                 task_id: Some(task.id.clone()),
+                project_id: Some(task.project_id.clone()),
                 event_type: "task_waiting_approval".to_owned(),
             },
         )
@@ -224,6 +225,7 @@ pub async fn complete_task(
     if !req.artifact_ids.is_empty() {
         // The task comes first, so that a foreign one is reported as missing.
         scope.ensure_task(&state.repo.get_task(&task_id).await?)?;
+        state.ensure_open(&agent.project_id).await?;
         req.artifact_ids = task_artifact_ids(std::mem::take(&mut req.artifact_ids))?;
         for artifact_id in &req.artifact_ids {
             let file = state.file_in_project(artifact_id, scope.project_id).await?;
@@ -241,7 +243,19 @@ pub async fn complete_task(
         .notification_uids_for_thread(&task.thread_id, None)
         .await;
 
-    if query.post_to_thread == Some(true) {
+    // The task stays completed if its project was archived just now; only the
+    // message is left out (section 9).
+    let mut post = query.post_to_thread == Some(true);
+    if post {
+        let project = state.repo.get_project(&task.project_id).await;
+        if project.is_ok_and(|p| ensure_project_open(p.as_ref()).is_err()) {
+            tracing::info!(task_id = %task.id, "the project is archived: no message is posted");
+            state.forget_project(&task.project_id);
+            post = false;
+        }
+    }
+
+    if post {
         // A task has the project of its thread.
         let (content, content_offloaded, attachments) = state
             .maybe_offload_message(&summary, Vec::new(), &agent.id, &task.project_id)
@@ -281,6 +295,7 @@ pub async fn complete_task(
                 body: summary,
                 thread_id: Some(task.thread_id.clone()),
                 task_id: Some(task.id.clone()),
+                project_id: Some(task.project_id.clone()),
                 event_type: "task_completed".to_owned(),
             },
         )
@@ -312,6 +327,7 @@ pub async fn fail_task(
                 body: error_msg,
                 thread_id: Some(task.thread_id.clone()),
                 task_id: Some(task.id.clone()),
+                project_id: Some(task.project_id.clone()),
                 event_type: "task_failed".to_owned(),
             },
         )
@@ -407,6 +423,7 @@ pub async fn post_agent_message(
     if !same_project(&thread.project_id, &agent.project_id) {
         return Err(DomainError::NotFound(format!("thread {thread_id}")).into());
     }
+    state.ensure_open(&agent.project_id).await?;
     if let Some(task_id) = req.task_id.as_deref() {
         check_message_task(&state, &agent.id, &thread_id, task_id, &thread.project_id).await?;
     }
@@ -450,6 +467,7 @@ pub async fn post_agent_message(
                 body: content,
                 thread_id: Some(thread_id),
                 task_id: saved.task_id.clone(),
+                project_id: Some(agent.project_id.clone()),
                 event_type: "agent_message".to_owned(),
             },
         )

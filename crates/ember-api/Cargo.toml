@@ -8,6 +8,7 @@ license.workspace = true
 workspace = true
 
 [dependencies]
+tokio.workspace = true
 ember-domain.workspace = true
 ember-infra.workspace = true
 weave-firebase = { workspace = true, features = ["ssr"] }
@@ -21,7 +22,7 @@ uuid.workspace = true
 
 [dev-dependencies]
 async-trait.workspace = true
-tokio.workspace = true
+tokio = { workspace = true, features = ["test-util"] }
 tower = { workspace = true, features = ["util"] }
 base64 = "0.23"
 firestore = "0.47"

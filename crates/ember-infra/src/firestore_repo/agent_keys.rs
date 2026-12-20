@@ -10,7 +10,8 @@ use firestore::{FirestoreDb, FirestoreTransaction};
 use tracing::warn;
 
 use super::{
-    COL_AGENT_SECRETS, COL_AGENTS, FirestoreRepository, map_fs_err, read_in, retry_contention,
+    COL_AGENT_SECRETS, COL_AGENTS, End, FirestoreRepository, end_tx, map_fs_err, read_in,
+    retry_contention,
 };
 use crate::agent_keys::{
     KeyWrite, active_key, adopt, adoption, end_keys, is_repeat, key_in_use, key_version, refusal,
@@ -26,34 +27,6 @@ const KEYS_MARK: &str = "agent_keys";
 /// What a transaction did: the outer error is the store's and may be retried,
 /// the inner one is a refusal.
 type Outcome = Result<Result<AgentProfile, DomainError>, DomainError>;
-
-/// What the reads and staged writes of a transaction leave to do.
-enum End<T> {
-    Commit(T),
-    Rollback(T),
-}
-
-/// The one place where a transaction of this module ends: also after an error,
-/// because a dropped transaction keeps its locks.
-async fn end_tx<T>(
-    tx: FirestoreTransaction<'_>,
-    staged: Result<End<T>, DomainError>,
-) -> Result<T, DomainError> {
-    match staged {
-        Ok(End::Commit(value)) => {
-            tx.commit().await.map_err(map_fs_err)?;
-            Ok(value)
-        }
-        Ok(End::Rollback(value)) => {
-            let _ = tx.rollback().await;
-            Ok(value)
-        }
-        Err(err) => {
-            let _ = tx.rollback().await;
-            Err(err)
-        }
-    }
-}
 
 #[derive(serde::Serialize, serde::Deserialize)]
 struct SlugHolder {
@@ -88,28 +61,6 @@ impl FirestoreRepository {
             .obj()
             .query()
             .await
-            .map_err(map_fs_err)
-    }
-
-    fn stage_set<T>(
-        &self,
-        tx: &mut FirestoreTransaction<'_>,
-        collection: &str,
-        id: &str,
-        document: &T,
-    ) -> Result<(), DomainError>
-    where
-        T: serde::Serialize + Sync + Send,
-        for<'de> T: serde::Deserialize<'de>,
-    {
-        self.db
-            .fluent()
-            .update()
-            .in_col(collection)
-            .document_id(id)
-            .object(document)
-            .add_to_transaction(tx)
-            .map(drop)
             .map_err(map_fs_err)
     }
 
@@ -148,6 +99,7 @@ impl FirestoreRepository {
         secret: &AgentSecret,
     ) -> Result<End<Result<AgentProfile, DomainError>>, DomainError> {
         let refused = async {
+            self.ensure_open_in(tx_db, &profile.project_id).await?;
             if read_in::<AgentProfile>(tx_db, COL_AGENTS, &profile.id)
                 .await?
                 .is_some()
@@ -448,7 +400,11 @@ impl FirestoreRepository {
             drop(turn);
             return Ok(self.judge(key_hash, &key).await);
         }
-        self.try_adopt_key(&secret.agent_id, key_hash, async {})
+        let between = async {
+            #[cfg(test)]
+            self.hold_if_asked().await;
+        };
+        self.try_adopt_key(&secret.agent_id, key_hash, between)
             .await
     }
 

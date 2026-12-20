@@ -1,6 +1,6 @@
 # Projects
 
-**Status: Approved by the repository owner on 2026-12-20, with the design. Implemented so far: P1, P2 and P3 (section 13).**
+**Status: Approved by the repository owner on 2026-12-20, with the design. Implemented so far: P1, P2 and P3 (section 13). P4 is implemented.**
 Issue: [#49](https://github.com/chrischeng-c4/ember/issues/49), epic [#48](https://github.com/chrischeng-c4/ember/issues/48).
 
 *Connector protocol* means the approved design in [agent-connector-protocol.md](agent-connector-protocol.md) (epic [#23](https://github.com/chrischeng-c4/ember/issues/23)).
@@ -524,6 +524,20 @@ An agent learns this only about its own project. For another project it gets `40
 
 **Where the status is read.** Every write to a task except cancel and reject by a person, and registering an agent, read the project in their transaction: one read more. Other requests, for example messages and memories, may use a copy in memory that is at most 60 seconds old. Archive is for order, not for an emergency. To stop an agent at once, revoke it.
 
+### 9.1 Details that P4 settles
+
+- The rules of one archive (start, continue, "is it still the same one", unarchive) are functions in `ember-domain`, used by both stores.
+- A request tries each open task once. A task whose cancel fails is left out for the rest of that request, the others are cancelled, and `remaining_tasks` counts it. Only cancelled tasks count against the limit of 50.
+- The tasks are taken in random order, so that tasks that always fail are not in front in every request when the 10 seconds run out.
+- Firestore reads only the ids of the open tasks, with one query for each status (two equalities, no composite index). A task that cannot be read is listed and does not stop the others.
+- Every transaction that leaves a task open, and the registration of an agent, reads the project document in the same transaction.
+- `POST /agents` takes `project_id`. Without it the rule of section 7 for new content applies.
+- In an archived project, a repeated creation of a task with the same `idempotency_key` gets `409 PROJECT_ARCHIVED`, not the stored task. The status is checked first.
+- The body of the archive request is read without looking at `Content-Type`. So a request with `archive_seq` is never taken for one without it.
+- Unarchive of an active project succeeds and changes nothing.
+- An archived project can be renamed. The name is not content.
+- A memory that a person writes without a project keeps its own project; with another one it gets `400 PROJECT_FIXED`. A new memory of an agent gets the project of that agent; another one gets `400 INVALID_INPUT`.
+
 ## 10. Firestore
 
 ### 10.1 A field, not subcollections
@@ -613,6 +627,7 @@ Changes in existing endpoints:
 | `POST /tasks/{id}/reject`, and `decide` with a rejection | No change. Allowed in an archived project, like cancel (section 9). | — |
 | `POST /tasks/{id}/cancel`, `/agents/{id}/revoke` | No change | — |
 | `POST /agents` | A name that gives a reserved word: `400 INVALID_INPUT` (section 6) | P3 |
+| `POST /agents` | Takes `project_id`. Without it and with two active projects: `409 PROJECT_NOT_CHOSEN`. In an archived project: `409 PROJECT_ARCHIVED`. | P4 |
 | `POST /agents/{id}/rotate-key` | No change. The agent keeps its project. | — |
 | `/me`, `/config`, `/devices`, `POST /threads/{id}/read` | No change. Read marks also work in an archived project. | — |
 | Agent endpoints | Section 4.2 | P3 |

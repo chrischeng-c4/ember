@@ -307,6 +307,7 @@ fn create_thread(state: WorkspaceState) {
     let session = state.session.0.get_untracked();
     bridge::spawn_local(async move {
         let req = CreateThreadRequest {
+            project_id: None,
             title,
             participants: Vec::new(),
             active_agent_id: None,

@@ -22,8 +22,8 @@ pub use artifacts::{
 pub use auth::{AgentAuth, HumanAuth};
 pub use config::{EmberInfra, EmberRuntimeConfig};
 pub use firestore_repo::FirestoreRepository;
-pub use memory_repo::InMemoryRepository;
-pub use projects::{ContentKind, ProjectStore};
+pub use memory_repo::{Gate, InMemoryRepository, Refusals};
+pub use projects::{ContentKind, ProjectAdmin, ProjectStore};
 pub use push::{FcmNotifier, PushEvent, PushNotifier, RecordingNotifier};
 pub use repo::{KeyAdoption, POLL_TASK_LIMIT, Polled, Repository};
 pub use weave_firebase::{AuthError, FirebaseAuth, FirebaseAuthClaims};

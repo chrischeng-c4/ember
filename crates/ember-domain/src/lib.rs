@@ -27,6 +27,11 @@ pub use project::{
     ensure_assignable, mention_candidates, mentioned_in_project, project_slug_candidates,
     same_project, task_artifact_ids,
 };
+pub use project::{
+    CANCEL_REASON_PROJECT_ARCHIVED, MAX_ACTIVE_PROJECTS, MAX_PROJECTS, OPEN_TASK_STATUSES,
+    cancel_for_archive, choose_project, ensure_project_open, ensure_same_archive,
+    is_new_project_id, start_archive, unarchive,
+};
 pub use rules::{
     DEFAULT_LEASE_SECS, DEFAULT_MAX_STEPS, FCM_PAYLOAD_LIMIT_BYTES, INLINE_CONTENT_LIMIT_BYTES,
     MAX_ALLOWED_STEPS, MAX_LEASE_SECS, MemoryActor, authorize_memory_delete, authorize_memory_put,

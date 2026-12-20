@@ -5,8 +5,8 @@ use std::collections::BTreeSet;
 use async_trait::async_trait;
 use chrono::{DateTime, Utc};
 use ember_domain::{
-    DEFAULT_PROJECT_ID, DomainError, NewProject, Project, ProjectCounter, ProjectStatus,
-    clean_name, project_slug_candidates,
+    DEFAULT_PROJECT_ID, DomainError, MAX_ACTIVE_PROJECTS, MAX_PROJECTS, NewProject, Project,
+    ProjectCounter, ProjectStatus, clean_name, project_slug_candidates,
 };
 
 /// The kinds of documents that have a `project_id`.
@@ -93,6 +93,60 @@ pub(crate) fn count_projects<'a>(projects: impl Iterator<Item = &'a Project>) ->
     )
 }
 
+pub(crate) fn project_not_found(id: &str) -> DomainError {
+    DomainError::NotFound(format!("project {id}"))
+}
+
+pub(crate) fn backfill_required() -> DomainError {
+    DomainError::BackfillRequired("run the backfill of projects first".into())
+}
+
+pub(crate) fn project_limit() -> DomainError {
+    DomainError::ProjectLimit(format!(
+        "at most {MAX_ACTIVE_PROJECTS} active projects and {MAX_PROJECTS} in total"
+    ))
+}
+
+/// What a creation with a used id gets: the stored project if it is a repeat.
+pub(crate) fn repeated_creation(stored: &Project, new: &Project) -> Result<Project, DomainError> {
+    if stored.name == new.name && stored.created_by == new.created_by {
+        Ok(stored.clone())
+    } else {
+        Err(project_exists(&new.id))
+    }
+}
+
+/// The counter with one more project, if there may be one. `general` is the
+/// stored default project.
+pub(crate) fn room_for_project(
+    general: Option<&Project>,
+    counter: Option<ProjectCounter>,
+) -> Result<ProjectCounter, DomainError> {
+    let counter = counter
+        .filter(|_| general.is_some_and(|p| p.backfilled_at.is_some()))
+        .ok_or_else(backfill_required)?;
+    if counter.active >= MAX_ACTIVE_PROJECTS || counter.total >= MAX_PROJECTS {
+        return Err(project_limit());
+    }
+    Ok(ProjectCounter {
+        active: counter.active + 1,
+        total: counter.total + 1,
+    })
+}
+
+/// The checks of an archive that come before its project is read.
+pub(crate) fn archivable(
+    id: &str,
+    counter: Option<ProjectCounter>,
+) -> Result<ProjectCounter, DomainError> {
+    if id == DEFAULT_PROJECT_ID {
+        return Err(DomainError::ProjectIsDefault(
+            "General cannot be archived".into(),
+        ));
+    }
+    counter.ok_or_else(backfill_required)
+}
+
 /// The accepted files with `more`, within the limit.
 pub(crate) fn accepted_with(
     stored: &BTreeSet<String>,
@@ -105,6 +159,59 @@ pub(crate) fn accepted_with(
         )));
     }
     Ok(all)
+}
+
+/// What the projects API and the archive need. Each method is one transaction
+/// or one read.
+#[async_trait]
+pub trait ProjectAdmin: Send + Sync {
+    /// Stores a new project with its slug and counts it. A repeat with the same
+    /// id, name and creator gives the stored one and `false`.
+    async fn create_project_as(&self, new: NewProject) -> Result<(Project, bool), DomainError>;
+
+    /// The stored projects. General is missing until its document exists.
+    async fn list_projects(&self) -> Result<Vec<Project>, DomainError>;
+
+    async fn rename_project(
+        &self,
+        id: &str,
+        name: &str,
+        now: DateTime<Utc>,
+    ) -> Result<Project, DomainError>;
+
+    /// Step 1 of an archive. See [`ember_domain::start_archive`].
+    async fn archive_project(
+        &self,
+        id: &str,
+        expected: Option<u64>,
+        by: &str,
+        now: DateTime<Utc>,
+    ) -> Result<Project, DomainError>;
+
+    /// Ids of the tasks of the project that have not ended.
+    async fn open_task_ids_in(&self, project_id: &str) -> Result<Vec<String>, DomainError>;
+
+    /// Cancels one task, if the project is still archived with `archive_seq`.
+    /// `false` if the task had ended already.
+    async fn cancel_task_for_archive(
+        &self,
+        task_id: &str,
+        project_id: &str,
+        archive_seq: u64,
+        now: DateTime<Utc>,
+    ) -> Result<bool, DomainError>;
+
+    /// Clears `cleanup_pending`, if the project is still archived with
+    /// `archive_seq`.
+    async fn finish_archive(
+        &self,
+        id: &str,
+        archive_seq: u64,
+        now: DateTime<Utc>,
+    ) -> Result<Project, DomainError>;
+
+    async fn unarchive_project(&self, id: &str, now: DateTime<Utc>)
+    -> Result<Project, DomainError>;
 }
 
 #[async_trait]

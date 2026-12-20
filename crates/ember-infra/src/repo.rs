@@ -9,7 +9,7 @@ use ember_domain::{
     TaskStatus, Thread, UpdateThreadRequest,
 };
 
-use crate::projects::ProjectStore;
+use crate::projects::{ProjectAdmin, ProjectStore};
 use ember_domain::run_of;
 
 /// The most tasks that one poll returns.
@@ -43,7 +43,7 @@ pub struct Polled {
 /// Implementations must keep [`AgentProfile`] and [`AgentSecret`] strictly isolated:
 /// `AgentProfile` records must never store or expose `key_hash`.
 #[async_trait]
-pub trait Repository: ProjectStore {
+pub trait Repository: ProjectStore + ProjectAdmin {
     // -------------------------------------------------------------------------
     // Agents & Secrets
     // -------------------------------------------------------------------------

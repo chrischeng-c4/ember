@@ -7,11 +7,11 @@ use axum::http::StatusCode;
 use chrono::Utc;
 use ember_domain::{
     AgentProfile, AgentSecret, AgentStatus, ClientConfig, CreateAgentRequest, CreateAgentResponse,
-    CreateTaskRequest, CreateThreadRequest, DEFAULT_PROJECT_ID, DecideApprovalRequest,
-    DeviceRegistration, DomainError, MeResponse, Message, MessageRole, PostMessageRequest,
-    RESERVED_AGENT_SLUGS, RegisterDeviceRequest, RotateKeyResponse, Task, TaskStatus, Thread,
-    ThreadStatus, UpdateThreadRequest, clamp_max_steps, clean_name, device_id_for_token,
-    generate_api_key, person_agent_slug, truncate_fcm_text,
+    CreateTaskRequest, CreateThreadRequest, DecideApprovalRequest, DeviceRegistration, DomainError,
+    MeResponse, Message, MessageRole, PostMessageRequest, RESERVED_AGENT_SLUGS,
+    RegisterDeviceRequest, RotateKeyResponse, Task, TaskStatus, Thread, ThreadStatus,
+    UpdateThreadRequest, clamp_max_steps, clean_name, device_id_for_token, generate_api_key,
+    person_agent_slug, truncate_fcm_text,
 };
 use serde::Deserialize;
 use serde_json::{Value, json};
@@ -19,6 +19,7 @@ use uuid::Uuid;
 
 use crate::auth::HumanUser;
 use crate::error::ApiError;
+use crate::projects::{ProjectFilter, Shown};
 use crate::state::AppState;
 
 const DEFAULT_MESSAGES_LIMIT: usize = 200;
@@ -50,8 +51,11 @@ fn named(id: Option<&str>) -> Option<&str> {
 pub async fn list_agents(
     _user: HumanUser,
     State(state): State<Arc<AppState>>,
+    Query(filter): Query<ProjectFilter>,
 ) -> Result<Json<Vec<AgentProfile>>, ApiError> {
+    let shown = Shown::read(&state, &filter).await?;
     let mut agents = state.repo.list_agents().await?;
+    agents.retain(|agent| shown.has(&agent.project_id));
     let presence = state.repo.list_presence().await?;
     for agent in &mut agents {
         let seen = presence.get(&agent.id).map(|seen| seen.last_seen_at);
@@ -75,12 +79,13 @@ pub async fn create_agent(
         .into());
     }
 
+    let project_id = state.new_content_project(req.project_id.as_deref()).await?;
     let (raw_key, key_prefix, key_hash) = generate_api_key();
     let now = Utc::now();
 
     let profile = AgentProfile {
         id: id.clone(),
-        project_id: DEFAULT_PROJECT_ID.to_owned(),
+        project_id,
         name,
         slug,
         description: req.description,
@@ -150,8 +155,11 @@ pub async fn revoke_agent(
 pub async fn list_threads(
     _user: HumanUser,
     State(state): State<Arc<AppState>>,
+    Query(filter): Query<ProjectFilter>,
 ) -> Result<Json<Vec<Thread>>, ApiError> {
-    let threads = state.repo.list_threads().await?;
+    let shown = Shown::read(&state, &filter).await?;
+    let mut threads = state.repo.list_threads().await?;
+    threads.retain(|thread| shown.has(&thread.project_id));
     Ok(Json(threads))
 }
 
@@ -181,16 +189,15 @@ pub async fn create_thread(
         }
     }
 
+    let project_id = state.new_content_project(req.project_id.as_deref()).await?;
     if let Some(agent_id) = named(req.active_agent_id.as_deref()) {
-        state
-            .ensure_agent_in_project(agent_id, DEFAULT_PROJECT_ID)
-            .await?;
+        state.ensure_agent_in_project(agent_id, &project_id).await?;
     }
 
     let now = Utc::now();
     let thread = Thread {
         id: Uuid::new_v4().to_string(),
-        project_id: DEFAULT_PROJECT_ID.to_owned(),
+        project_id,
         title: title.to_owned(),
         participants,
         active_agent_id: req.active_agent_id,
@@ -222,9 +229,15 @@ pub async fn update_thread(
     Path(thread_id): Path<String>,
     Json(req): Json<UpdateThreadRequest>,
 ) -> Result<Json<Thread>, ApiError> {
+    if req.project_id.is_some() {
+        return Err(
+            DomainError::ProjectFixed("the project of a thread cannot change".into()).into(),
+        );
+    }
+    // Neither the thread nor the agent can change its project.
+    let thread = state.repo.get_thread(&thread_id).await?;
+    state.ensure_open(&thread.project_id).await?;
     if let Some(agent_id) = named(req.active_agent_id.as_deref()) {
-        // Neither the thread nor the agent can change its project.
-        let thread = state.repo.get_thread(&thread_id).await?;
         state
             .ensure_agent_in_project(agent_id, &thread.project_id)
             .await?;
@@ -278,6 +291,7 @@ pub async fn post_human_message(
     }
 
     let thread = state.repo.get_thread(&thread_id).await?;
+    state.ensure_open(&thread.project_id).await?;
     // Everything is checked before anything is written, also the long message.
     let mut checked = HashSet::new();
     for attachment in &req.attachments {
@@ -346,6 +360,8 @@ pub async fn post_human_message(
             result_summary: None,
             artifact_ids: Vec::new(),
             error_msg: None,
+            cancel_reason: None,
+            cancelled_while_running: false,
             created_by: user.uid().to_owned(),
             created_at: now,
             updated_at: now,
@@ -408,6 +424,7 @@ pub async fn list_tasks(
     _user: HumanUser,
     State(state): State<Arc<AppState>>,
     Query(query): Query<ListTasksQuery>,
+    Query(filter): Query<ProjectFilter>,
 ) -> Result<Json<Vec<Task>>, ApiError> {
     let status = match query
         .status
@@ -418,10 +435,12 @@ pub async fn list_tasks(
         Some(raw) => Some(parse_task_status(raw)?),
         None => None,
     };
-    let tasks = state
+    let shown = Shown::read(&state, &filter).await?;
+    let mut tasks = state
         .repo
         .list_tasks(status, query.thread_id.as_deref())
         .await?;
+    tasks.retain(|task| shown.has(&task.project_id));
     Ok(Json(tasks))
 }
 
@@ -457,6 +476,8 @@ pub async fn create_task(
         result_summary: None,
         artifact_ids: Vec::new(),
         error_msg: None,
+        cancel_reason: None,
+        cancelled_while_running: false,
         created_by: user.uid().to_owned(),
         created_at: now,
         updated_at: now,

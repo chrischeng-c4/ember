@@ -10,8 +10,8 @@ use axum::http::{HeaderMap, HeaderValue, StatusCode};
 use axum::response::{IntoResponse, Response};
 use chrono::Utc;
 use ember_domain::{
-    ArtifactMeta, DEFAULT_PROJECT_ID, DomainError, MemoryActor, MemoryEntry, MemoryQuery,
-    MemoryScope, PutMemoryRequest, same_project,
+    ArtifactMeta, DomainError, MemoryActor, MemoryEntry, MemoryQuery, MemoryScope,
+    PutMemoryRequest, can_be_document_id, same_project,
 };
 use serde::Deserialize;
 use uuid::Uuid;
@@ -19,6 +19,7 @@ use uuid::Uuid;
 use crate::auth::Caller;
 use crate::error::ApiError;
 use crate::input::Body;
+use crate::projects::{ProjectFilter, Shown};
 use crate::state::AppState;
 
 const DEFAULT_ARTIFACT_FILENAME: &str = "artifact.bin";
@@ -56,6 +57,51 @@ fn parse_scope_query(raw: &str) -> Result<MemoryScope, DomainError> {
     MemoryScope::from_scope_key(trimmed)
 }
 
+/// The project of the write of a memory: that of a new entry, and for a change
+/// the stored one. Refuses a change in an archived project.
+async fn memory_project(
+    state: &AppState,
+    caller: &Caller,
+    scope: &MemoryScope,
+    named: Option<&str>,
+    existing: Option<&MemoryEntry>,
+) -> Result<String, DomainError> {
+    let named = named.map(str::trim).filter(|id| !id.is_empty());
+    if let Caller::Agent(agent) = caller {
+        state.ensure_open(&agent.project_id).await?;
+        return Ok(agent.project_id.clone());
+    }
+    if let Some(entry) = existing {
+        if let Some(named) = named {
+            state.named_project(named).await?;
+        }
+        state.ensure_open(&entry.project_id).await?;
+        // Its own, so that it stays there also if it is deleted in between.
+        return Ok(entry.project_id.clone());
+    }
+    // The own memory of an agent goes to the project of that agent.
+    let owner = match scope {
+        MemoryScope::Agent(owner) if can_be_document_id(owner) => {
+            match state.repo.get_agent(owner).await {
+                Ok(agent) => Some(agent.project_id),
+                Err(DomainError::NotFound(_)) => None,
+                Err(err) => return Err(err),
+            }
+        }
+        _ => None,
+    };
+    let Some(owner) = owner else {
+        return state.new_content_project(named).await;
+    };
+    if named.is_some_and(|named| !same_project(named, &owner)) {
+        return Err(DomainError::InvalidInput(
+            "the memory of an agent is in the project of that agent".into(),
+        ));
+    }
+    state.ensure_open(&owner).await?;
+    Ok(owner)
+}
+
 /// The identity the memory access rules see.
 fn memory_actor(caller: &Caller) -> MemoryActor {
     match caller {
@@ -71,6 +117,7 @@ pub async fn list_memories(
     caller: Caller,
     State(state): State<Arc<AppState>>,
     Query(raw): Query<RawMemoryQuery>,
+    Query(filter): Query<ProjectFilter>,
 ) -> Result<Json<Vec<MemoryEntry>>, ApiError> {
     let scope = match raw
         .scope
@@ -88,10 +135,24 @@ pub async fn list_memories(
         tag: raw.tag,
         limit: raw.limit,
     };
-    let entries = state
-        .repo
-        .query_memories(&memory_actor(&caller), &query)
-        .await?;
+    let actor = memory_actor(&caller);
+    let entries = match caller {
+        // The store shows an agent its own project only.
+        Caller::Agent(_) => state.repo.query_memories(&actor, &query).await?,
+        Caller::Human(_) => {
+            let shown = Shown::read(&state, &filter).await?;
+            // The limit counts what is shown.
+            let limit = query.limit.unwrap_or(usize::MAX);
+            let every = MemoryQuery {
+                limit: None,
+                ..query
+            };
+            let mut entries = state.repo.query_memories(&actor, &every).await?;
+            entries.retain(|entry| shown.has(&entry.project_id));
+            entries.truncate(limit);
+            entries
+        }
+    };
     Ok(Json(entries))
 }
 
@@ -107,18 +168,6 @@ pub async fn put_memory(
             DomainError::InvalidInput("memory title and summary must not be empty".into()).into(),
         );
     }
-
-    // A person's memory goes to General; an agent's own one, and what an agent
-    // writes, to the project of that agent. A change keeps the stored project.
-    let project_id = match (&caller, &req.scope) {
-        (Caller::Agent(agent), _) => agent.project_id.clone(),
-        (Caller::Human(_), MemoryScope::Agent(owner)) => match state.repo.get_agent(owner).await {
-            Ok(agent) => agent.project_id,
-            Err(DomainError::NotFound(_)) => DEFAULT_PROJECT_ID.to_owned(),
-            Err(err) => return Err(err.into()),
-        },
-        (Caller::Human(_), MemoryScope::Shared) => DEFAULT_PROJECT_ID.to_owned(),
-    };
 
     let actor = memory_actor(&caller);
     let named_id = req
@@ -138,6 +187,14 @@ pub async fn put_memory(
     {
         return Err(DomainError::NotFound(format!("memory {id}")).into());
     }
+    let project_id = memory_project(
+        &state,
+        &caller,
+        &req.scope,
+        req.project_id.as_deref(),
+        existing.as_ref(),
+    )
+    .await?;
     if let Some(thread_id) = req
         .source_thread_id
         .as_deref()
@@ -177,6 +234,12 @@ pub async fn put_memory(
         updated_at: now,
     };
 
+    // A person who names a project: the transaction of the write checks that a
+    // stored entry has it.
+    let actor = match (&caller, req.project_id.filter(|id| !id.trim().is_empty())) {
+        (Caller::Human(_), Some(named)) => MemoryActor::PersonInProject(named.trim().to_owned()),
+        _ => actor,
+    };
     let saved = if agent_change {
         state.repo.update_memory(&actor, entry).await?
     } else {
@@ -190,10 +253,15 @@ pub async fn delete_memory(
     State(state): State<Arc<AppState>>,
     Path(memory_id): Path<String>,
 ) -> Result<StatusCode, ApiError> {
-    state
-        .repo
-        .delete_memory(&memory_actor(&caller), &memory_id)
-        .await?;
+    let actor = memory_actor(&caller);
+    // An agent reads only here; people may delete in an archived project.
+    if let Caller::Agent(agent) = &caller {
+        if !(state.repo.get_memory(&memory_id).await?).is_some_and(|e| actor.can_view(&e)) {
+            return Err(DomainError::NotFound(format!("memory {memory_id}")).into());
+        }
+        state.ensure_open(&agent.project_id).await?;
+    }
+    state.repo.delete_memory(&actor, &memory_id).await?;
     Ok(StatusCode::NO_CONTENT)
 }
 
@@ -223,12 +291,23 @@ pub async fn upload_artifact(
         .unwrap_or(DEFAULT_ARTIFACT_CONTENT_TYPE);
 
     let project_id = match &caller {
-        Caller::Agent(agent) => agent.project_id.as_str(),
-        Caller::Human(_) => DEFAULT_PROJECT_ID,
+        Caller::Agent(agent) => {
+            state.ensure_open(&agent.project_id).await?;
+            agent.project_id.clone()
+        }
+        Caller::Human(_) => {
+            let named = match headers.get("x-ember-project") {
+                Some(value) => Some(value.to_str().map_err(|_| {
+                    DomainError::InvalidInput("x-ember-project cannot be read".into())
+                })?),
+                None => None,
+            };
+            state.new_content_project(named).await?
+        }
     };
     let meta = state
         .artifacts
-        .put(filename, content_type, &body, caller.id(), project_id)
+        .put(filename, content_type, &body, caller.id(), &project_id)
         .await?;
     Ok((StatusCode::CREATED, Json(meta)))
 }

@@ -361,8 +361,8 @@ async fn a_broken_agent_does_not_hold_up_itself_or_others() {
     assert_writable(&repo, COL_AGENT_SECRETS, &broken).await;
 }
 
-/// Thirty first requests of one agent, spread over `servers`. All succeed, and
-/// those that waited find the document and start no transaction of their own.
+/// Thirty first requests of one agent, spread over `servers`. All succeed and
+/// one document is left. How many transactions that takes depends on timing.
 async fn thirty_at_once(servers: usize, rounds: usize) {
     let repo = firestore().await;
     for round in 0..rounds {
@@ -371,7 +371,6 @@ async fn thirty_at_once(servers: usize, rounds: usize) {
         let hubs: Vec<_> = (0..servers)
             .map(|_| FirestoreRepository::from_db(repo.db.clone()))
             .collect();
-        let (log, guard) = capture(false);
         let mut asked = tokio::task::JoinSet::new();
         for n in 0..30 {
             let (hub, key) = (hubs[n % servers].clone(), key.clone());
@@ -381,12 +380,54 @@ async fn thirty_at_once(servers: usize, rounds: usize) {
             let agent = outcome.unwrap_or_else(|err| panic!("round {round}, {n}: {err}"));
             assert_eq!(agent.id, id);
         }
-        drop(guard);
-        // How many collide depends on timing. Without the second read every
-        // request starts at least one.
-        let started = log.text().matches("new transaction").count();
-        assert!((1..30).contains(&started), "{started} transactions");
+        let active = FirestoreRepository::active_keys(&repo.db, &id)
+            .await
+            .expect("keys");
+        let hashes: Vec<_> = active.into_iter().map(|(hash, _)| hash).collect();
+        assert_eq!(hashes, [key]);
     }
+}
+
+/// A second request that arrives while the first one adds the document waits
+/// for its turn, reads again and starts no transaction.
+#[tokio::test]
+#[ignore = "needs the Firestore emulator"]
+async fn a_request_that_waited_for_its_turn_starts_no_transaction() {
+    let repo = firestore().await;
+    let (id, key) = old_agent(&repo).await;
+    let request = |repo: &FirestoreRepository| {
+        let (repo, key) = (repo.clone(), key.clone());
+        tokio::spawn(async move { repo.authenticate_agent_key(&key).await })
+    };
+    let limit = Duration::from_secs(20);
+
+    let gate = repo.pause_next();
+    let first = request(&repo);
+    // It has the turn and its transaction, and has written nothing.
+    tokio::time::timeout(limit, gate.reached())
+        .await
+        .expect("the first request");
+    tokio::time::timeout(limit, repo.queued.notified())
+        .await
+        .expect("its turn");
+
+    let (log, guard) = capture(false);
+    let mut second = request(&repo);
+    tokio::time::timeout(limit, repo.queued.notified())
+        .await
+        .expect("the second request does not wait for a turn");
+    // It cannot go on while the first holds the turn, however long this is.
+    // Without the turn it starts its own transaction within this time.
+    let early = tokio::time::timeout(Duration::from_secs(2), &mut second).await;
+    assert!(early.is_err(), "the second request did not wait");
+    assert!(!log.text().contains("new transaction"), "a transaction");
+
+    gate.resume();
+    let first = first.await.expect("join").expect("first");
+    let second = second.await.expect("join").expect("second");
+    drop(guard);
+    assert_eq!((first.id, second.id), (id.clone(), id));
+    assert!(!log.text().contains("new transaction"), "a transaction");
 }
 
 #[tokio::test]

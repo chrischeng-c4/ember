@@ -350,6 +350,7 @@ fn begin_save(state: WorkspaceState) -> Option<(PutMemoryRequest, u64)> {
     state.memory_errors.1.set(MemoryErrors::default());
     state.memory_saving.1.set(true);
     let request = PutMemoryRequest {
+        project_id: None,
         id: None,
         scope: MemoryScope::Shared,
         title,

@@ -63,6 +63,8 @@ Set `EMBER_FIRESTORE_DATABASE`, or `firestore_database` in the config file, to u
 
 `ember-hub projects backfill` adds the project to what was stored before projects, and `ember-hub projects backfill --check` verifies it. It runs as a one-time job with the settings of the server. See [Projects](docs/design/projects.md), sections 8.2 and 8.6.
 
+Set `EMBER_PROJECTS=on` to let people create a second [project](docs/design/projects.md). It is off by default; read section 8.5 of that document before you turn it on.
+
 When `EMBER_CONFIG_PATH` is set, the file must exist and be valid JSON, or the server does not start.
 
 Do not set `FIREBASE_AUTH_EMULATOR_HOST` in production. It turns on emulator mode, where the server accepts unsigned tokens, so anybody can sign in as any user. The server refuses to start in emulator mode when the project ID does not start with `demo-`, or when it runs on Cloud Run or App Engine. It cannot detect other hosts, such as a virtual machine or Kubernetes, so keep this variable out of every production configuration.

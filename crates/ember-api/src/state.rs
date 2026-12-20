@@ -4,8 +4,9 @@ use std::time::{Duration, Instant};
 
 use ember_domain::{
     AgentPresence, AgentProfile, ArtifactMeta, AttachmentRef, ClientConfig, DEFAULT_PROJECT_ID,
-    DomainError, ProjectSummary, can_be_document_id, ensure_assignable, mention_candidates,
-    mentioned_in_project, same_project, should_offload_content,
+    DomainError, Project, ProjectStatus, ProjectSummary, can_be_document_id, choose_project,
+    ensure_assignable, ensure_project_open, mention_candidates, mentioned_in_project, same_project,
+    should_offload_content,
 };
 use ember_infra::{
     AgentAuth, ArtifactStore, EmberInfra, EmberRuntimeConfig, HumanAuth, PushEvent, PushNotifier,
@@ -14,10 +15,13 @@ use ember_infra::{
 use tracing::warn;
 
 use crate::presence::PresenceThrottle;
+use crate::projects::general_without_document;
 
 const OFFLOAD_PREVIEW_BYTES: usize = 4096;
 /// How old the copy of a project may be (`docs/design/projects.md`, section 9).
 const PROJECT_COPY_AGE: Duration = Duration::from_secs(60);
+/// How much of a project name a notification title shows.
+const TITLE_PROJECT_CHARS: usize = 40;
 
 /// Shared application state injected into `ember-api` Axum handlers.
 pub struct AppState {
@@ -29,7 +33,7 @@ pub struct AppState {
     pub human_auth: HumanAuth,
     pub agent_auth: AgentAuth,
     pub client_config: ClientConfig,
-    projects: Mutex<HashMap<String, (Instant, Option<ProjectSummary>)>>,
+    projects: Mutex<HashMap<String, (Instant, ProjectSummary)>>,
     presence_written: PresenceThrottle,
 }
 
@@ -55,7 +59,7 @@ impl AppState {
         &self,
         id: &str,
     ) -> Result<Option<ProjectSummary>, DomainError> {
-        let copy = |projects: &Mutex<HashMap<String, (Instant, Option<ProjectSummary>)>>| {
+        let copy = |projects: &Mutex<HashMap<String, (Instant, ProjectSummary)>>| {
             let projects = projects.lock().unwrap_or_else(PoisonError::into_inner);
             projects
                 .get(id)
@@ -63,17 +67,69 @@ impl AppState {
                 .map(|(_, project)| project.clone())
         };
         if let Some(project) = copy(&self.projects) {
-            return Ok(project);
+            return Ok(Some(project));
         }
         let project = match self.repo.get_project(id).await? {
             Some(project) => Some(project.into()),
             None => same_project(id, DEFAULT_PROJECT_ID).then(ProjectSummary::general),
         };
+        // A missing one is not kept: another instance may create it any time.
+        if let Some(project) = &project {
+            self.projects
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .insert(id.to_owned(), (Instant::now(), project.clone()));
+        }
+        Ok(project)
+    }
+
+    /// After a change of a project on this instance.
+    pub(crate) fn forget_project(&self, id: &str) {
         self.projects
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
-            .insert(id.to_owned(), (Instant::now(), project.clone()));
-        Ok(project)
+            .remove(id);
+    }
+
+    /// The stored project that a person names, `404` if there is none.
+    pub(crate) async fn named_project(&self, id: &str) -> Result<Project, DomainError> {
+        match self.repo.get_project(id).await? {
+            Some(project) => Ok(project),
+            // General exists before its document does.
+            None if id == DEFAULT_PROJECT_ID => Ok(general_without_document()),
+            None => Err(DomainError::NotFound(format!("project {id}"))),
+        }
+    }
+
+    /// Refuses work in an archived project. The status may be 60 seconds old
+    /// (section 9); tasks are checked in their transaction instead.
+    pub(crate) async fn ensure_open(&self, project_id: &str) -> Result<(), DomainError> {
+        let id = if project_id.is_empty() {
+            DEFAULT_PROJECT_ID
+        } else {
+            project_id
+        };
+        match self.project_summary(id).await? {
+            Some(project) if project.status == ProjectStatus::Archived => Err(
+                DomainError::ProjectArchived("this project is archived".into()),
+            ),
+            _ => Ok(()),
+        }
+    }
+
+    /// The project of new content of a person (sections 3.2 and 8.4).
+    pub(crate) async fn new_content_project(
+        &self,
+        named: Option<&str>,
+    ) -> Result<String, DomainError> {
+        let named = named.map(str::trim).filter(|id| !id.is_empty());
+        let counter = match named {
+            Some(_) => None,
+            None => self.repo.project_counter().await?,
+        };
+        let id = choose_project(named, counter)?;
+        ensure_project_open(Some(&self.named_project(&id).await?))?;
+        Ok(id)
     }
 
     /// Records a poll in `agent_presence`, at most every 45 seconds while it
@@ -189,9 +245,28 @@ impl AppState {
             .any(|allowed| allowed == uid)
     }
 
+    /// Names the project in the title when there are several (section 5.4).
+    /// `false`: an archived project sends nothing (section 9).
+    async fn name_project(&self, event: &mut PushEvent) -> Result<bool, DomainError> {
+        let Some(id) = event.project_id.as_deref() else {
+            return Ok(true);
+        };
+        let Some(project) = self.project_summary(id).await? else {
+            return Ok(true);
+        };
+        if project.status == ProjectStatus::Archived {
+            return Ok(false);
+        }
+        if (self.repo.project_counter().await?).is_some_and(|c| c.active > 1) {
+            let name: String = project.name.chars().take(TITLE_PROJECT_CHARS).collect();
+            event.title = format!("{name} · {}", event.title);
+        }
+        Ok(true)
+    }
+
     /// Sends a push notification best-effort, logging a warning on failure.
     /// Recipients who may not sign in are dropped here.
-    pub async fn notify_best_effort(&self, uids: &[String], event: PushEvent) {
+    pub async fn notify_best_effort(&self, uids: &[String], mut event: PushEvent) {
         let uids: Vec<String> = uids
             .iter()
             .filter(|uid| self.may_receive_push(uid))
@@ -199,6 +274,11 @@ impl AppState {
             .collect();
         if uids.is_empty() {
             return;
+        }
+        match self.name_project(&mut event).await {
+            Ok(true) => {}
+            Ok(false) => return,
+            Err(err) => warn!(%err, "the project of a notification was not read"),
         }
         if let Err(err) = self.push.notify_users(&uids, event).await {
             warn!(%err, "failed to deliver push notification");
