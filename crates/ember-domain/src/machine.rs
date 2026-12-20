@@ -38,6 +38,15 @@ impl FromStr for Enrollment {
     }
 }
 
+/// The setting `EMBER_CLIENT_IP_FROM_RIGHT`: which entry of `X-Forwarded-For`
+/// is the caller.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ClientIpFromRight {
+    Off,
+    /// 1 is the last entry.
+    Position(u32),
+}
+
 /// The machine id of a credential with the right form.
 pub fn machine_credential_id(raw: &str) -> Option<Uuid> {
     let hex = |text: &str, length: usize| {

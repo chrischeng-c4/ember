@@ -17,8 +17,8 @@ pub use api_key::{
 };
 pub use error::{ApiErrorBody, DomainError};
 pub use machine::{
-    Enrollment, MACHINE_CREDENTIAL_PREFIX, USER_CODE_ALPHABET, machine_credential_id,
-    normalize_user_code, show_user_code,
+    ClientIpFromRight, Enrollment, MACHINE_CREDENTIAL_PREFIX, USER_CODE_ALPHABET,
+    machine_credential_id, normalize_user_code, show_user_code,
 };
 pub use model::*;
 pub use project::{

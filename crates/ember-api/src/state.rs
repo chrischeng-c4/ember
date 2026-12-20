@@ -2,6 +2,8 @@ use std::collections::HashMap;
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::{Duration, Instant};
 
+use chrono::{DateTime, Utc};
+
 use ember_domain::{
     AgentPresence, AgentProfile, ArtifactMeta, AttachmentRef, ClientConfig, DEFAULT_PROJECT_ID,
     DomainError, Project, ProjectStatus, ProjectSummary, can_be_document_id, choose_project,
@@ -35,7 +37,12 @@ pub struct AppState {
     pub client_config: ClientConfig,
     projects: Mutex<HashMap<String, (Instant, ProjectSummary)>>,
     presence_written: PresenceThrottle,
+    /// The time, so that a test can move it.
+    pub(crate) clock: Clock,
 }
+
+/// Where enrollment takes the time from.
+pub type Clock = Arc<dyn Fn() -> DateTime<Utc> + Send + Sync>;
 
 impl AppState {
     /// Constructs [`AppState`] from an assembled [`EmberInfra`].
@@ -50,7 +57,15 @@ impl AppState {
             client_config: infra.client_config,
             projects: Mutex::default(),
             presence_written: PresenceThrottle::default(),
+            clock: Arc::new(Utc::now),
         }
+    }
+
+    /// For tests: enrollment takes the time from `clock`.
+    #[must_use]
+    pub fn with_clock(mut self, clock: Clock) -> Self {
+        self.clock = clock;
+        self
     }
 
     /// The project an agent is in, for its own replies. General exists before

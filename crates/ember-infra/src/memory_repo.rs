@@ -184,6 +184,10 @@ impl InMemoryRepository {
         self.hooks.lock().await.cancel_takes = Some(time);
     }
 
+    /// For tests: what no request can do before E3 and E4, revoke a machine or
+    /// give it places in use.
+    pub async fn alter_machine(&self, _machine_id: &str, _revoked: bool, _places_used: u32) {}
+
     async fn pause(&self, point: &'static str) {
         let gate = self.hooks.lock().await.pauses.remove(point);
         if let Some(gate) = gate {

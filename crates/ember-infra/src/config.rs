@@ -1,4 +1,4 @@
-use ember_domain::Enrollment;
+use ember_domain::{ClientIpFromRight, Enrollment};
 use std::path::PathBuf;
 use std::sync::Arc;
 
@@ -81,6 +81,9 @@ pub struct EmberRuntimeConfig {
     pub projects_enabled: bool,
     /// Whether machines can register agents. `off` unless configured.
     pub enrollment: Enrollment,
+    /// Where the address of a caller is in `X-Forwarded-For`
+    /// (`EMBER_CLIENT_IP_FROM_RIGHT`). Needed with enrollment `on`.
+    pub client_ip_from_right: Option<ClientIpFromRight>,
 }
 
 /// Assembled infrastructure dependencies ready to inject into the HTTP API layer.
@@ -286,6 +289,7 @@ impl EmberRuntimeConfig {
             use_in_memory_repo,
             projects_enabled,
             enrollment,
+            client_ip_from_right: None,
         })
     }
 
@@ -441,6 +445,7 @@ mod tests {
             use_in_memory_repo: true,
             projects_enabled: false,
             enrollment: Enrollment::Off,
+            client_ip_from_right: None,
         };
 
         let client = cfg.client_config();
@@ -480,6 +485,7 @@ mod tests {
             use_in_memory_repo: true,
             projects_enabled: false,
             enrollment: Enrollment::Off,
+            client_ip_from_right: None,
         };
 
         let infra = cfg.build_infra().await.expect("build infra");
@@ -511,6 +517,7 @@ mod tests {
             use_in_memory_repo: true,
             projects_enabled: false,
             enrollment: Enrollment::Off,
+            client_ip_from_right: None,
         }
     }
 
