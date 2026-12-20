@@ -38,6 +38,7 @@ const PREFIXES: [&str; 2] = ["/api/v1", "/api"];
 struct CountingFiles {
     inner: LocalArtifactStore,
     reads: AtomicUsize,
+    metas: AtomicUsize,
 }
 
 #[async_trait]
@@ -61,6 +62,7 @@ impl ArtifactStore for CountingFiles {
     }
 
     async fn meta(&self, artifact_id: &str) -> Result<ArtifactMeta, DomainError> {
+        self.metas.fetch_add(1, Ordering::SeqCst);
         self.inner.meta(artifact_id).await
     }
 
@@ -161,6 +163,7 @@ impl Fixture {
         let files = Arc::new(CountingFiles {
             inner: LocalArtifactStore::new(&data_dir),
             reads: AtomicUsize::new(0),
+            metas: AtomicUsize::new(0),
         });
         let allowed = vec![PERSON.to_owned()];
         let config = EmberRuntimeConfig {
@@ -1243,7 +1246,90 @@ on_both_repositories!(
     at_most_twenty_slugs_are_looked_up,
     reserved_words_call_nobody,
     an_empty_project_is_general,
+    a_task_takes_a_limited_number_of_files,
+    a_memory_given_to_a_foreign_agent_stays_in_its_project,
+    one_push_for_each_request,
 );
+
+async fn a_task_takes_a_limited_number_of_files(f: &Fixture) {
+    let complete = |task: &str| format!("/api/v1/agent/tasks/{task}/complete");
+    let body = |ids: &[String]| json!({"result_summary": "done", "artifact_ids": ids});
+    let unknown: Vec<String> = (0..101).map(|_| id()).collect();
+
+    let task = f.running_task(&f.my_thread, &f.mine).await;
+    let before = f.stored().await;
+    let looked_up = f.files.metas.load(Ordering::SeqCst);
+    let reply = f.post(&complete(&task), &f.mine.key, body(&unknown)).await;
+    assert_eq!(reply.status, StatusCode::BAD_REQUEST, "{}", reply.body);
+    assert_eq!(reply.json()["code"], "INVALID_INPUT");
+    assert!(reply.body.contains("at most 100"), "{}", reply.body);
+    assert_eq!(f.files.metas.load(Ordering::SeqCst), looked_up);
+    assert_eq!(f.stored().await, before);
+
+    // The project of the task is checked first.
+    let foreign = f.running_task(&f.their_thread, &f.theirs).await;
+    let reply = f
+        .post(&complete(&foreign), &f.mine.key, body(&unknown))
+        .await;
+    assert_eq!(reply.status, StatusCode::NOT_FOUND, "{}", reply.body);
+
+    // Repeated ids count once, and are read and stored once.
+    let file = f.file(&f.mine.key).await;
+    let looked_up = f.files.metas.load(Ordering::SeqCst);
+    let repeated = vec![file.clone(); 101];
+    let reply = f.post(&complete(&task), &f.mine.key, body(&repeated)).await;
+    assert_eq!(reply.status, StatusCode::OK, "{}", reply.body);
+    assert_eq!(reply.json()["artifact_ids"], json!([file]));
+    assert_eq!(f.files.metas.load(Ordering::SeqCst), looked_up + 1);
+
+    // A hundred files are accepted.
+    let mut files = Vec::new();
+    for _ in 0..100 {
+        files.push(f.file(&f.mine.key).await);
+    }
+    let task = f.running_task(&f.my_thread, &f.mine).await;
+    let reply = f.post(&complete(&task), &f.mine.key, body(&files)).await;
+    assert_eq!(reply.status, StatusCode::OK, "{}", reply.body);
+    assert_eq!(reply.json()["artifact_ids"], json!(files));
+}
+
+async fn a_memory_given_to_a_foreign_agent_stays_in_its_project(f: &Fixture) {
+    let note = f.note(&f.person, "note").await;
+    let body = json!({"id": note, "scope": {"agent": f.theirs.id}, "title": "t", "summary": "s"});
+    let reply = f.post("/api/v1/memories", &f.person, body).await;
+    assert_eq!(reply.status, StatusCode::CREATED, "{}", reply.body);
+    assert_eq!(reply.json()["project_id"], "default");
+
+    for agent in [&f.mine, &f.theirs] {
+        let listed = f.get("/api/v1/memories", &agent.key).await.json();
+        assert_eq!(listed, json!([]), "{}", agent.slug);
+    }
+}
+
+/// A push follows the write; a write that is tried again does not repeat it.
+async fn one_push_for_each_request(f: &Fixture) {
+    let pushes = || async { f.notifier.recorded().await.len() };
+    let uri = format!("/api/v1/agent/threads/{}/messages", f.my_thread);
+    let before = pushes().await;
+    let post = |i: u8| f.post(&uri, &f.mine.key, json!({"content": format!("{i}")}));
+    let replies = tokio::join!(post(0), post(1), post(2), post(3));
+    let replies = [replies.0, replies.1, replies.2, replies.3];
+    let written = replies
+        .iter()
+        .filter(|reply| reply.status == StatusCode::CREATED)
+        .count();
+    assert_eq!(written, 4);
+    assert_eq!(pushes().await, before + written);
+
+    let task = f.running_task(&f.my_thread, &f.mine).await;
+    let before = pushes().await;
+    let uri = format!("/api/v1/agent/tasks/{task}/complete?post_to_thread=true");
+    let reply = f
+        .post(&uri, &f.mine.key, json!({"result_summary": "done"}))
+        .await;
+    assert_eq!(reply.status, StatusCode::OK, "{}", reply.body);
+    assert_eq!(pushes().await, before + 1);
+}
 
 // ---------------------------------------------------------------------------
 // Firestore only
@@ -1294,6 +1380,89 @@ async fn firestore_checks_the_project_inside_the_transaction() {
     let stored = f.repo.get_task(&task_id).await.expect("task");
     assert_eq!(stored.project_id, OTHER);
     assert_eq!(stored.claimed_by_agent_id, None);
+}
+
+/// The record of the assigned agent changes while the task is created. The
+/// check is in the transaction that writes the task, so it sees the change.
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "needs the Firestore emulator"]
+async fn firestore_checks_the_assignee_inside_the_transaction() {
+    use firestore::FirestoreConsistencySelector;
+
+    let (f, firestore) = Fixture::firestore().await;
+    let db = firestore.db();
+    let mut tx = db.begin_transaction().await.expect("tx");
+    let locked = db.clone_with_consistency_selector(FirestoreConsistencySelector::Transaction(
+        tx.transaction_id().clone(),
+    ));
+    let mut agent: AgentProfile = locked
+        .fluent()
+        .select()
+        .by_id_in("agents")
+        .obj()
+        .one(&f.mine.id)
+        .await
+        .expect("read")
+        .expect("agent");
+    agent.project_id = OTHER.to_owned();
+    agent.status = AgentStatus::Revoked;
+
+    let body = json!({
+        "thread_id": f.my_thread, "title": "Task", "assigned_agent_id": f.mine.id,
+    });
+    let create = f.post("/api/v1/tasks", &f.person, body);
+    let change = async {
+        // Long enough for the creation to reach the locked document.
+        tokio::time::sleep(std::time::Duration::from_millis(500)).await;
+        db.fluent()
+            .update()
+            .in_col("agents")
+            .document_id(&f.mine.id)
+            .object(&agent)
+            .add_to_transaction(&mut tx)
+            .expect("stage");
+        tx.commit().await.expect("commit");
+    };
+    let (reply, ()) = tokio::join!(create, change);
+
+    assert_eq!(reply.status, StatusCode::CONFLICT, "{}", reply.body);
+    assert_eq!(reply.json()["code"], "AGENT_NOT_IN_PROJECT");
+    assert!(
+        f.repo
+            .list_tasks(None, None)
+            .await
+            .expect("tasks")
+            .is_empty()
+    );
+}
+
+/// New agents cannot share a slug, but two creations at once can (projects
+/// section 6), so the second one is renamed in the store.
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "needs the Firestore emulator"]
+async fn firestore_the_same_slug_in_two_projects() {
+    let (f, firestore) = Fixture::firestore().await;
+    let here = f.agent("twin", "default").await;
+    let there = f.agent("twin-2", OTHER).await;
+    let mut profile = f.repo.get_agent(&there.id).await.expect("agent");
+    profile.slug = "twin".to_owned();
+    firestore
+        .db()
+        .fluent()
+        .update()
+        .in_col("agents")
+        .document_id(&there.id)
+        .object(&profile)
+        .execute::<AgentProfile>()
+        .await
+        .expect("rename");
+
+    for (thread, agent) in [(&f.my_thread, &here), (&f.their_thread, &there)] {
+        let body = json!({"content": "@twin hi", "dispatch_task": {}});
+        let message = say(&f, thread, body).await;
+        assert_eq!(message["mentions"], json!(["twin"]));
+        assert_eq!(assignee(&f, &message).await, Some(agent.id.clone()));
+    }
 }
 
 /// Projects section 10.3: a later query on `scope` finds what is stored.

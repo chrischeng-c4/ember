@@ -2,9 +2,9 @@
 
 use chrono::Utc;
 use ember_domain::{
-    AgentProfile, ArtifactMeta, DEFAULT_PROJECT_ID, DomainError, MemoryActor, MemoryEntry, Project,
-    ProjectStatus, RESERVED_AGENT_SLUGS, Task, Thread, authorize_memory_put, clean_name,
-    project_slug_candidates, same_project,
+    AgentProfile, AgentStatus, ArtifactMeta, DEFAULT_PROJECT_ID, DomainError, MemoryActor,
+    MemoryEntry, Project, ProjectStatus, RESERVED_AGENT_SLUGS, Task, Thread, authorize_memory_put,
+    clean_name, mention_candidates, mentioned_in_project, project_slug_candidates, same_project,
 };
 use serde_json::{Value, json};
 
@@ -274,4 +274,35 @@ fn one_function_compares_projects() {
     assert!(same_project("", DEFAULT_PROJECT_ID));
     assert!(same_project(DEFAULT_PROJECT_ID, ""));
     assert!(!same_project("", "p-atlas"));
+}
+
+#[test]
+fn the_same_slug_in_two_projects_means_the_agent_of_that_project() {
+    let now = Utc::now();
+    let agent = |id: &str, project_id: &str| AgentProfile {
+        id: id.into(),
+        project_id: project_id.into(),
+        name: "Twin".into(),
+        slug: "twin".into(),
+        description: String::new(),
+        capabilities: Vec::new(),
+        status: AgentStatus::Active,
+        key_prefix: "emb_0000".into(),
+        last_polled_at: None,
+        created_at: now,
+        updated_at: now,
+        revoked_at: None,
+    };
+    let found = [
+        agent("in-general", DEFAULT_PROJECT_ID),
+        agent("in-atlas", "p-atlas"),
+    ];
+    let candidates = mention_candidates("@twin hi");
+    for (project, id) in [(DEFAULT_PROJECT_ID, "in-general"), ("p-atlas", "in-atlas")] {
+        assert_eq!(
+            mentioned_in_project(candidates.clone(), &found, project),
+            [("twin".to_owned(), id.to_owned())]
+        );
+    }
+    assert!(mentioned_in_project(candidates, &found, "p-other").is_empty());
 }
