@@ -1,9 +1,9 @@
 # Agent enrollment
 
-**Status: Approved by the repository owner on 2026-12-20, with the design boards. No code implements it yet.** Section 18.1 has the decisions.
+**Status: Approved by the repository owner on 2026-12-20, with the design boards. Of the delivery plan in section 17, E1 is built; no machine can register yet.** Section 18.1 has the decisions.
 Issue: [#43](https://github.com/chrischeng-c4/ember/issues/43), epic [#42](https://github.com/chrischeng-c4/ember/issues/42).
 
-In this document, **Current** means what the code does today. Everything else is the approved design, which is not built yet.
+In this document, **Current** means what the code does today. Apart from E1 (section 17), everything else is the approved design, which is not built yet.
 *Connector protocol* means the approved design in [agent-connector-protocol.md](agent-connector-protocol.md) (epic [#23](https://github.com/chrischeng-c4/ember/issues/23)). Both designs use the same agents and the same agent keys. Section 16 lists what it had to change; it contains these changes now.
 *Projects* means the approved design in [projects.md](projects.md) (epic [#48](https://github.com/chrischeng-c4/ember/issues/48)). It defines what a project is, its fields and its error codes. This document only says how registration uses it, in section 5.4.
 
@@ -269,7 +269,7 @@ The counts are on the machine record and change in the same transaction as the r
 
 ### 5.2 One key, one agent
 
-Today nothing in the database makes a key hash unique. The new collection `agent_keys/{key_hash}` does. The hash is the document id. The content is the agent id, the machine id, the key version and a state: `active`, `replaced` or `revoked`. **A document is never deleted and never becomes `active` again.**
+Before E1 nothing in the database made a key hash unique. The collection `agent_keys/{key_hash}` does. The hash is the document id. The content is the agent id, the machine id, the key version and a state: `active`, `replaced` or `revoked`. **A document is never deleted and never becomes `active` again.**
 
 | Action | In one transaction |
 |---|---|
@@ -336,6 +336,7 @@ The slug of a registered agent always ends with a part of its agent id:
 - **A slug is never given to another agent**, also after a revoke. An old `@coder-7b21` never points to someone else.
 - **Short names cannot be used up.** Only a human gets a slug without the id part, by creating an agent in the web UI. A stolen credential can therefore not take `coder` or `reviewer`. What it takes are names with an id part, at most 3,000, and nobody else needs those.
 - Agents that a human creates keep today's rule: the plain slug, or `409` if it is taken. `all`, `everyone`, `here`, `system` and `ember` are reserved: a person who creates an agent with such a slug gets `400 INVALID_INPUT`, from P3 of projects.md on. Its section 6 also says what happens to an agent that already has one of these slugs. Registered agents are not affected, because their slug always has an id part.
+- The name of an agent that a human creates is cleaned as in section 5, so it has 1 to 64 characters, and its slug is cut to 40 characters.
 
 The price is a longer name, `@coder-7b21` in place of `@coder`. Most of them would need a suffix anyway, because sessions often have the same name.
 
