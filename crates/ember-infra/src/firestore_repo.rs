@@ -1732,20 +1732,43 @@ impl FirestoreRepository {
 
     /// Writes only `project_id`, and only to a document that still exists
     /// without one: the same id may have been stored again since it was listed.
-    /// The write requires that the document did not change since it was read.
-    /// It holds no lock, so it never makes a write of the server fail. `true`
-    /// if it was written.
+    /// `true` if it was written.
     async fn set_default_project(&self, collection: &str, id: &str) -> Result<bool, DomainError> {
+        match self.without_project_since(collection, id).await? {
+            Some(read_at) => self.write_default_project(collection, id, read_at).await,
+            None => Ok(false),
+        }
+    }
+
+    /// The `update_time` of a document that exists and names no project.
+    async fn without_project_since(
+        &self,
+        collection: &str,
+        id: &str,
+    ) -> Result<Option<DateTime<Utc>>, DomainError> {
         let Some(stored) = read_in::<ProjectRef>(&self.db, collection, id).await? else {
-            return Ok(false);
+            return Ok(None);
         };
         if stored.project_id.is_some_and(|id| !id.is_empty()) {
-            return Ok(false);
+            return Ok(None);
         }
-        let read_at = stored
+        stored
             .stored_at
-            .ok_or_else(|| DomainError::Internal("a document without update_time".into()))?;
-        self.db
+            .map(Some)
+            .ok_or_else(|| DomainError::Internal("a document without update_time".into()))
+    }
+
+    /// The write of [`Self::set_default_project`]. It requires that the document
+    /// did not change since `read_at`, and holds no lock, so it never makes a
+    /// write of the server fail.
+    async fn write_default_project(
+        &self,
+        collection: &str,
+        id: &str,
+        read_at: DateTime<Utc>,
+    ) -> Result<bool, DomainError> {
+        let outcome = self
+            .db
             .fluent()
             .update()
             .fields(["project_id"])
@@ -1758,8 +1781,19 @@ impl FirestoreRepository {
             })
             .execute::<ProjectRef>()
             .await
-            .map(|_| true)
-            .map_err(map_fs_err)
+            .map(drop)
+            .map_err(map_fs_err);
+        written_unless_gone(outcome)
+    }
+}
+
+/// `false` for a document that is gone: the backfill leaves it out. A store
+/// may also refuse the condition instead, which is a conflict and is retried.
+fn written_unless_gone(outcome: Result<(), DomainError>) -> Result<bool, DomainError> {
+    match outcome {
+        Ok(()) => Ok(true),
+        Err(DomainError::NotFound(_)) => Ok(false),
+        Err(err) => Err(err),
     }
 }
 
@@ -1887,6 +1921,10 @@ impl ProjectStore for FirestoreRepository {
         Ok(ids)
     }
 }
+
+#[cfg(test)]
+#[path = "firestore_repo/backfill_write_tests.rs"]
+mod backfill_write_tests;
 
 #[cfg(test)]
 mod tests {
