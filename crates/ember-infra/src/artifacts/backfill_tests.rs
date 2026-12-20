@@ -113,6 +113,81 @@ async fn local_files_that_are_gone_stay_gone() {
     let _ = fs::remove_dir_all(&dir).await;
 }
 
+/// Metadata whose `project_id` names nothing.
+fn without_a_project(value: &str) -> String {
+    OLD.replacen('{', &format!("{{\"project_id\":{value},"), 1)
+}
+
+const NOTHING: [&str; 2] = ["\"\"", "null"];
+
+#[tokio::test]
+async fn local_metadata_with_an_empty_or_null_project_is_filled() {
+    let (store, dir) = local();
+    for value in NOTHING {
+        fs::write(store.meta_path("old"), without_a_project(value))
+            .await
+            .expect("meta");
+        let dry = store.fill_project("old", false).await.expect("dry");
+        assert_eq!(dry, FileState::Missing, "{value}");
+        let filled = store.fill_project("old", true).await.expect("fill");
+        assert_eq!(filled, FileState::Filled, "{value}");
+        assert_filled(&fs::read(store.meta_path("old")).await.expect("read"));
+    }
+    let _ = fs::remove_dir_all(&dir).await;
+}
+
+#[tokio::test]
+async fn gcs_metadata_with_an_empty_or_null_project_is_filled() {
+    for value in NOTHING {
+        let bucket = old_bucket();
+        bucket
+            .lock()
+            .unwrap()
+            .put(META, without_a_project(value).as_bytes());
+        let store = gcs(Arc::clone(&bucket)).await;
+        let dry = store.fill_project("old", false).await.expect("dry");
+        assert_eq!(dry, FileState::Missing, "{value}");
+        let filled = store.fill_project("old", true).await.expect("fill");
+        assert_eq!(filled, FileState::Filled, "{value}");
+        assert_filled(&bucket.lock().unwrap().objects[META].1);
+    }
+}
+
+/// The file is deleted after it was read, before it is replaced.
+#[tokio::test]
+async fn local_metadata_deleted_before_the_write_is_not_created_again() {
+    let (store, dir) = local();
+    let state = store.replace_metadata("gone", b"{}".to_vec()).await;
+    assert_eq!(state, FileState::Deleted);
+    assert_eq!(std::fs::read_dir(&store.root).expect("dir").count(), 0);
+    let _ = fs::remove_dir_all(&dir).await;
+}
+
+#[tokio::test]
+async fn a_failed_gcs_request_does_not_name_the_bucket() {
+    let closed = std::net::TcpListener::bind("127.0.0.1:0")
+        .expect("bind")
+        .local_addr()
+        .expect("address");
+    let mut store = gcs(Shared::default()).await;
+    store.api_base = format!("http://{closed}");
+    store.bucket = "private-bucket-name".into();
+
+    let listed = store.list_files().await.expect_err("list");
+    let filled = store.fill_project("old", true).await.expect_err("fill");
+    for error in [listed, filled] {
+        let text = error.to_string();
+        assert!(!text.contains("private-bucket-name"), "{text}");
+        assert!(!text.contains("http://"), "{text}");
+    }
+}
+
+#[tokio::test]
+async fn each_file_store_has_its_kind() {
+    assert_eq!(LocalArtifactStore::new("x").kind(), "local");
+    assert_eq!(GcsArtifactStore::new("x").kind(), "gcs");
+}
+
 #[tokio::test]
 async fn a_local_store_without_files_is_empty() {
     let store = LocalArtifactStore::new(std::env::temp_dir().join(Uuid::new_v4().to_string()));

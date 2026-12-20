@@ -1727,8 +1727,16 @@ impl FirestoreRepository {
         Ok(Ok(()))
     }
 
-    /// Writes only `project_id`, to a document that exists.
-    async fn set_default_project(&self, collection: &str, id: &str) -> Result<(), DomainError> {
+    /// Writes only `project_id`, and only to a document that still exists
+    /// without one: the same id may have been stored again since it was listed.
+    /// `true` if it was written.
+    async fn set_default_project(&self, collection: &str, id: &str) -> Result<bool, DomainError> {
+        let (mut tx, tx_db) = self.begin_tx().await?;
+        let stored = read_in::<ProjectRef>(&tx_db, collection, id).await?;
+        if !stored.is_some_and(|d| d.project_id.is_none_or(|id| id.is_empty())) {
+            let _ = tx.rollback().await;
+            return Ok(false);
+        }
         self.db
             .fluent()
             .update()
@@ -1739,10 +1747,10 @@ impl FirestoreRepository {
             .object(&ProjectRef {
                 project_id: Some(DEFAULT_PROJECT_ID.to_owned()),
             })
-            .execute::<ProjectRef>()
-            .await
-            .map(drop)
-            .map_err(map_fs_err)
+            .add_to_transaction(&mut tx)
+            .map_err(map_fs_err)?;
+        tx.commit().await.map_err(map_fs_err)?;
+        Ok(true)
     }
 }
 
@@ -1844,12 +1852,8 @@ impl ProjectStore for FirestoreRepository {
         let collection = collection_of(kind);
         let mut written = 0;
         for id in ids {
-            match retry_contention(|| self.set_default_project(collection, id)).await {
-                Ok(()) => written += 1,
-                // Deleted since it was listed.
-                Err(DomainError::NotFound(_)) => {}
-                Err(err) => return Err(err),
-            }
+            let wrote = retry_contention(|| self.set_default_project(collection, id)).await?;
+            written += usize::from(wrote);
         }
         Ok(written)
     }

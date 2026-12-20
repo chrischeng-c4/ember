@@ -316,12 +316,15 @@ hub projects backfill --check
 
 - It creates `projects/default` and its slug if they are missing.
 - **It creates `project_counters/hub` only if it does not exist**, before it ever writes `backfilled_at`. One transaction reads the counter and all projects, and creates the document from their number. An existing counter is never written, so a repeated run cannot overwrite the number of a creation or an archive at the same moment. While there is no counter, these are refused (section 2), so nothing can change between the count and the creation. Two runs at once: one creates it, the other finds it.
-- It adds `project_id: default` to each thread, task, agent and memory without the field. It writes **only this field** (field mask, and the document must exist), in batches. A change at the same moment is not lost.
+- It adds `project_id: default` to each thread, task, agent and memory without the field. It writes **only this field** (field mask), in groups, one transaction for each document: it reads the document again and writes only if it still exists and is still without the field. A change at the same moment is not lost, and a memory that was stored again under its id in another project keeps that project.
 - It adds `project_id: default` to the metadata of each file without the field, see below.
 - It can stop and run again. A second run changes nothing.
 - At the end it counts what is still without the field: threads, tasks, agents, memories and files. At zero, or when only accepted files are left (see below), it writes `backfilled_at` to `projects/default` and removes `backfill_failed_at`. Otherwise it writes `backfill_failed_at`, **leaves `backfilled_at` as it is**, ends with an error and prints the number of each kind.
 - It prints counts only, never content. `--list` also prints the ids of what is left.
+- The first line names the file store, `file store: gcs` or `file store: local`. **The operator checks this line**: `local` where the server uses a bucket means that the bucket is not set, and no file of the hub was looked at.
 - `--check` does the same scan and writes nothing. It ends with success only if nothing is left except accepted files, `backfilled_at` exists and there is no `backfill_failed_at`. It is the check before P6 is deployed (section 8.3).
+
+**The backfill does not compare `update_time`.** It only asks whether the field is missing, and fills in `default`. That is right as long as everything without the field belongs to General: true while only P1 and P2 write, because nothing else than General exists. **Check this again from P3 on**, when other projects can exist. It still holds then, because every server from P3 on keeps and writes the field, and the command writes only where the field is still missing when it writes. It does not hold if an instance below the oldest allowed version (section 8.3) has run after a second project was created: that one removes the field from content of other projects, and a backfill would move it to General. So before the run of section 8.3, when other projects exist, run `--dry-run` first. After a complete run it should find nothing; if it finds something, find the cause before running the command.
 
 **It may run only when no instance older than P1 gets requests any more.** It is safe next to P1 and newer, because these keep the field, always write it on new content, and `default` is the only value that something without it can have. Next to an older instance it is not: that one replaces whole documents in many places, for example the thread each time somebody opens it and the read mark is written. It would remove the field again just after the count said zero.
 
@@ -333,7 +336,7 @@ hub projects backfill --check
 2. Read each one with its generation number. If it has a `project_id`, go on.
 3. Add the field to the JSON and keep all other fields, also unknown ones. Write it back with the condition that the generation is still the same (`ifGenerationMatch`). If it is not, read it again.
 
-The content is neither read nor written, so ids, links and downloads do not change. The local store does the same with its files: it writes a new file and renames it.
+The content is neither read nor written, so ids, links and downloads do not change. The local store does the same with its files: it writes a new file and renames it. **For the local store this is best effort only**: a file system has no condition on a rename. The command checks that the metadata still exists just before it renames; a deletion between that check and the rename brings the metadata back. The local store is for development and for a single machine, where nothing deletes files by itself.
 
 The bucket may delete old files by itself, so a file can disappear while the command runs:
 
@@ -443,7 +446,7 @@ Running the backfill, the rules and the flags in production belongs to whoever d
 | Firestore rules | `projects`: allowlisted people read, nobody writes. `project_slugs` and `project_counters`: no access for clients. | Before P2 |
 | Indexes | None. One check against a real database that the `in` query on `agents.slug` and the archive query work without a new index. | Before P3 and P4 |
 | Environment variable | `EMBER_PROJECTS` = `off` (default) or `on` | P4. On in step 4 above. |
-| One-time command | `hub projects backfill --dry-run`, then `hub projects backfill` | After P1, when no older instance gets requests |
+| One-time command | `hub projects backfill --dry-run`, then `hub projects backfill`. Check that the output names the file store of the server (`file store: gcs` with a bucket). | After P1, when no older instance gets requests |
 | The same command again, then `hub projects backfill --check` | Both must succeed: nothing left, or only files that were accepted by id. If not, do not deploy P6. | Before P6 gets requests, each time |
 | To decide | Files that cannot be filled in: repair them, or accept them by id (section 8.2) | After the first backfill |
 | To watch | The warning of P6 at its start about the backfill. The server runs, but agents may miss content. | From P6 on |

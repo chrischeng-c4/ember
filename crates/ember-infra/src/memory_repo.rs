@@ -714,7 +714,9 @@ impl ProjectStore for InMemoryRepository {
                 ContentKind::Agent => state.agents.get_mut(id).map(|d| &mut d.project_id),
                 ContentKind::Memory => state.memories.get_mut(id).map(|d| &mut d.project_id),
             };
-            if let Some(field) = field {
+            if let Some(field) = field
+                && field.is_empty()
+            {
                 DEFAULT_PROJECT_ID.clone_into(field);
                 written += 1;
             }

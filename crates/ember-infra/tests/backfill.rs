@@ -55,6 +55,10 @@ fn broken() -> FileState {
 
 #[async_trait]
 impl FileBackfill for Files {
+    fn kind(&self) -> &'static str {
+        "gcs"
+    }
+
     async fn list_files(&self) -> Result<FileList, DomainError> {
         Ok(FileList {
             ids: self.states.lock().unwrap().keys().cloned().collect(),
@@ -700,6 +704,91 @@ async fn a_stopped_run_is_completed_by_the_next(hub: Hub) {
     assert!(report.success());
 }
 
+/// An empty value counts as none, and so does `null` where the store can hold it.
+async fn an_empty_project_id_is_filled(hub: Hub) {
+    let repo = hub.repo();
+    repo.create_thread(thread("empty", ""))
+        .await
+        .expect("thread");
+    repo.create_task(task("empty", "")).await.expect("task");
+    let (profile, secret) = agent("empty", "bot", "");
+    repo.create_agent(profile, secret).await.expect("agent");
+    repo.put_memory(&MemoryActor::Human, memory("empty", ""))
+        .await
+        .expect("memory");
+    let mut expected = vec!["empty".to_owned()];
+    if let Hub::Firestore(firestore) = &hub {
+        repo.create_thread(thread("null", "x"))
+            .await
+            .expect("thread");
+        firestore
+            .db()
+            .fluent()
+            .update()
+            .fields(["project_id"])
+            .in_col("threads")
+            .document_id("null")
+            .object(&json!({"project_id": null}))
+            .execute::<Value>()
+            .await
+            .expect("set null");
+        expected.push("null".to_owned());
+    }
+    assert_eq!(hub.missing().await[0].1, expected);
+
+    let report = run(&hub, &Files::default(), Mode::Run).await;
+
+    assert!(report.success(), "{:?}", report.failures);
+    assert_eq!(count(&report, ContentKind::Thread), expected.len());
+    for kind in [ContentKind::Task, ContentKind::Agent, ContentKind::Memory] {
+        assert_eq!(count(&report, kind), 1, "{kind:?}");
+    }
+    for id in &expected {
+        let stored = repo.get_thread(id).await.expect("thread");
+        assert_eq!(stored.project_id, "default");
+    }
+}
+
+/// A document that has a project by the time it is written keeps it: a memory
+/// can be deleted and stored again under its id after the listing.
+async fn a_project_given_after_the_listing_is_kept(hub: Hub) {
+    let repo = hub.repo();
+    repo.create_thread(thread("x", "p-atlas"))
+        .await
+        .expect("thread");
+    repo.create_task(task("x", "p-atlas")).await.expect("task");
+    let (profile, secret) = agent("x", "bot", "p-atlas");
+    repo.create_agent(profile, secret).await.expect("agent");
+    repo.put_memory(&MemoryActor::Human, memory("x", "p-atlas"))
+        .await
+        .expect("memory");
+
+    for kind in ContentKind::ALL {
+        let written = hub
+            .store()
+            .add_default_project(kind, &["x".to_owned()])
+            .await
+            .expect("fill");
+        assert_eq!(written, 0, "{kind:?}");
+    }
+    assert_eq!(repo.get_thread("x").await.expect("t").project_id, "p-atlas");
+    assert_eq!(repo.get_task("x").await.expect("t").project_id, "p-atlas");
+    assert_eq!(repo.get_agent("x").await.expect("a").project_id, "p-atlas");
+    let all = repo
+        .query_memories(&MemoryActor::Human, &MemoryQuery::default())
+        .await
+        .expect("query");
+    assert_eq!(all[0].project_id, "p-atlas");
+}
+
+async fn the_output_names_the_file_store(hub: Hub) {
+    for mode in [Mode::DryRun, Mode::Run, Mode::Check] {
+        let report = run(&hub, &Files::default(), mode).await;
+        let text = report.render(false);
+        assert!(text.lines().any(|line| line == "file store: gcs"), "{text}");
+    }
+}
+
 async fn a_document_deleted_after_the_listing_is_left_out(hub: Hub) {
     hub.old_memory("kept").await;
     let ids = ["gone".to_owned(), "kept".to_owned()];
@@ -751,6 +840,9 @@ scenarios!(
     the_output_has_counts_and_ids_only,
     a_stopped_run_is_completed_by_the_next,
     a_document_deleted_after_the_listing_is_left_out,
+    an_empty_project_id_is_filled,
+    a_project_given_after_the_listing_is_kept,
+    the_output_names_the_file_store,
 );
 
 // -----------------------------------------------------------------------------

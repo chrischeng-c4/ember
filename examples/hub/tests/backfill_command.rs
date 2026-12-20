@@ -8,6 +8,9 @@ use std::process::{Command, Output, Stdio};
 use std::sync::mpsc;
 use std::time::Duration;
 
+use ember_infra::{FirestoreRepository, ProjectStore};
+use serde_json::{Value, json};
+
 use run::output_within_limit;
 
 /// The executable with only the given settings.
@@ -93,4 +96,53 @@ fn without_arguments_the_server_starts() {
     let _ = server.kill();
     let _ = server.wait();
     assert_eq!(listens, Ok(true));
+}
+
+/// A write that the store refuses for another reason than a missing document.
+/// Needs the Firestore emulator: `scripts/e2e-emulator.sh` runs it.
+#[tokio::test]
+#[ignore = "needs the Firestore emulator"]
+async fn a_refused_write_fails_the_run_and_leaves_no_success_mark() {
+    let host = std::env::var("FIRESTORE_EMULATOR_HOST").expect("FIRESTORE_EMULATOR_HOST");
+    let database = std::env::var("EMBER_FIRESTORE_DATABASE").unwrap_or("(default)".into());
+    let project = format!("demo-hub-{}", std::process::id());
+    let repo = FirestoreRepository::connect(project.clone(), &database, Some(&host))
+        .await
+        .expect("connect");
+
+    // The largest document that the store takes: one more field is too much.
+    let mut size = 1_048_576;
+    loop {
+        let stored = repo
+            .db()
+            .fluent()
+            .insert()
+            .into("memories")
+            .document_id("full")
+            .object(&json!({"s": "x".repeat(size)}))
+            .execute::<Value>()
+            .await;
+        match stored {
+            Ok(_) => break,
+            Err(err) => assert!(size > 1_048_000, "{err}"),
+        }
+        size -= 4;
+    }
+
+    let output = hub(
+        &["projects", "backfill"],
+        &[
+            ("FIRESTORE_EMULATOR_HOST", &host),
+            ("EMBER_PROJECT_ID", &project),
+            ("EMBER_FIRESTORE_DATABASE", &database),
+        ],
+    );
+    assert_eq!(output.status.code(), Some(1), "{}", stderr(&output));
+    assert!(stderr(&output).contains("failed:"), "{}", stderr(&output));
+    let general = repo
+        .get_project("default")
+        .await
+        .expect("read")
+        .expect("General");
+    assert_eq!(general.backfilled_at, None);
 }

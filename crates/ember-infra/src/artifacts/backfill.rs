@@ -38,6 +38,9 @@ pub enum FileState {
 
 #[async_trait]
 pub trait FileBackfill: Send + Sync {
+    /// `local` or `gcs`, for the output.
+    fn kind(&self) -> &'static str;
+
     async fn list_files(&self) -> Result<FileList, DomainError>;
 
     /// The state of the metadata of `id`. With `write`, adds `project_id` where
@@ -83,6 +86,10 @@ fn io_error(what: &str, err: &std::io::Error) -> DomainError {
 
 #[async_trait]
 impl FileBackfill for LocalArtifactStore {
+    fn kind(&self) -> &'static str {
+        "local"
+    }
+
     async fn list_files(&self) -> Result<FileList, DomainError> {
         let mut entries = match fs::read_dir(&self.root).await {
             Ok(entries) => entries,
@@ -115,10 +122,19 @@ impl FileBackfill for LocalArtifactStore {
             Patch::Add(filled) => filled,
         };
 
+        Ok(self.replace_metadata(id, filled).await)
+    }
+}
+
+impl LocalArtifactStore {
+    /// Replaces the metadata of `id` through a new file and a rename. One that
+    /// was deleted since it was read is not created again. The file system has
+    /// no condition on a rename, so this is best effort.
+    async fn replace_metadata(&self, id: &str, filled: Vec<u8>) -> FileState {
+        let path = self.meta_path(id);
         let temporary = self.root.join(format!("{id}.json.tmp"));
         let replaced = async {
             fs::write(&temporary, filled).await?;
-            // A file that was deleted meanwhile is not created again.
             if !fs::try_exists(&path).await? {
                 return Ok(FileState::Deleted);
             }
@@ -129,10 +145,7 @@ impl FileBackfill for LocalArtifactStore {
         if !matches!(replaced, Ok(FileState::Filled)) {
             let _ = fs::remove_file(&temporary).await;
         }
-        Ok(
-            replaced
-                .unwrap_or_else(|err| FileState::Unchangeable(format!("write: {}", err.kind()))),
-        )
+        replaced.unwrap_or_else(|err| FileState::Unchangeable(format!("write: {}", err.kind())))
     }
 }
 
@@ -190,7 +203,9 @@ struct ObjectGeneration {
 /// The status and the body of an answer. A body of a failure is not read: it
 /// can name the account that the command runs as.
 async fn send(request: reqwest::RequestBuilder) -> Result<(u16, Vec<u8>), DomainError> {
-    let failed = |e: reqwest::Error| DomainError::Internal(format!("gcs request: {e}"));
+    // The URL names the bucket.
+    let failed =
+        |e: reqwest::Error| DomainError::Internal(format!("gcs request: {}", e.without_url()));
     let response = request.send().await.map_err(failed)?;
     let status = response.status();
     if !status.is_success() {
@@ -206,6 +221,10 @@ fn ok(status: u16) -> bool {
 
 #[async_trait]
 impl FileBackfill for GcsArtifactStore {
+    fn kind(&self) -> &'static str {
+        "gcs"
+    }
+
     async fn list_files(&self) -> Result<FileList, DomainError> {
         let mut names = Vec::new();
         let mut page_token: Option<String> = None;

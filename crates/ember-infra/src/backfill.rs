@@ -36,6 +36,8 @@ impl Options {
 
 #[derive(Debug, Default)]
 pub struct Report {
+    /// Where the files are: `local` or `gcs`.
+    pub file_store: &'static str,
     /// Documents that got the field.
     pub filled: BTreeMap<ContentKind, usize>,
     /// Documents that are still without it.
@@ -68,6 +70,7 @@ impl Report {
                 .join(", ")
         };
         let mut lines = vec![
+            format!("file store: {}", self.file_store),
             format!(
                 "documents filled: {}",
                 per_kind(&|kind| self.filled.get(&kind).copied().unwrap_or(0))
@@ -177,7 +180,10 @@ pub async fn backfill(
         ));
     }
     let accept: BTreeSet<String> = options.accept.iter().map(|id| hash(id)).collect();
-    let mut report = Report::default();
+    let mut report = Report {
+        file_store: files.kind(),
+        ..Report::default()
+    };
     let reasons = if options.mode == Mode::Run {
         fill(store, files, &accept, &mut report, now).await?
     } else {
