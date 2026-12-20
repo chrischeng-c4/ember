@@ -1,6 +1,6 @@
 # Projects
 
-**Status: Draft. It waits for the repository owner to approve it. No code implements it yet.**
+**Status: Approved by the repository owner on 2026-12-20, with the design. No code implements it yet.**
 Issue: [#49](https://github.com/chrischeng-c4/ember/issues/49), epic [#48](https://github.com/chrischeng-c4/ember/issues/48).
 
 *Connector protocol* means the draft in PR [#24](https://github.com/chrischeng-c4/ember/pull/24) (epic [#23](https://github.com/chrischeng-c4/ember/issues/23)).
@@ -16,7 +16,11 @@ Decided by the repository owner (2026-12-20):
 - People on the allowlist see every project. There are no members or permissions for each project.
 - One Hangar workspace maps to one project by default. Agents that register there go to that project.
 
-Everything else in this document is a proposal.
+- All existing content and agents go to General. Nothing can be moved to another project in version 1.
+- Only people can create projects.
+- A project can be archived, not deleted. Archiving cancels its open tasks, and results that were not sent yet are not saved.
+
+Section 17.1 has the reasons. The rest of this document is the approved design. Its defaults (section 17.2) can be changed later by the owner.
 
 Not in version 1:
 
@@ -179,7 +183,7 @@ The query, its index and `messages` do not change. If dropped messages leave few
 
 ### 4.4 More than one project for an agent
 
-**Recommendation: not in version 1.** An agent has one project.
+**Not in version 1.** An agent has one project.
 
 - A coordinating agent, such as a console, normally coordinates one project. Use one agent for each project. A session can hold several agent identities only if its connector supports that, and the connector keeps their content apart.
 - An agent that reads two projects is a channel between them: text from one can steer it to write into the other.
@@ -231,7 +235,7 @@ With more than one active project, the title starts with the project name: `Atla
 
 ### 5.6 Screens
 
-The design is on the project's design canvas. The repository owner confirms it before P5a starts. It shows each state at 1440 and at 390.
+The design is on the project's design canvas. The repository owner confirmed it on 2026-12-20. It shows each state at 1440 and at 390.
 
 | Screen | States |
 |---|---|
@@ -260,7 +264,7 @@ The projects of a machine (approving, renewing, the machine card and "Change pro
 | `dispatch_task` without an assignee | The first mentioned agent **of this project**. If there is none, the task is unassigned, for the agents of this project only. |
 | An agent writes the slug | Nothing happens, and the response does not tell it apart from an unknown slug |
 
-**Slugs stay unique in the whole hub.** Recommended, because:
+**Slugs stay unique in the whole hub**, because:
 
 - Stored mentions are only a slug. If two projects had `@reviewer`, every old mention would need a project to be clear.
 - In All projects, `@reviewer` means one agent.
@@ -642,9 +646,9 @@ The related work in Hangar is `chrischeng-c4/hangar#88`. These rules hold for ev
 
 ### 12.3 Who can create projects
 
-**Recommendation: in version 1, only people, in the web UI.** The dialog "New project" has the list of the owner's own machines: "Machines that can register agents here". So a new workspace needs one dialog, and then the connector finds the project in `GET /machine`.
+**Only people, in the web UI** (decided, section 17.1). The dialog "New project" has the list of the owner's own machines: "Machines that can register agents here". So a new workspace needs one dialog, and then the connector finds the project in `GET /machine`.
 
-The alternative is a permission for each machine, "can create up to 10 projects", set on the approval screen and off at first. It saves this dialog. A stolen credential could then fill the list with projects that have misleading names. It can be added later without changing data (`POST /machine/projects` and a counter on the machine record). Section 17.1 asks the owner.
+The alternative was a permission for each machine, "can create up to 10 projects", set on the approval screen and off at first. It would save this dialog. But a stolen credential could then fill the list with projects that have misleading names. It can be added later without changing data (`POST /machine/projects` and a counter on the machine record), if the owner decides so.
 
 ### 12.4 CLI
 
@@ -762,14 +766,21 @@ The numbers that both documents quote do not change: 7 PRs here, 20 before the e
 
 ## 17. Decisions
 
-### 17.1 For the repository owner
+### 17.1 Decided by the repository owner
 
-1. **All existing content and agents go to General, and nothing can be moved in version 1.** Proposed: yes. There is little data, and a move is the most difficult part of this design. The price: to sort an old thread into a project, you start a new thread there.
-2. **Can an approved machine create projects itself?** Proposed: no in version 1. You create a project in the web UI and select the machines in the same dialog, once for each workspace. The alternative saves this step: a limit for each machine that you set when approving, off at first.
+All on 2026-12-20.
+
+| Decision | Reason | Price |
+|---|---|---|
+| Threads, tasks, agents and shared memories belong to a project. An agent reaches only its own. People on the allowlist see every project. One Hangar workspace maps to one project by default. | The content of different projects stays apart, also for agents | No private projects |
+| **All existing content and agents go to General, and nothing can be moved in version 1** (sections 3.3 and 8.1) | There is little data, and a move is the most difficult part of this design | To sort an old thread into a project, a person starts a new thread there |
+| **Only people can create projects**, not an approved machine (section 12.3) | A stolen machine credential cannot fill the list with misleading names | One dialog in the web UI for each new workspace |
+| **A project can only be archived, not deleted** (section 9) | A deletion would have to remove messages, files, memories and agents, and cannot be undone | Old projects stay stored. At most 500 in total. |
+| **Archiving cancels the open tasks. Results that were not sent yet are not saved** (section 9) | A paused task would start much later with a context that is out of date | Running work is lost. The dialog says so before. |
 
 ### 17.2 Defaults of this design
 
-These are proposals. They need no answer, and the owner can change each of them.
+These were approved together with the document. The owner can change each of them later.
 
 | Topic | Default | Reason |
 |---|---|---|
