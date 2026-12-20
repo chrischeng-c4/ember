@@ -17,7 +17,7 @@ gcloud-sdk = { version = "0.28", default-features = false }
 reqwest.workspace = true
 rustls = { version = "0.23", default-features = false, features = ["aws-lc-rs"] }
 serde.workspace = true
-serde_json.workspace = true
+serde_json = { workspace = true, features = ["raw_value"] }
 sha2.workspace = true
 thiserror.workspace = true
 tokio.workspace = true

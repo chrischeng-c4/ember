@@ -59,6 +59,8 @@ Set `EMBER_ALLOWED_UIDS` (comma-separated) or `allowed_uids` in the config file 
 
 Set `EMBER_FIRESTORE_DATABASE`, or `firestore_database` in the config file, to use a Firestore database other than `(default)`. The variable wins over the file, and a blank value counts as not set. The server and the browser then use only that database. The server does not start when the ID is not `(default)` and breaks the [Firestore database ID rules](https://firebase.google.com/docs/firestore/manage-databases#database_id). Create the database first, and deploy `examples/hub/firestore.rules` and `firestore.indexes.json` to it: Firestore keeps rules and indexes per database, so the `firestore` entry of the deployment's `firebase.json` must name it (`"database": "named-db"`). The emulator applies the rules of `firebase.json` to every database and does not check indexes, so test those on a real project.
 
+`ember-hub projects backfill` adds the project to what was stored before projects, and `ember-hub projects backfill --check` verifies it. It runs as a one-time job with the settings of the server. See [Projects](docs/design/projects.md), sections 8.2 and 8.6.
+
 When `EMBER_CONFIG_PATH` is set, the file must exist and be valid JSON, or the server does not start.
 
 Do not set `FIREBASE_AUTH_EMULATOR_HOST` in production. It turns on emulator mode, where the server accepts unsigned tokens, so anybody can sign in as any user. The server refuses to start in emulator mode when the project ID does not start with `demo-`, or when it runs on Cloud Run or App Engine. It cannot detect other hosts, such as a virtual machine or Kubernetes, so keep this variable out of every production configuration.

@@ -5,10 +5,11 @@ use ember_domain::{ClientConfig, DEFAULT_FIRESTORE_DATABASE, DemoUser, DomainErr
 use serde::Deserialize;
 use tracing::info;
 
-use crate::artifacts::{ArtifactStore, GcsArtifactStore, LocalArtifactStore};
+use crate::artifacts::{ArtifactStore, FileBackfill, GcsArtifactStore, LocalArtifactStore};
 use crate::auth::{AgentAuth, HumanAuth};
 use crate::firestore_repo::FirestoreRepository;
 use crate::memory_repo::InMemoryRepository;
+use crate::projects::ProjectStore;
 use crate::push::{FcmNotifier, PushNotifier, RecordingNotifier};
 use crate::repo::Repository;
 
@@ -228,7 +229,9 @@ impl EmberRuntimeConfig {
             .is_some_and(|v| matches!(v.to_ascii_lowercase().as_str(), "1" | "true" | "yes"));
         let explicit_firestore = env_non_empty("EMBER_USE_FIRESTORE")
             .is_some_and(|v| matches!(v.to_ascii_lowercase().as_str(), "1" | "true" | "yes"));
-        let running_on_cloud_run = env_non_empty("K_SERVICE").is_some();
+        // A service sets `K_SERVICE`, a job `CLOUD_RUN_JOB`.
+        let running_on_cloud_run =
+            env_non_empty("K_SERVICE").is_some() || env_non_empty("CLOUD_RUN_JOB").is_some();
 
         let use_in_memory_repo = explicit_in_memory
             || (!explicit_firestore && !running_on_cloud_run && firestore_emulator_host.is_none());
@@ -276,6 +279,31 @@ impl EmberRuntimeConfig {
             firestore_database: self.firestore_database.clone(),
             demo_users: self.demo_users.clone(),
         }
+    }
+
+    /// The stores that `hub projects backfill` works on: those of the server.
+    /// Refuses the in-memory repository, where every check would succeed.
+    pub async fn build_backfill(
+        &self,
+    ) -> Result<(Arc<dyn ProjectStore>, Arc<dyn FileBackfill>), DomainError> {
+        crate::install_crypto_provider();
+        if self.use_in_memory_repo {
+            return Err(DomainError::InvalidInput(
+                "no database: run with the settings of the server, or set EMBER_USE_FIRESTORE=1"
+                    .into(),
+            ));
+        }
+        let store = FirestoreRepository::connect(
+            self.project_id.clone(),
+            &self.firestore_database,
+            self.firestore_emulator_host.as_deref(),
+        )
+        .await?;
+        let files: Arc<dyn FileBackfill> = match &self.artifact_bucket {
+            Some(bucket) => Arc::new(GcsArtifactStore::new(bucket.clone())),
+            None => Arc::new(LocalArtifactStore::new(&self.local_data_dir)),
+        };
+        Ok((Arc::new(store), files))
     }
 
     /// Assembles concrete `Repository`, `ArtifactStore`, `PushNotifier`, `HumanAuth`,

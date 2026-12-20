@@ -19,6 +19,7 @@ ssr = [
     "weave-surface/ssr",
     "weave-firebase/ssr",
     "ember-ui/ssr",
+    "dep:chrono",
     "dep:ember-domain",
     "dep:ember-infra",
     "dep:ember-api",
@@ -36,6 +37,7 @@ weave = { workspace = true }
 weave-firebase = { workspace = true }
 weave-surface = { workspace = true }
 ember-ui = { workspace = true }
+chrono = { workspace = true, optional = true }
 ember-domain = { workspace = true, optional = true }
 ember-infra = { workspace = true, optional = true }
 ember-api = { workspace = true, optional = true }

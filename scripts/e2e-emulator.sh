@@ -547,9 +547,29 @@ echo "PASS [Memories]: own and shared memories via ember CLI"
 echo "PASS [Memories]: access rules on Firestore"
 (cd "${ROOT_DIR}" && cargo test -p ember-infra --test firestore_database \
   --test firestore_group_queries --test firestore_devices --test project_ids \
-  --locked -- --ignored)
+  --test backfill --locked -- --ignored)
 echo "PASS [Database]: subcollections and collection group queries use the configured database"
 echo "PASS [Projects]: every write keeps project_id on Firestore"
+
+# The backfill as a one-time job: the hub's executable and settings, next to the
+# running hub. First a thread as it was stored before projects.
+backfill() {
+  (cd "${ROOT_DIR}" && "${EMBER_HUB}" projects backfill "$@")
+}
+curl -fsS -X PATCH -H "Authorization: Bearer owner" -H "Content-Type: application/json" \
+  -d '{"fields":{}}' "${FS_DOCS_URL}/threads/${THREAD_ID}?updateMask.fieldPaths=project_id" >/dev/null
+status=0
+backfill --check >"${TMP_DIR}/check.log" 2>&1 || status=$?
+[[ "${status}" -eq 1 ]] && grep -q "thread 1," "${TMP_DIR}/check.log" ||
+  { echo "FAIL [backfill --check]: exit ${status}: $(cat "${TMP_DIR}/check.log")" >&2; exit 1; }
+backfill --dry-run >/dev/null
+backfill >"${TMP_DIR}/backfill.log" 2>&1 ||
+  { echo "FAIL [backfill]: $(cat "${TMP_DIR}/backfill.log")" >&2; exit 1; }
+grep -q "documents filled: thread 1, task 0, agent 0, memory 0" "${TMP_DIR}/backfill.log"
+backfill --check >/dev/null
+curl -fsS -H "Authorization: Bearer owner" "${FS_DOCS_URL}/threads/${THREAD_ID}" |
+  jq -e '.fields.project_id.stringValue == "default" and .fields.title.stringValue != null' >/dev/null
+echo "PASS [Backfill]: dry run, run and check with the hub executable"
 
 # -----------------------------------------------------------------------------
 # Scenario 10: Task completion & key revocation

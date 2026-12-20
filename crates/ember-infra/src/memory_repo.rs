@@ -1,4 +1,4 @@
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 
 use async_trait::async_trait;
@@ -14,9 +14,12 @@ use tokio::sync::RwLock;
 
 use std::collections::BTreeSet;
 
-use ember_domain::{NewProject, Project, ProjectCounter};
+use ember_domain::{DEFAULT_PROJECT_ID, NewProject, Project, ProjectCounter};
 
-use crate::projects::{ContentKind, ProjectStore};
+use crate::projects::{
+    ContentKind, ProjectStore, accepted_with, count_projects, default_project, no_free_slug,
+    prepare_project, project_exists,
+};
 use crate::repo::{Repository, apply_thread_update, filter_memories, is_poll_claimable};
 
 const PREVIEW_MAX_BYTES: usize = 160;
@@ -31,6 +34,10 @@ struct StoreState {
     memories: HashMap<String, MemoryEntry>,
     /// Keyed by `(uid, device_id)`.
     devices: HashMap<(String, String), DeviceRegistration>,
+    projects: HashMap<String, Project>,
+    project_slugs: HashSet<String>,
+    project_counter: Option<ProjectCounter>,
+    accepted_files: BTreeSet<String>,
 }
 
 /// Thread-safe in-memory [`Repository`] for local development and unit tests.
@@ -606,46 +613,125 @@ impl Repository for InMemoryRepository {
 
 #[async_trait]
 impl ProjectStore for InMemoryRepository {
-    async fn create_project(&self, _new: NewProject) -> Result<Project, DomainError> {
-        Err(DomainError::Internal("not implemented".into()))
+    async fn create_project(&self, new: NewProject) -> Result<Project, DomainError> {
+        let (mut project, candidates) = prepare_project(new)?;
+        let mut state = self.state.write().await;
+        if state.projects.contains_key(&project.id) {
+            return Err(project_exists(&project.id));
+        }
+        project.slug = candidates
+            .into_iter()
+            .find(|slug| !state.project_slugs.contains(slug))
+            .ok_or_else(no_free_slug)?;
+        state.project_slugs.insert(project.slug.clone());
+        state.projects.insert(project.id.clone(), project.clone());
+        Ok(project)
     }
-    async fn get_project(&self, _id: &str) -> Result<Option<Project>, DomainError> {
-        Err(DomainError::Internal("not implemented".into()))
+
+    async fn get_project(&self, id: &str) -> Result<Option<Project>, DomainError> {
+        Ok(self.state.read().await.projects.get(id).cloned())
     }
-    async fn ensure_default_project(&self, _now: DateTime<Utc>) -> Result<bool, DomainError> {
-        Err(DomainError::Internal("not implemented".into()))
+
+    async fn ensure_default_project(&self, now: DateTime<Utc>) -> Result<bool, DomainError> {
+        let mut state = self.state.write().await;
+        if state.projects.contains_key(DEFAULT_PROJECT_ID) {
+            return Ok(false);
+        }
+        let project = default_project(now);
+        state.project_slugs.insert(project.slug.clone());
+        state.projects.insert(project.id.clone(), project);
+        Ok(true)
     }
+
     async fn ensure_project_counter(&self) -> Result<bool, DomainError> {
-        Err(DomainError::Internal("not implemented".into()))
+        let mut state = self.state.write().await;
+        if state.project_counter.is_some() {
+            return Ok(false);
+        }
+        state.project_counter = Some(count_projects(state.projects.values()));
+        Ok(true)
     }
+
     async fn project_counter(&self) -> Result<Option<ProjectCounter>, DomainError> {
-        Err(DomainError::Internal("not implemented".into()))
+        Ok(self.state.read().await.project_counter)
     }
-    async fn record_backfill(
-        &self,
-        _complete: bool,
-        _now: DateTime<Utc>,
-    ) -> Result<(), DomainError> {
-        Err(DomainError::Internal("not implemented".into()))
+
+    async fn record_backfill(&self, complete: bool, now: DateTime<Utc>) -> Result<(), DomainError> {
+        let mut state = self.state.write().await;
+        let project = state
+            .projects
+            .get_mut(DEFAULT_PROJECT_ID)
+            .ok_or_else(|| DomainError::NotFound("the default project".into()))?;
+        if complete {
+            project.backfilled_at = Some(now);
+            project.backfill_failed_at = None;
+        } else {
+            project.backfill_failed_at = Some(now);
+        }
+        Ok(())
     }
+
     async fn accepted_files(&self) -> Result<BTreeSet<String>, DomainError> {
-        Err(DomainError::Internal("not implemented".into()))
+        Ok(self.state.read().await.accepted_files.clone())
     }
-    async fn accept_files(&self, _hashes: &BTreeSet<String>) -> Result<(), DomainError> {
-        Err(DomainError::Internal("not implemented".into()))
+
+    async fn accept_files(&self, hashes: &BTreeSet<String>) -> Result<(), DomainError> {
+        let mut state = self.state.write().await;
+        let all = accepted_with(&state.accepted_files, hashes)?;
+        state.accepted_files = all;
+        Ok(())
     }
-    async fn ids_without_project(&self, _kind: ContentKind) -> Result<Vec<String>, DomainError> {
-        Err(DomainError::Internal("not implemented".into()))
+
+    async fn ids_without_project(&self, kind: ContentKind) -> Result<Vec<String>, DomainError> {
+        let state = self.state.read().await;
+        fn without<'a>(docs: impl Iterator<Item = (&'a String, &'a String)>) -> Vec<String> {
+            let mut ids: Vec<String> = docs
+                .filter(|(_, project_id)| project_id.is_empty())
+                .map(|(id, _)| id.clone())
+                .collect();
+            ids.sort();
+            ids
+        }
+        Ok(match kind {
+            ContentKind::Thread => without(state.threads.values().map(|d| (&d.id, &d.project_id))),
+            ContentKind::Task => without(state.tasks.values().map(|d| (&d.id, &d.project_id))),
+            ContentKind::Agent => without(state.agents.values().map(|d| (&d.id, &d.project_id))),
+            ContentKind::Memory => without(state.memories.values().map(|d| (&d.id, &d.project_id))),
+        })
     }
+
     async fn add_default_project(
         &self,
-        _kind: ContentKind,
-        _ids: &[String],
+        kind: ContentKind,
+        ids: &[String],
     ) -> Result<usize, DomainError> {
-        Err(DomainError::Internal("not implemented".into()))
+        let mut state = self.state.write().await;
+        let mut written = 0;
+        for id in ids {
+            let field = match kind {
+                ContentKind::Thread => state.threads.get_mut(id).map(|d| &mut d.project_id),
+                ContentKind::Task => state.tasks.get_mut(id).map(|d| &mut d.project_id),
+                ContentKind::Agent => state.agents.get_mut(id).map(|d| &mut d.project_id),
+                ContentKind::Memory => state.memories.get_mut(id).map(|d| &mut d.project_id),
+            };
+            if let Some(field) = field {
+                DEFAULT_PROJECT_ID.clone_into(field);
+                written += 1;
+            }
+        }
+        Ok(written)
     }
-    async fn active_agents_with_slug(&self, _slugs: &[&str]) -> Result<Vec<String>, DomainError> {
-        Err(DomainError::Internal("not implemented".into()))
+
+    async fn active_agents_with_slug(&self, slugs: &[&str]) -> Result<Vec<String>, DomainError> {
+        let state = self.state.read().await;
+        let mut ids: Vec<String> = state
+            .agents
+            .values()
+            .filter(|a| a.status == AgentStatus::Active && slugs.contains(&a.slug.as_str()))
+            .map(|a| a.id.clone())
+            .collect();
+        ids.sort();
+        Ok(ids)
     }
 }
 

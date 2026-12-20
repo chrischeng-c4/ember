@@ -1,10 +1,16 @@
 //! Filling `project_id` into the metadata of stored files. See
 //! `docs/design/projects.md`, section 8.2.
 
-use async_trait::async_trait;
-use ember_domain::DomainError;
+use std::collections::{BTreeMap, BTreeSet};
+use std::io::ErrorKind;
 
-use super::{GcsArtifactStore, LocalArtifactStore};
+use async_trait::async_trait;
+use ember_domain::{DEFAULT_PROJECT_ID, DomainError};
+use serde::Deserialize;
+use serde_json::value::RawValue;
+use tokio::fs;
+
+use super::{GcsArtifactStore, LocalArtifactStore, validate_artifact_id};
 
 /// What is below `artifacts/`.
 #[derive(Debug, Default, Clone, PartialEq, Eq)]
@@ -39,29 +45,253 @@ pub trait FileBackfill: Send + Sync {
     async fn fill_project(&self, id: &str, write: bool) -> Result<FileState, DomainError>;
 }
 
-fn todo_error() -> DomainError {
-    DomainError::Internal("not implemented".into())
+/// How often a metadata object that changes under the command is read again.
+const ATTEMPTS: u32 = 5;
+
+enum Patch {
+    Present,
+    /// The metadata with `project_id`; every other value as it was written.
+    Add(Vec<u8>),
+    Broken,
+}
+
+fn add_project(bytes: &[u8]) -> Patch {
+    let Ok(mut fields) = serde_json::from_slice::<BTreeMap<String, Box<RawValue>>>(bytes) else {
+        return Patch::Broken;
+    };
+    if let Some(value) = fields.get("project_id") {
+        match serde_json::from_str::<Option<String>>(value.get()) {
+            Ok(Some(id)) if !id.is_empty() => return Patch::Present,
+            Ok(_) => {}
+            Err(_) => return Patch::Broken,
+        }
+    }
+    let written = serde_json::value::to_raw_value(DEFAULT_PROJECT_ID).and_then(|id| {
+        fields.insert("project_id".to_owned(), id);
+        serde_json::to_vec(&fields)
+    });
+    written.map_or(Patch::Broken, Patch::Add)
+}
+
+fn broken() -> FileState {
+    FileState::Unchangeable("not a JSON object with a text project_id".into())
+}
+
+fn io_error(what: &str, err: &std::io::Error) -> DomainError {
+    DomainError::Internal(format!("{what}: {err}"))
 }
 
 #[async_trait]
 impl FileBackfill for LocalArtifactStore {
     async fn list_files(&self) -> Result<FileList, DomainError> {
-        Err(todo_error())
+        let mut entries = match fs::read_dir(&self.root).await {
+            Ok(entries) => entries,
+            Err(err) if err.kind() == ErrorKind::NotFound => return Ok(FileList::default()),
+            Err(err) => return Err(io_error("list files", &err)),
+        };
+        let mut names = Vec::new();
+        while let Some(entry) = entries
+            .next_entry()
+            .await
+            .map_err(|e| io_error("list files", &e))?
+        {
+            names.extend(entry.file_name().into_string().ok());
+        }
+        Ok(file_list(names.iter().map(String::as_str)))
     }
 
-    async fn fill_project(&self, _id: &str, _write: bool) -> Result<FileState, DomainError> {
-        Err(todo_error())
+    async fn fill_project(&self, id: &str, write: bool) -> Result<FileState, DomainError> {
+        validate_artifact_id(id)?;
+        let path = self.meta_path(id);
+        let bytes = match fs::read(&path).await {
+            Ok(bytes) => bytes,
+            Err(err) if err.kind() == ErrorKind::NotFound => return Ok(FileState::Deleted),
+            Err(err) => return Ok(FileState::Unchangeable(format!("read: {}", err.kind()))),
+        };
+        let filled = match add_project(&bytes) {
+            Patch::Present => return Ok(FileState::Present),
+            Patch::Broken => return Ok(broken()),
+            Patch::Add(_) if !write => return Ok(FileState::Missing),
+            Patch::Add(filled) => filled,
+        };
+
+        let temporary = self.root.join(format!("{id}.json.tmp"));
+        let replaced = async {
+            fs::write(&temporary, filled).await?;
+            // A file that was deleted meanwhile is not created again.
+            if !fs::try_exists(&path).await? {
+                return Ok(FileState::Deleted);
+            }
+            fs::rename(&temporary, &path).await?;
+            Ok::<_, std::io::Error>(FileState::Filled)
+        }
+        .await;
+        if !matches!(replaced, Ok(FileState::Filled)) {
+            let _ = fs::remove_file(&temporary).await;
+        }
+        Ok(
+            replaced
+                .unwrap_or_else(|err| FileState::Unchangeable(format!("write: {}", err.kind()))),
+        )
     }
+}
+
+/// The ids among the names directly below `artifacts/`. Other names are not
+/// files of the hub, which could not serve them.
+fn file_list<'a>(names: impl Iterator<Item = &'a str>) -> FileList {
+    let mut metadata = BTreeSet::new();
+    let mut content = BTreeSet::new();
+    for name in names {
+        let (ids, id) = if let Some(id) = name.strip_suffix(".json") {
+            (&mut metadata, id)
+        } else if let Some(id) = name.strip_suffix(".bin") {
+            (&mut content, id)
+        } else {
+            continue;
+        };
+        if validate_artifact_id(id).is_ok() {
+            ids.insert(id.to_owned());
+        }
+    }
+    FileList {
+        content_only: content.difference(&metadata).count(),
+        ids: metadata.into_iter().collect(),
+    }
+}
+
+fn percent_encode(text: &str) -> String {
+    text.bytes()
+        .map(|b| match b {
+            b'-' | b'.' | b'_' | b'~' => char::from(b).to_string(),
+            b if b.is_ascii_alphanumeric() => char::from(b).to_string(),
+            b => format!("%{b:02X}"),
+        })
+        .collect()
+}
+
+#[derive(Deserialize)]
+struct ObjectPage {
+    #[serde(default)]
+    items: Vec<ObjectName>,
+    #[serde(default, rename = "nextPageToken")]
+    next_page_token: Option<String>,
+}
+
+#[derive(Deserialize)]
+struct ObjectName {
+    name: String,
+}
+
+#[derive(Deserialize)]
+struct ObjectGeneration {
+    generation: String,
+}
+
+/// The status and the body of an answer. A body of a failure is not read: it
+/// can name the account that the command runs as.
+async fn send(request: reqwest::RequestBuilder) -> Result<(u16, Vec<u8>), DomainError> {
+    let failed = |e: reqwest::Error| DomainError::Internal(format!("gcs request: {e}"));
+    let response = request.send().await.map_err(failed)?;
+    let status = response.status();
+    if !status.is_success() {
+        return Ok((status.as_u16(), Vec::new()));
+    }
+    let body = response.bytes().await.map_err(failed)?;
+    Ok((status.as_u16(), body.to_vec()))
+}
+
+fn ok(status: u16) -> bool {
+    (200..300).contains(&status)
 }
 
 #[async_trait]
 impl FileBackfill for GcsArtifactStore {
     async fn list_files(&self) -> Result<FileList, DomainError> {
-        Err(todo_error())
+        let mut names = Vec::new();
+        let mut page_token: Option<String> = None;
+        loop {
+            let token = self.access_token().await?;
+            let mut url = format!(
+                "{}/storage/v1/b/{}/o?prefix=artifacts%2F",
+                self.api_base, self.bucket
+            );
+            if let Some(next) = &page_token {
+                url = format!("{url}&pageToken={}", percent_encode(next));
+            }
+            let (status, body) = send(self.http.get(url).bearer_auth(token)).await?;
+            if !ok(status) {
+                return Err(DomainError::Internal(format!("gcs list: HTTP {status}")));
+            }
+            let page: ObjectPage = serde_json::from_slice(&body)
+                .map_err(|e| DomainError::Internal(format!("gcs list: {e}")))?;
+            names.extend(
+                page.items
+                    .into_iter()
+                    .filter_map(|item| item.name.strip_prefix("artifacts/").map(str::to_owned)),
+            );
+            page_token = page.next_page_token;
+            if page_token.is_none() {
+                return Ok(file_list(names.iter().map(String::as_str)));
+            }
+        }
     }
 
-    async fn fill_project(&self, _id: &str, _write: bool) -> Result<FileState, DomainError> {
-        Err(todo_error())
+    async fn fill_project(&self, id: &str, write: bool) -> Result<FileState, DomainError> {
+        validate_artifact_id(id)?;
+        let name = percent_encode(&Self::meta_object_name(id));
+        let object = format!("{}/storage/v1/b/{}/o/{name}", self.api_base, self.bucket);
+        let upload = format!(
+            "{}/upload/storage/v1/b/{}/o?uploadType=media&name={name}",
+            self.api_base, self.bucket
+        );
+        let failed =
+            |what: &str, status: u16| Ok(FileState::Unchangeable(format!("{what}: HTTP {status}")));
+
+        for _ in 0..ATTEMPTS {
+            let token = self.access_token().await?;
+            let (status, body) = send(self.http.get(&object).bearer_auth(&token)).await?;
+            if status == 404 {
+                return Ok(FileState::Deleted);
+            }
+            if !ok(status) {
+                return failed("read", status);
+            }
+            let Ok(ObjectGeneration { generation }) = serde_json::from_slice(&body) else {
+                return Ok(FileState::Unchangeable("read: no generation".into()));
+            };
+            let generation = percent_encode(&generation);
+
+            let url = format!("{object}?alt=media&generation={generation}");
+            let (status, bytes) = send(self.http.get(url).bearer_auth(&token)).await?;
+            // Replaced or deleted since its generation was read.
+            if status == 404 {
+                continue;
+            }
+            if !ok(status) {
+                return failed("read", status);
+            }
+            let filled = match add_project(&bytes) {
+                Patch::Present => return Ok(FileState::Present),
+                Patch::Broken => return Ok(broken()),
+                Patch::Add(_) if !write => return Ok(FileState::Missing),
+                Patch::Add(filled) => filled,
+            };
+
+            let request = self
+                .http
+                .post(format!("{upload}&ifGenerationMatch={generation}"))
+                .bearer_auth(&token)
+                .header(reqwest::header::CONTENT_TYPE, "application/json")
+                .body(filled);
+            match send(request).await?.0 {
+                status if ok(status) => return Ok(FileState::Filled),
+                404 | 412 => {}
+                status => return failed("write", status),
+            }
+        }
+        Ok(FileState::Unchangeable(
+            "it changed on every attempt".into(),
+        ))
     }
 }
 
