@@ -37,7 +37,7 @@ async fn page_loads_surface_then_the_theme_from_this_origin() {
         .expect("Surface style sheet");
     let theme = links
         .iter()
-        .position(|h| *h == "/css/theme.css")
+        .position(|h| h.starts_with("/css/theme.") && h.ends_with(".css"))
         .expect("theme style sheet");
     assert!(surface < theme);
     assert!(
@@ -56,6 +56,66 @@ async fn page_loads_surface_then_the_theme_from_this_origin() {
                 "{url}"
             );
         }
+    }
+}
+
+const STYLE_SHEETS: [&str; 9] = [
+    "theme", "base", "shell", "auth", "threads", "tasks", "agents", "memories", "widgets",
+];
+
+async fn cache_control(path: &str) -> String {
+    let response = ember_hub::server::web_app()
+        .public_dir(concat!(env!("CARGO_MANIFEST_DIR"), "/public"))
+        .into_router()
+        .oneshot(Request::get(path).body(Body::empty()).unwrap())
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::OK, "{path}");
+    response
+        .headers()
+        .get("cache-control")
+        .map(|v| v.to_str().unwrap().to_owned())
+        .unwrap_or_default()
+}
+
+/// A new version of a style sheet has a new URL, so a browser may keep it.
+#[tokio::test]
+async fn style_sheets_are_named_by_content_and_kept_by_the_browser() {
+    let (_, html) = get("/").await;
+    let links: Vec<&str> = attribute_values(&html, "href")
+        .into_iter()
+        .filter(|h| h.starts_with("/css/"))
+        .collect();
+    assert_eq!(links.len(), STYLE_SHEETS.len(), "{links:?}");
+    for (link, name) in links.iter().zip(STYLE_SHEETS) {
+        let hash = link
+            .strip_prefix(&format!("/css/{name}."))
+            .and_then(|rest| rest.strip_suffix(".css"))
+            .unwrap_or_else(|| panic!("{link} is not a hashed name of {name}.css"));
+        assert!(
+            hash.len() == 16 && hash.bytes().all(|b| b.is_ascii_hexdigit()),
+            "{link}"
+        );
+        assert!(cache_control(link).await.contains("immutable"), "{link}");
+    }
+}
+
+/// The service worker, the scripts it shares with the page and the files of the
+/// installed app are found by a fixed URL.
+#[tokio::test]
+async fn files_with_a_fixed_url_keep_their_name() {
+    let (_, html) = get("/").await;
+    for path in ["/manifest.json", "/icon.svg", "/firebase-bridge.js"] {
+        assert!(html.contains(&format!("\"{path}\"")), "{path}: {html}");
+    }
+    for path in [
+        "/manifest.json",
+        "/icon.svg",
+        "/firebase-bridge.js",
+        "/firebase-messaging-sw.js",
+        "/push-session.js",
+    ] {
+        assert!(!cache_control(path).await.contains("immutable"), "{path}");
     }
 }
 
