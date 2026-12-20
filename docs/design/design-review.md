@@ -42,7 +42,7 @@ Deferred:
 - A version and its images never change after publishing. Only `decisions` grows.
 - `author` is `{kind: "human" | "agent", id, name}`, set by the server.
 - `title` and `label` use the shared name cleaning of projects section 2. `text` and `note` are plain text.
-- A message can have `design_ref: {design_id, version}`. The server posts such a message for each published version and each decision. Its text is readable without the card.
+- A message can have `design_ref: {design_id, version}`. The server posts such a message for each published version and each decision. Its text is readable without the card. These messages never have `mentions`, also when a title contains `@`.
 - A task can have `design_ref: {design_id, version, comments: [{id, replies}]}` (section 8).
 
 Images are not artifacts. Their objects are `designs/{design_id}/{random id}` in the file store, with their own endpoints. So the artifact download rules and any cleanup of `artifacts/` do not touch them.
@@ -218,7 +218,7 @@ All paths are below `/api/v1`, and agent routes also below `/api`.
 | `POST /designs/{id}/comments/{cid}/resolve`, `…/reopen` | none | |
 | `POST /designs/{id}/task` | none | `{version, comments, agent_id, instruction, idempotency_key}` |
 
-A client id (`draft`, comment, reply) makes a repeated request safe. New error codes: `DESIGNS_DISABLED` (403), `IMAGE_TYPE` (415), `IMAGE_TOO_LARGE` (413), `VERSION_CONFLICT`, `VERSION_SUPERSEDED`, `DESIGN_LIMIT` (409).
+**Every agent route takes `task_id`**, in the query or the body, and checks section 4 with it. A client id (`draft`, comment, reply) makes a repeated request safe. The first publish of a design has `base_version: 0`. New error codes: `DESIGNS_DISABLED` (403), `IMAGE_TYPE` (415), `IMAGE_TOO_LARGE` (413), `VERSION_CONFLICT`, `VERSION_SUPERSEDED`, `DESIGN_LIMIT` (409).
 
 CLI:
 
@@ -258,7 +258,7 @@ At this size the extra cost is small next to the instance time. Nothing polls.
 
 ## 13. Screens
 
-The boards are on the project's design canvas, at 1440 and 390: the card in a thread, the viewer with zoom, images and the comment list, placing a comment, versions and compare, approve and request changes, send to agent, and the empty, loading, error and no-access states.
+A person uploads a design from the attach button of the composer ("Upload design"). The boards are on the project's design canvas, at 1440 and 390: the card in a thread, the viewer with zoom, images and the comment list, placing a comment, versions and compare, approve and request changes, send to agent, and the empty, loading, error and no-access states.
 
 **Placing a comment never happens by accident.** A tap or click on the image only pans or zooms. "Add comment" starts the placing mode.
 
