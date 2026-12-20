@@ -58,3 +58,18 @@ jobs:
 
       - name: Test that the scripts use only their own emulators
         run: ./scripts/test-script-ports.sh
+
+  bridge:
+    name: Browser bridge tests
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Install Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: 22
+
+      - name: Test the push session
+        run: node --test examples/hub/tests/*.test.mjs

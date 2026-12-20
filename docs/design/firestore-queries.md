@@ -40,7 +40,7 @@ collection group 查詢會搜尋所有同名的 collection，包括 subcollectio
 
 ## 2. 依 token 刪除裝置
 
-`delete_device_by_token`，用於移除 FCM 回報失效的 token。資料在 `users/{uid}/devices/{deviceId}`。
+`delete_device_by_token` 用於移除 FCM 回報失效的 token；註冊裝置時也用同一個查詢移除舊紀錄（見 [notifications.md](notifications.md)）。資料在 `users/{uid}/devices/{deviceId}`。
 
 | 項目 | 內容 |
 |---|---|

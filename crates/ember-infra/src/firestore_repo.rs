@@ -5,7 +5,8 @@ use ember_domain::{
     CheckpointTaskRequest, CompleteTaskRequest, DecideApprovalRequest, DeviceRegistration,
     DomainError, FailTaskRequest, MemoryActor, MemoryEntry, MemoryQuery, Message, Task, TaskStatus,
     Thread, UpdateThreadRequest, authorize_memory_delete, authorize_memory_put, can_claim_task,
-    clamp_lease_secs, ensure_running_by, truncate_fcm_text, validate_next_step, verify_hash_ct,
+    clamp_lease_secs, device_id_for_token, ensure_running_by, truncate_fcm_text,
+    validate_next_step, verify_hash_ct,
 };
 use firestore::errors::FirestoreError;
 use firestore::{
@@ -25,6 +26,8 @@ const COL_TASKS: &str = "tasks";
 const COL_MEMORIES: &str = "memories";
 const COL_USERS: &str = "users";
 const COL_DEVICES: &str = "devices";
+/// Which registration holds each token, keyed by [`device_id_for_token`].
+const COL_DEVICE_TOKENS: &str = "device_tokens";
 
 const PREVIEW_MAX_BYTES: usize = 160;
 
@@ -331,6 +334,177 @@ const CONTENTION_ATTEMPTS: u32 = 6;
 /// Upper bound of the first wait. It doubles each time, so all waits together
 /// stay under 1.6 seconds.
 const CONTENTION_WAIT_MS: u64 = 50;
+
+/// The registration that holds a token.
+#[derive(serde::Serialize, serde::Deserialize)]
+struct TokenOwner {
+    uid: String,
+    device_id: String,
+}
+
+fn warn_owner_change(from: &str, to: &str) {
+    if from != to {
+        tracing::warn!(%from, %to, "a push token changed its owner");
+    }
+}
+
+impl FirestoreRepository {
+    async fn devices_with_token(
+        &self,
+        fcm_token: &str,
+    ) -> Result<Vec<DeviceRegistration>, DomainError> {
+        self.db
+            .fluent()
+            .select()
+            .from(FirestoreQueryCollection::Group(vec![
+                COL_DEVICES.to_owned(),
+            ]))
+            .all_descendants()
+            .filter(|q| q.field("fcm_token").eq(fcm_token))
+            .obj()
+            .query()
+            .await
+            .map_err(map_fs_err)
+    }
+
+    async fn remove_old_records(
+        &self,
+        key: &str,
+        reg: &DeviceRegistration,
+    ) -> Result<(), DomainError> {
+        let mut outcome = Ok(());
+        for old in self.devices_with_token(&reg.fcm_token).await? {
+            if old.id != key && (old.uid != reg.uid || old.id != reg.id) {
+                warn_owner_change(&old.uid, &reg.uid);
+                outcome = outcome.and(self.delete_device(&old.uid, &old.id).await);
+            }
+        }
+        outcome
+    }
+
+    /// One transaction of `delete_device`. The owner of the token is forgotten
+    /// only while it is this registration.
+    async fn try_delete_device(&self, uid: &str, device_id: &str) -> Result<(), DomainError> {
+        let parent = self.user_parent(uid)?;
+        let mut tx = self.db.begin_transaction().await.map_err(map_fs_err)?;
+        let tx_db =
+            self.db
+                .clone_with_consistency_selector(FirestoreConsistencySelector::Transaction(
+                    tx.transaction_id().clone(),
+                ));
+        let owner = match tx_db
+            .fluent()
+            .select()
+            .by_id_in(COL_DEVICE_TOKENS)
+            .obj::<TokenOwner>()
+            .one(device_id)
+            .await
+        {
+            Ok(owner) => owner,
+            Err(err) => {
+                let _ = tx.rollback().await;
+                return Err(map_fs_err(err));
+            }
+        };
+
+        let staged = (|| {
+            self.db
+                .fluent()
+                .delete()
+                .from(COL_DEVICES)
+                .parent(&parent)
+                .document_id(device_id)
+                .add_to_transaction(&mut tx)
+                .map_err(map_fs_err)?;
+            if owner.is_some_and(|o| o.uid == uid && o.device_id == device_id) {
+                self.db
+                    .fluent()
+                    .delete()
+                    .from(COL_DEVICE_TOKENS)
+                    .document_id(device_id)
+                    .add_to_transaction(&mut tx)
+                    .map_err(map_fs_err)?;
+            }
+            Ok(())
+        })();
+        if let Err(err) = staged {
+            let _ = tx.rollback().await;
+            return Err(err);
+        }
+        tx.commit().await.map(drop).map_err(map_fs_err)
+    }
+
+    /// One transaction of `upsert_device`: takes the token from its owner.
+    async fn try_claim_token(
+        &self,
+        key: &str,
+        reg: &DeviceRegistration,
+    ) -> Result<(), DomainError> {
+        let mut tx = self.db.begin_transaction().await.map_err(map_fs_err)?;
+        let tx_db =
+            self.db
+                .clone_with_consistency_selector(FirestoreConsistencySelector::Transaction(
+                    tx.transaction_id().clone(),
+                ));
+        let owner = match tx_db
+            .fluent()
+            .select()
+            .by_id_in(COL_DEVICE_TOKENS)
+            .obj::<TokenOwner>()
+            .one(key)
+            .await
+        {
+            Ok(owner) => owner,
+            Err(err) => {
+                // Dropping the transaction would leave the document locked.
+                let _ = tx.rollback().await;
+                return Err(map_fs_err(err));
+            }
+        };
+
+        let staged = (|| {
+            if let Some(old) = &owner
+                && (old.uid != reg.uid || old.device_id != reg.id)
+            {
+                warn_owner_change(&old.uid, &reg.uid);
+                self.db
+                    .fluent()
+                    .delete()
+                    .from(COL_DEVICES)
+                    .parent(&self.user_parent(&old.uid)?)
+                    .document_id(&old.device_id)
+                    .add_to_transaction(&mut tx)
+                    .map_err(map_fs_err)?;
+            }
+            self.db
+                .fluent()
+                .update()
+                .in_col(COL_DEVICES)
+                .document_id(&reg.id)
+                .parent(&self.user_parent(&reg.uid)?)
+                .object(reg)
+                .add_to_transaction(&mut tx)
+                .map_err(map_fs_err)?;
+            self.db
+                .fluent()
+                .update()
+                .in_col(COL_DEVICE_TOKENS)
+                .document_id(key)
+                .object(&TokenOwner {
+                    uid: reg.uid.clone(),
+                    device_id: reg.id.clone(),
+                })
+                .add_to_transaction(&mut tx)
+                .map(drop)
+                .map_err(map_fs_err)
+        })();
+        if let Err(err) = staged {
+            let _ = tx.rollback().await;
+            return Err(err);
+        }
+        tx.commit().await.map(drop).map_err(map_fs_err)
+    }
+}
 
 /// Reruns a transaction that lost to a concurrent one.
 ///
@@ -1287,17 +1461,16 @@ impl Repository for FirestoreRepository {
         &self,
         reg: DeviceRegistration,
     ) -> Result<DeviceRegistration, DomainError> {
-        let parent = self.user_parent(&reg.uid)?;
-        self.db
-            .fluent()
-            .update()
-            .in_col(COL_DEVICES)
-            .document_id(&reg.id)
-            .parent(&parent)
-            .object(&reg)
-            .execute::<DeviceRegistration>()
-            .await
-            .map_err(map_fs_err)
+        let key = device_id_for_token(&reg.fcm_token);
+        // Records from before ids came from the token. Those with such an id are
+        // left to the transaction: removing them here could undo a concurrent one.
+        // Best effort: the transaction alone keeps the token with one owner, and
+        // this query fails where its index is missing.
+        if let Err(err) = self.remove_old_records(&key, &reg).await {
+            tracing::warn!(uid = %reg.uid, %err, "old registrations of a token were not removed");
+        }
+        retry_contention(|| self.try_claim_token(&key, &reg)).await?;
+        Ok(reg)
     }
 
     async fn list_devices_for_users(
@@ -1323,32 +1496,11 @@ impl Repository for FirestoreRepository {
     }
 
     async fn delete_device(&self, uid: &str, device_id: &str) -> Result<(), DomainError> {
-        let parent = self.user_parent(uid)?;
-        self.db
-            .fluent()
-            .delete()
-            .from(COL_DEVICES)
-            .document_id(device_id)
-            .parent(&parent)
-            .execute()
-            .await
-            .map_err(map_fs_err)
+        retry_contention(|| self.try_delete_device(uid, device_id)).await
     }
 
     async fn delete_device_by_token(&self, fcm_token: &str) -> Result<(), DomainError> {
-        let matches: Vec<DeviceRegistration> = self
-            .db
-            .fluent()
-            .select()
-            .from(FirestoreQueryCollection::Group(vec![
-                COL_DEVICES.to_owned(),
-            ]))
-            .all_descendants()
-            .filter(|q| q.field("fcm_token").eq(fcm_token))
-            .obj()
-            .query()
-            .await
-            .map_err(map_fs_err)?;
+        let matches = self.devices_with_token(fcm_token).await?;
         // One failure does not keep the other stale records.
         let mut outcome = Ok(());
         for dev in matches {
