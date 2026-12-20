@@ -560,12 +560,14 @@ Others get `403 TRIGGER_NOT_ALLOWED`.
 
 "Same owner" means that the old and the new agent are registered and the machine records of both name the same owner. An agent that was created by hand has no owner, so it never has the same owner as another agent.
 
-| Retry | `checkpoint_state`, `progress_message` | `needs_human_note` | `approval_request`, `approval_decision` |
-|---|---|---|---|
-| Keeps the agent | Kept | Removed | As before (5.2) |
-| Moves to an agent of the same owner | Kept | Removed | Removed |
-| Moves to an agent of another owner | **Removed. The next run starts from the beginning.** | Removed | Removed |
-| Stays without an assignee | Removed: the next agent is not known | Removed | Removed |
+| Retry | `checkpoint_state`, `progress_message` | `needs_human_note` | `approval_request`, `approval_decision` | `design_ref` |
+|---|---|---|---|---|
+| Keeps the agent | Kept | Removed | As before (5.2) | Kept |
+| Moves to an agent of the same owner | Kept | Removed | Removed | Kept |
+| Moves to an agent of another owner | **Removed. The next run starts from the beginning.** | Removed | Removed | Kept |
+| Stays without an assignee | Removed: the next agent is not known | Removed | Removed | Kept |
+
+`design_ref` (the design and the comments that a person chose) is a field that a task may get later, from the design review specification. A move keeps it, because the person who moves the task can see it.
 
 The removal is in the retry transaction, and it cannot be undone. The dialog says for each agent, **before** the person chooses it, whether it continues or starts from the beginning. This rule is about a retry by a person. The takeover of an unassigned task between hand-made agents (5.2) does not change.
 
