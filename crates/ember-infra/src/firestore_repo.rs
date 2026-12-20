@@ -802,6 +802,7 @@ impl Repository for FirestoreRepository {
     async fn mark_thread_read(&self, thread_id: &str, uid: &str) -> Result<Thread, DomainError> {
         let mut thread = self.get_thread(thread_id).await?;
         thread.unread_by.insert(uid.to_owned(), false);
+        thread.project_id = String::new();
         self.db
             .fluent()
             .update()
