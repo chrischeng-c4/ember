@@ -15,7 +15,7 @@ use chrono::Utc;
 use ember_api::{AppState, router};
 use ember_domain::{
     AgentProfile, AgentSecret, AgentStatus, ArtifactMeta, DomainError, MemoryEntry, MemoryScope,
-    Message, MessageRole, NewProject, Task, Thread, ThreadStatus,
+    Message, MessageRole, NewProject, Task, TaskStatus, Thread, ThreadStatus,
 };
 use ember_infra::{
     AgentAuth, ArtifactStore, EmberInfra, EmberRuntimeConfig, FirestoreRepository, HumanAuth,
@@ -1376,64 +1376,94 @@ async fn firestore_checks_the_project_inside_the_transaction() {
     };
     let (reply, ()) = tokio::join!(claim, change);
 
-    assert_eq!(reply.status, StatusCode::NOT_FOUND, "{}", reply.body);
+    // The claim either loses to the change (409) or sees it (404).
+    assert!(
+        matches!(reply.status, StatusCode::CONFLICT | StatusCode::NOT_FOUND),
+        "{}",
+        reply.body
+    );
     let stored = f.repo.get_task(&task_id).await.expect("task");
     assert_eq!(stored.project_id, OTHER);
     assert_eq!(stored.claimed_by_agent_id, None);
 }
 
-/// The record of the assigned agent changes while the task is created. The
-/// check is in the transaction that writes the task, so it sees the change.
+/// What the creation of a task reads about the assigned agent cannot change
+/// before the task is written: the read is in the same transaction. The test
+/// holds the document of the new task, so that the creation waits at its write.
 #[tokio::test(flavor = "multi_thread")]
 #[ignore = "needs the Firestore emulator"]
 async fn firestore_checks_the_assignee_inside_the_transaction() {
     use firestore::FirestoreConsistencySelector;
+    use std::time::Duration;
 
     let (f, firestore) = Fixture::firestore().await;
-    let db = firestore.db();
-    let mut tx = db.begin_transaction().await.expect("tx");
-    let locked = db.clone_with_consistency_selector(FirestoreConsistencySelector::Transaction(
-        tx.transaction_id().clone(),
-    ));
-    let mut agent: AgentProfile = locked
+    let db = firestore.db().clone();
+    let now = Utc::now();
+    let task = Task {
+        id: id(),
+        project_id: "default".to_owned(),
+        thread_id: f.my_thread.clone(),
+        title: "Task".to_owned(),
+        description: String::new(),
+        assigned_agent_id: Some(f.mine.id.clone()),
+        idempotency_key: None,
+        status: TaskStatus::Queued,
+        step_count: 0,
+        max_steps: 5,
+        checkpoint_state: None,
+        approval_request: None,
+        approval_decision: None,
+        claimed_by_agent_id: None,
+        lease_expires_at: None,
+        result_summary: None,
+        artifact_ids: Vec::new(),
+        error_msg: None,
+        created_by: PERSON.to_owned(),
+        created_at: now,
+        updated_at: now,
+    };
+
+    let mut holding = db.begin_transaction().await.expect("tx");
+    let held: Option<Task> = db
+        .clone_with_consistency_selector(FirestoreConsistencySelector::Transaction(
+            holding.transaction_id().clone(),
+        ))
         .fluent()
         .select()
-        .by_id_in("agents")
+        .by_id_in("tasks")
         .obj()
-        .one(&f.mine.id)
+        .one(&task.id)
         .await
-        .expect("read")
-        .expect("agent");
-    agent.project_id = OTHER.to_owned();
-    agent.status = AgentStatus::Revoked;
+        .expect("read");
+    assert!(held.is_none());
 
-    let body = json!({
-        "thread_id": f.my_thread, "title": "Task", "assigned_agent_id": f.mine.id,
-    });
-    let create = f.post("/api/v1/tasks", &f.person, body);
-    let change = async {
-        // Long enough for the creation to reach the locked document.
-        tokio::time::sleep(std::time::Duration::from_millis(500)).await;
-        db.fluent()
+    let repo = f.repo.clone();
+    let creation = tokio::spawn(async move { repo.create_task(task).await });
+    tokio::time::sleep(Duration::from_millis(700)).await;
+    assert!(!creation.is_finished(), "the creation did not wait");
+
+    let mut agent = f.repo.get_agent(&f.mine.id).await.expect("agent");
+    agent.project_id = OTHER.to_owned();
+    let (writer, agent_id) = (db.clone(), f.mine.id.clone());
+    let change = tokio::spawn(async move {
+        writer
+            .fluent()
             .update()
             .in_col("agents")
-            .document_id(&f.mine.id)
+            .document_id(&agent_id)
             .object(&agent)
-            .add_to_transaction(&mut tx)
-            .expect("stage");
-        tx.commit().await.expect("commit");
-    };
-    let (reply, ()) = tokio::join!(create, change);
-
-    assert_eq!(reply.status, StatusCode::CONFLICT, "{}", reply.body);
-    assert_eq!(reply.json()["code"], "AGENT_NOT_IN_PROJECT");
-    assert!(
-        f.repo
-            .list_tasks(None, None)
+            .execute::<AgentProfile>()
             .await
-            .expect("tasks")
-            .is_empty()
+    });
+    tokio::time::sleep(Duration::from_millis(700)).await;
+    assert!(
+        !change.is_finished(),
+        "the agent changed between its check and the write of the task"
     );
+
+    holding.rollback().await.expect("release");
+    creation.await.expect("join").expect("created");
+    change.await.expect("join").expect("changed");
 }
 
 /// New agents cannot share a slug, but two creations at once can (projects

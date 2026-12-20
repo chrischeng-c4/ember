@@ -9,6 +9,7 @@ use ember_domain::{
     AgentMe, AgentScope, AskApprovalRequest, AttachmentRef, CheckpointTaskRequest,
     ClaimTaskRequest, CompleteTaskRequest, DomainError, FailTaskRequest, Message, MessageRole,
     PollResponse, PostMessageRequest, RESERVED_AGENT_SLUGS, Task, clamp_lease_secs, same_project,
+    task_artifact_ids,
 };
 use ember_infra::PushEvent;
 use serde::Deserialize;
@@ -159,7 +160,7 @@ pub async fn complete_task(
     State(state): State<Arc<AppState>>,
     Path(task_id): Path<String>,
     Query(query): Query<CompleteTaskQuery>,
-    Body(req): Body<CompleteTaskRequest>,
+    Body(mut req): Body<CompleteTaskRequest>,
 ) -> Result<Json<Task>, ApiError> {
     let now = Utc::now();
     let summary = req.result_summary.clone();
@@ -167,6 +168,7 @@ pub async fn complete_task(
     if !req.artifact_ids.is_empty() {
         // The task comes first, so that a foreign one is reported as missing.
         scope.ensure_task(&state.repo.get_task(&task_id).await?)?;
+        req.artifact_ids = task_artifact_ids(std::mem::take(&mut req.artifact_ids))?;
         for artifact_id in &req.artifact_ids {
             let file = state.file_in_project(artifact_id, scope.project_id).await?;
             if file.is_none() {

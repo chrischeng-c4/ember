@@ -2,6 +2,7 @@
 
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Deserializer, Serialize};
+use std::collections::HashSet;
 use unicode_normalization::UnicodeNormalization;
 
 use crate::error::DomainError;
@@ -89,6 +90,21 @@ pub fn ensure_assignable(
     }
 }
 
+/// The files of a completed task: each id once, in the order given.
+pub fn task_artifact_ids(ids: Vec<String>) -> Result<Vec<String>, DomainError> {
+    let mut seen = HashSet::new();
+    let ids: Vec<String> = ids
+        .into_iter()
+        .filter(|id| seen.insert(id.clone()))
+        .collect();
+    if ids.len() > MAX_TASK_ARTIFACTS {
+        return Err(DomainError::InvalidInput(format!(
+            "a task takes at most {MAX_TASK_ARTIFACTS} artifact_ids"
+        )));
+    }
+    Ok(ids)
+}
+
 /// What an agent learns about its own project.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ProjectSummary {
@@ -123,6 +139,8 @@ impl From<Project> for ProjectSummary {
 
 /// At most this many different slugs of one text are looked up.
 const MAX_MENTION_LOOKUPS: usize = 20;
+/// How many files a completed task can name, after repeats are removed.
+pub const MAX_TASK_ARTIFACTS: usize = 100;
 
 /// The slugs of `content` that can call an agent: without the reserved words,
 /// and at most 20.
