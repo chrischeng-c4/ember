@@ -220,7 +220,8 @@ pub(crate) fn apply_thread_update(
     if let Some(participants) = req.participants {
         thread.participants = participants;
     }
-    thread.updated_at = now;
+    // Never back: a newer message may have set it already.
+    thread.updated_at = thread.updated_at.max(now);
 }
 
 /// Shared helper to filter and sort memory entries for [`Repository::query_memories`].

@@ -1,13 +1,20 @@
 //! A write that changes more than one document keeps them in step (issue #72):
 //! a message and the thread it updates, and an agent and its secret.
+//! Writes of one thread at the same time do not undo each other (issue #76).
 //! Each case runs on the in-memory repository and on both Firestore databases,
 //! and every backend must give the same observations.
 //! Run with the emulator: `cargo test -p ember-infra --test firestore_multi_doc_writes -- --ignored`.
 
-use chrono::{DateTime, Utc};
-use ember_domain::{AgentProfile, AgentSecret, AgentStatus, DomainError, Message, Thread};
+use std::collections::BTreeMap;
+use std::sync::Arc;
+
+use chrono::{DateTime, Duration, Utc};
+use ember_domain::{
+    AgentProfile, AgentSecret, AgentStatus, DomainError, Message, Thread, UpdateThreadRequest,
+};
 use ember_infra::{FirestoreRepository, InMemoryRepository, Repository};
 use serde_json::{Value, json};
+use tokio::task::JoinSet;
 use uuid::Uuid;
 
 const DATABASES: [&str; 2] = ["(default)", "named-db"];
@@ -348,5 +355,336 @@ async fn the_agent_profile_document_has_no_key_hash() {
             .expect("read secret")
             .expect("secret document");
         assert_eq!(kept["key_hash"], "hash-1", "{database}");
+    }
+}
+
+// Writers of the same thread at the same time (issue #76).
+
+const EPOCH: &str = "2026-01-01T00:00:00Z";
+/// A uid with every character that a field path has to quote.
+const ODD_UID: &str = "demo.user `c` \\d/*[0]";
+
+fn minute(n: i64) -> DateTime<Utc> {
+    at(EPOCH) + Duration::minutes(n)
+}
+
+fn timed(id: &str, content: &str, time: DateTime<Utc>) -> Message {
+    let mut msg = message(id, "t1", content, EPOCH);
+    msg.created_at = time;
+    msg
+}
+
+fn rename(title: &str) -> UpdateThreadRequest {
+    serde_json::from_value(json!({ "title": title })).expect("request")
+}
+
+/// Messages, reads and renames of one thread, all at once, spread over
+/// `servers`. Returns the failures and what the thread looks like afterwards.
+async fn busy_thread(servers: Vec<Arc<dyn Repository>>) -> (Vec<String>, Value) {
+    const MESSAGES: usize = 24;
+    const READERS: usize = 6;
+    let repo = servers[0].clone();
+    repo.create_thread(thread("t1")).await.expect("create");
+    let readers: Vec<String> = (0..READERS).map(|n| format!("reader-{n}")).collect();
+    repo.append_message(timed("m0", "first", minute(0)), &readers)
+        .await
+        .expect("append m0");
+
+    let mut writes = JoinSet::new();
+    for n in 0..MESSAGES {
+        // Not in the order of their times.
+        let order = (n * 7) % MESSAGES + 1;
+        let server = servers[n % servers.len()].clone();
+        writes.spawn(async move {
+            let msg = timed(
+                &format!("m{order}"),
+                &format!("message {order}"),
+                minute(order as i64),
+            );
+            server
+                .append_message(msg, &[format!("unread-{order}")])
+                .await
+                .map(drop)
+        });
+    }
+    for (n, reader) in readers.into_iter().enumerate() {
+        let server = servers[n % servers.len()].clone();
+        writes.spawn(async move { server.mark_thread_read("t1", &reader).await.map(drop) });
+        let server = servers[(n + 1) % servers.len()].clone();
+        writes.spawn(async move {
+            server
+                .update_thread("t1", rename("renamed"), at(EPOCH))
+                .await
+                .map(drop)
+        });
+    }
+    let failures: Vec<String> = writes
+        .join_all()
+        .await
+        .into_iter()
+        .filter_map(|outcome| outcome.err().map(|err| err.to_string()))
+        .collect();
+
+    let mut view = thread_view(repo.as_ref(), "t1").await;
+    view["title"] = json!(repo.get_thread("t1").await.expect("get").title);
+    view["messages"] = json!(repo.list_messages("t1", 0).await.expect("list").len());
+    (failures, view)
+}
+
+fn busy_thread_expected() -> Value {
+    let mut unread = BTreeMap::new();
+    for n in 1..=24 {
+        unread.insert(format!("unread-{n}"), true);
+    }
+    for n in 0..6 {
+        unread.insert(format!("reader-{n}"), false);
+    }
+    json!({
+        "last_message_at": minute(24), "preview": "message 24",
+        "updated_at": minute(24), "unread_by": unread,
+        "title": "renamed", "messages": 25,
+    })
+}
+
+/// Several servers, each with its own connection to the same database.
+async fn servers(database: &str, count: usize) -> Vec<Arc<dyn Repository>> {
+    let host = std::env::var("FIRESTORE_EMULATOR_HOST").expect("FIRESTORE_EMULATOR_HOST");
+    let project_id = format!("demo-mdw-{}", &Uuid::new_v4().simple().to_string()[..12]);
+    let mut servers: Vec<Arc<dyn Repository>> = Vec::new();
+    for _ in 0..count {
+        let repo = FirestoreRepository::connect(project_id.clone(), database, Some(&host))
+            .await
+            .expect("connect");
+        servers.push(Arc::new(repo));
+    }
+    servers
+}
+
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "needs the Firestore emulator"]
+async fn writes_at_the_same_time_all_reach_the_thread() {
+    let expected = (Vec::<String>::new(), busy_thread_expected());
+    for database in DATABASES {
+        for count in [1, 3] {
+            assert_eq!(
+                busy_thread(servers(database, count).await).await,
+                expected,
+                "{database}, {count} servers"
+            );
+        }
+    }
+    assert_eq!(
+        busy_thread(vec![Arc::new(InMemoryRepository::new())]).await,
+        expected,
+        "memory"
+    );
+}
+
+/// An older message that is written later, and two messages of the same time:
+/// the preview is the one of the message listed last.
+async fn newest_message_wins(repo: &dyn Repository) -> Vec<Value> {
+    let mut seen = Vec::new();
+    repo.create_thread(thread("t1")).await.expect("create");
+    for (id, time, unread) in [
+        ("m-new", 9, "u-new"),
+        ("m-old", 1, "u-old"),
+        // The same time: the greater id is the newer one, in either order.
+        ("tie-b", 10, "u-b"),
+        ("tie-a", 10, "u-a"),
+        ("tie-c", 10, "u-c"),
+    ] {
+        repo.append_message(timed(id, id, minute(time)), &[unread.to_owned()])
+            .await
+            .expect("append");
+        seen.push(thread_view(repo, "t1").await);
+    }
+    let ids =
+        |messages: Vec<Message>| json!(messages.into_iter().map(|m| m.id).collect::<Vec<_>>());
+    seen.push(ids(repo.list_messages("t1", 0).await.expect("list")));
+    seen.push(ids(repo.list_messages("t1", 2).await.expect("list two")));
+    seen
+}
+
+#[tokio::test]
+#[ignore = "needs the Firestore emulator"]
+async fn the_preview_is_the_newest_message_in_any_order_of_writing() {
+    let view = |time: i64, preview: &str, unread: &[&str]| {
+        let unread: BTreeMap<&str, bool> = unread.iter().map(|uid| (*uid, true)).collect();
+        json!({"last_message_at": minute(time), "preview": preview,
+            "updated_at": minute(time), "unread_by": unread})
+    };
+    let expected = vec![
+        view(9, "m-new", &["u-new"]),
+        view(9, "m-new", &["u-new", "u-old"]),
+        view(10, "tie-b", &["u-new", "u-old", "u-b"]),
+        view(10, "tie-b", &["u-new", "u-old", "u-b", "u-a"]),
+        view(10, "tie-c", &["u-new", "u-old", "u-b", "u-a", "u-c"]),
+        json!(["m-old", "m-new", "tie-a", "tie-b", "tie-c"]),
+        json!(["tie-b", "tie-c"]),
+    ];
+    for database in DATABASES {
+        let repo = firestore(database).await;
+        assert_eq!(newest_message_wins(&repo).await, expected, "{database}");
+    }
+    assert_eq!(
+        newest_message_wins(&InMemoryRepository::new()).await,
+        expected,
+        "memory"
+    );
+}
+
+/// A message, a read and a rename of a thread of another project, by a user
+/// whose uid has characters that a field path quotes.
+async fn writes_of_an_odd_uid(repo: &dyn Repository) -> Vec<Value> {
+    let mut seen = Vec::new();
+    let others = [ODD_UID.to_owned(), BOB.to_owned(), BOB.to_owned()];
+    repo.append_message(timed("m1", "hi", minute(1)), &others)
+        .await
+        .expect("append");
+    seen.push(thread_view(repo, "t1").await);
+    let read = repo.mark_thread_read("t1", ODD_UID).await.expect("read");
+    seen.push(json!(read.unread_by));
+    let renamed = repo
+        .update_thread("t1", rename("renamed"), minute(2))
+        .await
+        .expect("rename");
+    seen.push(json!([
+        renamed.title,
+        renamed.project_id,
+        renamed.updated_at
+    ]));
+    seen.push(thread_view(repo, "t1").await);
+    seen.push(json!(repo.get_thread("t1").await.expect("get").project_id));
+    seen
+}
+
+#[tokio::test]
+#[ignore = "needs the Firestore emulator"]
+async fn a_write_changes_only_its_own_fields() {
+    let view = |updated: i64, odd: bool| {
+        json!({"last_message_at": minute(1), "preview": "hi",
+            "updated_at": minute(updated), "unread_by": {ODD_UID: odd, BOB: true}})
+    };
+    let expected = vec![
+        view(1, true),
+        json!({ODD_UID: false, BOB: true}),
+        json!(["renamed", "p-atlas", minute(2)]),
+        view(2, false),
+        json!("p-atlas"),
+    ];
+    let mut in_project = thread("t1");
+    in_project.project_id = "p-atlas".into();
+
+    let memory = InMemoryRepository::new();
+    memory
+        .create_thread(in_project.clone())
+        .await
+        .expect("create");
+    assert_eq!(writes_of_an_odd_uid(&memory).await, expected, "memory");
+
+    for database in DATABASES {
+        let repo = firestore(database).await;
+        repo.create_thread(in_project.clone())
+            .await
+            .expect("create");
+        // A field that this version of the server does not know.
+        repo.db()
+            .fluent()
+            .update()
+            .fields(["added_later"])
+            .in_col("threads")
+            .document_id("t1")
+            .object(&json!({"added_later": "kept"}))
+            .execute::<Value>()
+            .await
+            .expect("add a field");
+        assert_eq!(writes_of_an_odd_uid(&repo).await, expected, "{database}");
+        let stored: Value = repo
+            .db()
+            .fluent()
+            .select()
+            .by_id_in("threads")
+            .obj::<Value>()
+            .one("t1")
+            .await
+            .expect("read")
+            .expect("thread document");
+        assert_eq!(stored["added_later"], "kept", "{database}");
+    }
+}
+
+/// A read or a rename of a thread that is gone does not bring it back.
+async fn a_gone_thread_stays_gone(repo: &dyn Repository) -> Vec<Value> {
+    let read = repo.mark_thread_read("gone", BOB).await;
+    let renamed = repo.update_thread("gone", rename("back"), minute(1)).await;
+    vec![
+        json!(matches!(read, Err(DomainError::NotFound(_)))),
+        json!(matches!(renamed, Err(DomainError::NotFound(_)))),
+        json!(repo.list_threads().await.expect("list").len()),
+    ]
+}
+
+#[tokio::test]
+#[ignore = "needs the Firestore emulator"]
+async fn a_read_or_a_rename_does_not_create_a_thread() {
+    let expected = vec![json!(true), json!(true), json!(0)];
+    assert_eq!(
+        a_gone_thread_stays_gone(&InMemoryRepository::new()).await,
+        expected,
+        "memory"
+    );
+    for database in DATABASES {
+        let repo = firestore(database).await;
+        assert_eq!(
+            a_gone_thread_stays_gone(&repo).await,
+            expected,
+            "{database}"
+        );
+    }
+}
+
+/// A thread from before projects gets the default project with any write.
+#[tokio::test]
+#[ignore = "needs the Firestore emulator"]
+async fn a_write_gives_an_old_thread_the_default_project() {
+    let old = json!({"id": "t1", "title": "T", "status": "open", "created_by": ALICE,
+        "created_at": EPOCH, "updated_at": EPOCH});
+    for database in DATABASES {
+        for write in ["message", "read", "rename"] {
+            let repo = firestore(database).await;
+            repo.db()
+                .fluent()
+                .insert()
+                .into("threads")
+                .document_id("t1")
+                .object(&old)
+                .execute::<Value>()
+                .await
+                .expect("insert");
+            match write {
+                "message" => drop(
+                    repo.append_message(timed("m1", "hi", minute(1)), &[])
+                        .await
+                        .expect("append"),
+                ),
+                "read" => drop(repo.mark_thread_read("t1", BOB).await.expect("read")),
+                _ => drop(
+                    repo.update_thread("t1", rename("renamed"), minute(1))
+                        .await
+                        .expect("rename"),
+                ),
+            }
+            let stored: Value = repo
+                .db()
+                .fluent()
+                .select()
+                .by_id_in("threads")
+                .obj::<Value>()
+                .one("t1")
+                .await
+                .expect("read")
+                .expect("thread document");
+            assert_eq!(stored["project_id"], "default", "{database}, {write}");
+        }
     }
 }

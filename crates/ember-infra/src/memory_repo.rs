@@ -234,13 +234,21 @@ impl Repository for InMemoryRepository {
         unread_uids: &[String],
     ) -> Result<Message, DomainError> {
         let mut state = self.state.write().await;
+        // The preview is the one of the message that `list_messages` puts last.
+        let key = (msg.created_at, &msg.id);
+        let newest = state
+            .messages
+            .get(&msg.thread_id)
+            .is_none_or(|kept| kept.iter().all(|m| (m.created_at, &m.id) <= key));
         let thread = state
             .threads
             .get_mut(&msg.thread_id)
             .ok_or_else(|| DomainError::NotFound(format!("thread {}", msg.thread_id)))?;
-        thread.last_message_at = Some(msg.created_at);
-        thread.last_message_preview = Some(truncate_fcm_text(&msg.content, PREVIEW_MAX_BYTES));
-        thread.updated_at = msg.created_at;
+        if newest {
+            thread.last_message_at = Some(msg.created_at);
+            thread.last_message_preview = Some(truncate_fcm_text(&msg.content, PREVIEW_MAX_BYTES));
+        }
+        thread.updated_at = thread.updated_at.max(msg.created_at);
         for uid in unread_uids {
             thread.unread_by.insert(uid.clone(), true);
         }
@@ -262,7 +270,7 @@ impl Repository for InMemoryRepository {
             return Err(DomainError::NotFound(format!("thread {thread_id}")));
         }
         let mut msgs = state.messages.get(thread_id).cloned().unwrap_or_default();
-        msgs.sort_by_key(|a| a.created_at);
+        msgs.sort_by(|a, b| (a.created_at, &a.id).cmp(&(b.created_at, &b.id)));
         if limit > 0 && msgs.len() > limit {
             let start = msgs.len() - limit;
             msgs = msgs.split_off(start);

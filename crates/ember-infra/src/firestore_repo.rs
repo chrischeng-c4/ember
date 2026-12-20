@@ -16,7 +16,11 @@ use firestore::{
 use gcloud_sdk::{ExternalJwtFunctionSource, SecretValue, Token, TokenSourceType};
 use uuid::Uuid;
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
+use std::hash::{DefaultHasher, Hash, Hasher};
+use std::sync::Arc;
+
+use tokio::sync::{Mutex, MutexGuard};
 
 use ember_domain::{DEFAULT_PROJECT_ID, NewProject, Project, ProjectCounter};
 
@@ -47,6 +51,76 @@ const PREVIEW_MAX_BYTES: usize = 160;
 #[derive(Clone)]
 pub struct FirestoreRepository {
     db: FirestoreDb,
+    /// See [`Self::thread_turn`].
+    thread_turns: Arc<[Mutex<()>]>,
+}
+
+/// How many threads of one server can be written at the same time, at most.
+const THREAD_TURNS: usize = 64;
+
+fn new_thread_turns() -> Arc<[Mutex<()>]> {
+    (0..THREAD_TURNS).map(|_| Mutex::new(())).collect()
+}
+
+/// What a new message needs to know about its thread.
+#[derive(serde::Deserialize)]
+struct ThreadHead {
+    #[serde(default)]
+    last_message_at: Option<DateTime<Utc>>,
+    /// Orders messages of the same time. Not part of [`Thread`].
+    #[serde(default)]
+    last_message_id: Option<String>,
+    updated_at: DateTime<Utc>,
+    #[serde(default)]
+    project_id: Option<String>,
+    /// Filled in by the client library when a document is read.
+    #[serde(rename = "_firestore_updated")]
+    stored_at: Option<DateTime<Utc>>,
+}
+
+/// A thread with the time of its last write.
+#[derive(serde::Deserialize)]
+struct StoredThread {
+    #[serde(rename = "_firestore_updated")]
+    stored_at: Option<DateTime<Utc>>,
+    #[serde(flatten)]
+    thread: Thread,
+}
+
+/// Lets a write through only if the thread did not change since it was read.
+/// The read takes no lock: writers of several servers do not wait for each
+/// other, and the one that lost reads again.
+fn unchanged_since(
+    stored_at: Option<DateTime<Utc>>,
+) -> Result<FirestoreWritePrecondition, DomainError> {
+    stored_at
+        .map(FirestoreWritePrecondition::UpdateTime)
+        .ok_or_else(|| DomainError::Internal("a document without update_time".into()))
+}
+
+/// The fields of a thread that a message or a read writes. Only those named in
+/// the field mask of the write are changed.
+#[derive(Default, serde::Serialize, serde::Deserialize)]
+struct ThreadPatch {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    last_message_at: Option<DateTime<Utc>>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    last_message_preview: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    last_message_id: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    updated_at: Option<DateTime<Utc>>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    project_id: Option<String>,
+    #[serde(default)]
+    unread_by: BTreeMap<String, bool>,
+}
+
+/// The field path of one user's flag. Quoted, because a uid may have dots and
+/// other characters that a path reads as syntax.
+fn unread_path(uid: &str) -> String {
+    let uid = uid.replace('\\', "\\\\").replace('`', "\\`");
+    format!("unread_by.`{uid}`")
 }
 
 impl FirestoreRepository {
@@ -100,12 +174,25 @@ impl FirestoreRepository {
                 .await
                 .map_err(map_fs_err)?
         };
-        Ok(Self { db })
+        Ok(Self::from_db(db))
     }
 
     /// Wraps an already-constructed [`FirestoreDb`].
     pub fn from_db(db: FirestoreDb) -> Self {
-        Self { db }
+        Self {
+            db,
+            thread_turns: new_thread_turns(),
+        }
+    }
+
+    /// Waits until no other write of this thread runs in this server. The
+    /// writes of a busy thread then do not abort each other until they give
+    /// up; [`retry_contention`] is left for the writes of other servers.
+    async fn thread_turn(&self, thread_id: &str) -> MutexGuard<'_, ()> {
+        let mut hasher = DefaultHasher::new();
+        thread_id.hash(&mut hasher);
+        let turn = hasher.finish() % self.thread_turns.len() as u64;
+        self.thread_turns[turn as usize].lock().await
     }
 
     /// Returns a reference to the underlying [`FirestoreDb`].
@@ -342,6 +429,11 @@ const CONTENTION_ATTEMPTS: u32 = 6;
 /// Upper bound of the first wait. It doubles each time, so all waits together
 /// stay under 1.6 seconds.
 const CONTENTION_WAIT_MS: u64 = 50;
+/// The writes of a thread try more often: a busy one has several servers
+/// writing it, and each attempt that loses means that another one got through.
+const THREAD_ATTEMPTS: u32 = 16;
+/// The waits of a thread write stop growing here, at 2.5 seconds in all.
+const THREAD_WAIT_CAP_MS: u64 = 200;
 
 /// The registration that holds a token.
 #[derive(serde::Serialize, serde::Deserialize)]
@@ -514,13 +606,174 @@ impl FirestoreRepository {
     }
 }
 
+impl FirestoreRepository {
+    /// One attempt of `update_thread`. Errors split as in `try_put_memory`.
+    async fn try_update_thread(
+        &self,
+        thread_id: &str,
+        req: UpdateThreadRequest,
+        now: DateTime<Utc>,
+    ) -> Result<Result<Thread, DomainError>, DomainError> {
+        let stored = read_in::<StoredThread>(&self.db, COL_THREADS, thread_id).await?;
+        let Some(StoredThread {
+            stored_at,
+            mut thread,
+        }) = stored
+        else {
+            return Ok(Err(thread_not_found(thread_id)));
+        };
+        let fields: Vec<&str> = [
+            ("title", req.title.is_some()),
+            ("status", req.status.is_some()),
+            ("active_agent_id", req.active_agent_id.is_some()),
+            ("participants", req.participants.is_some()),
+            ("updated_at", true),
+            // As read: this fills in a thread from before projects.
+            ("project_id", true),
+        ]
+        .into_iter()
+        .filter_map(|(field, changed)| changed.then_some(field))
+        .collect();
+        apply_thread_update(&mut thread, req, now);
+        self.db
+            .fluent()
+            .update()
+            .fields(fields)
+            .in_col(COL_THREADS)
+            .precondition(unchanged_since(stored_at)?)
+            .document_id(thread_id)
+            .object(&thread)
+            .execute::<Thread>()
+            .await
+            .map(Ok)
+            .map_err(map_fs_err)
+    }
+
+    /// Writes this user's flag, so it needs no read. A thread from before
+    /// projects also gets the default one, as with every write.
+    async fn try_mark_thread_read(
+        &self,
+        thread_id: &str,
+        uid: &str,
+    ) -> Result<Thread, DomainError> {
+        let patch = ThreadPatch {
+            unread_by: BTreeMap::from([(uid.to_owned(), false)]),
+            ..ThreadPatch::default()
+        };
+        let stored = self
+            .db
+            .fluent()
+            .update()
+            .fields([unread_path(uid)])
+            .in_col(COL_THREADS)
+            .precondition(FirestoreWritePrecondition::Exists(true))
+            .document_id(thread_id)
+            .object(&patch)
+            .execute::<serde_json::Value>()
+            .await
+            .map_err(|err| match map_fs_err(err) {
+                DomainError::NotFound(_) => thread_not_found(thread_id),
+                err => err,
+            })?;
+        let without_project = stored["project_id"].as_str().is_none_or(str::is_empty);
+        if without_project {
+            self.set_default_project(COL_THREADS, thread_id).await?;
+        }
+        serde_json::from_value(stored)
+            .map_err(|_| DomainError::Internal("a thread that cannot be read".into()))
+    }
+
+    /// One attempt of `append_message`: one commit of the message and of the
+    /// fields of its thread that it changes. The preview stays with a newer
+    /// message.
+    async fn try_append_message(
+        &self,
+        msg: &Message,
+        unread_uids: &[String],
+    ) -> Result<Result<(), DomainError>, DomainError> {
+        let parent = self.thread_parent(&msg.thread_id)?;
+        let Some(head) = read_in::<ThreadHead>(&self.db, COL_THREADS, &msg.thread_id).await? else {
+            return Ok(Err(thread_not_found(&msg.thread_id)));
+        };
+
+        // Written even when it does not change: the mask is then never empty,
+        // which would replace the whole thread.
+        let mut patch = ThreadPatch {
+            updated_at: Some(head.updated_at.max(msg.created_at)),
+            ..ThreadPatch::default()
+        };
+        let mut fields = vec!["updated_at".to_owned()];
+        if head.project_id.is_none_or(|id| id.is_empty()) {
+            patch.project_id = Some(DEFAULT_PROJECT_ID.to_owned());
+            fields.push("project_id".to_owned());
+        }
+        let stored = head
+            .last_message_at
+            .map(|at| (at, head.last_message_id.as_deref().unwrap_or_default()));
+        if stored.is_none_or(|stored| stored <= (msg.created_at, msg.id.as_str())) {
+            patch.last_message_at = Some(msg.created_at);
+            patch.last_message_preview = Some(truncate_fcm_text(&msg.content, PREVIEW_MAX_BYTES));
+            patch.last_message_id = Some(msg.id.clone());
+            fields.extend(
+                ["last_message_at", "last_message_preview", "last_message_id"].map(str::to_owned),
+            );
+        }
+        for uid in unread_uids {
+            if patch.unread_by.insert(uid.clone(), true).is_none() {
+                fields.push(unread_path(uid));
+            }
+        }
+
+        let unchanged = unchanged_since(head.stored_at)?;
+        let mut tx = self.db.begin_transaction().await.map_err(map_fs_err)?;
+        self.db
+            .fluent()
+            .update()
+            .in_col(COL_MESSAGES)
+            .document_id(&msg.id)
+            .parent(&parent)
+            .object(msg)
+            .add_to_transaction(&mut tx)
+            .map_err(map_fs_err)?;
+        self.db
+            .fluent()
+            .update()
+            .fields(fields)
+            .in_col(COL_THREADS)
+            .precondition(unchanged)
+            .document_id(&msg.thread_id)
+            .object(&patch)
+            .add_to_transaction(&mut tx)
+            .map_err(map_fs_err)?;
+        tx.commit().await.map_err(map_fs_err)?;
+        Ok(Ok(()))
+    }
+}
+
+fn thread_not_found(thread_id: &str) -> DomainError {
+    DomainError::NotFound(format!("thread {thread_id}"))
+}
+
 /// Reruns a transaction that lost to a concurrent one.
 ///
 /// `attempt` reports a lost transaction as [`DomainError::Conflict`]; what the
 /// access rules refuse belongs in `T`, so that it is never retried. The waits are
 /// random: writers that collided would otherwise collide again. When every
 /// attempt is lost, the error is [`DomainError::Busy`].
-async fn retry_contention<T, F, Fut>(mut attempt: F) -> Result<T, DomainError>
+async fn retry_contention<T, F, Fut>(attempt: F) -> Result<T, DomainError>
+where
+    F: FnMut() -> Fut,
+    Fut: Future<Output = Result<T, DomainError>>,
+{
+    retry_within(CONTENTION_ATTEMPTS, u64::MAX, attempt).await
+}
+
+/// [`retry_contention`] with another number of attempts and a longest wait.
+async fn retry_within<T, F, Fut>(
+    attempts: u32,
+    longest_wait_ms: u64,
+    mut attempt: F,
+) -> Result<T, DomainError>
 where
     F: FnMut() -> Fut,
     Fut: Future<Output = Result<T, DomainError>>,
@@ -529,7 +782,7 @@ where
     let mut tried = 1;
     loop {
         match attempt().await {
-            Err(DomainError::Conflict(lost)) if tried == CONTENTION_ATTEMPTS => {
+            Err(DomainError::Conflict(lost)) if tried == attempts => {
                 tracing::warn!(attempts = tried, error = %lost, "gave up on a contended write");
                 return Err(DomainError::Busy(
                     "nothing was written; try again later".into(),
@@ -538,7 +791,7 @@ where
             Err(DomainError::Conflict(_)) => {
                 let wait = Uuid::new_v4().as_u128() % u128::from(window + 1);
                 tokio::time::sleep(std::time::Duration::from_millis(wait as u64)).await;
-                window *= 2;
+                window = (window * 2).min(longest_wait_ms);
                 tried += 1;
             }
             outcome => return outcome,
@@ -794,31 +1047,19 @@ impl Repository for FirestoreRepository {
         req: UpdateThreadRequest,
         now: DateTime<Utc>,
     ) -> Result<Thread, DomainError> {
-        let mut thread = self.get_thread(thread_id).await?;
-        apply_thread_update(&mut thread, req, now);
-        self.db
-            .fluent()
-            .update()
-            .in_col(COL_THREADS)
-            .document_id(thread_id)
-            .object(&thread)
-            .execute::<Thread>()
-            .await
-            .map_err(map_fs_err)
+        let _turn = self.thread_turn(thread_id).await;
+        retry_within(THREAD_ATTEMPTS, THREAD_WAIT_CAP_MS, || {
+            self.try_update_thread(thread_id, req.clone(), now)
+        })
+        .await?
     }
 
     async fn mark_thread_read(&self, thread_id: &str, uid: &str) -> Result<Thread, DomainError> {
-        let mut thread = self.get_thread(thread_id).await?;
-        thread.unread_by.insert(uid.to_owned(), false);
-        self.db
-            .fluent()
-            .update()
-            .in_col(COL_THREADS)
-            .document_id(thread_id)
-            .object(&thread)
-            .execute::<Thread>()
-            .await
-            .map_err(map_fs_err)
+        let _turn = self.thread_turn(thread_id).await;
+        retry_within(THREAD_ATTEMPTS, THREAD_WAIT_CAP_MS, || {
+            self.try_mark_thread_read(thread_id, uid)
+        })
+        .await
     }
 
     async fn append_message(
@@ -826,42 +1067,11 @@ impl Repository for FirestoreRepository {
         msg: Message,
         unread_uids: &[String],
     ) -> Result<Message, DomainError> {
-        let mut thread = self.get_thread(&msg.thread_id).await?;
-        thread.last_message_at = Some(msg.created_at);
-        thread.last_message_preview = Some(truncate_fcm_text(&msg.content, PREVIEW_MAX_BYTES));
-        thread.updated_at = msg.created_at;
-        for uid in unread_uids {
-            thread.unread_by.insert(uid.clone(), true);
-        }
-
-        let parent = self.thread_parent(&msg.thread_id)?;
-        let mut tx = self.db.begin_transaction().await.map_err(map_fs_err)?;
-        if let Err(err) = self
-            .db
-            .fluent()
-            .update()
-            .in_col(COL_MESSAGES)
-            .document_id(&msg.id)
-            .parent(&parent)
-            .object(&msg)
-            .add_to_transaction(&mut tx)
-        {
-            let _ = tx.rollback().await;
-            return Err(map_fs_err(err));
-        }
-        if let Err(err) = self
-            .db
-            .fluent()
-            .update()
-            .in_col(COL_THREADS)
-            .document_id(&thread.id)
-            .object(&thread)
-            .add_to_transaction(&mut tx)
-        {
-            let _ = tx.rollback().await;
-            return Err(map_fs_err(err));
-        }
-        tx.commit().await.map_err(map_fs_err)?;
+        let _turn = self.thread_turn(&msg.thread_id).await;
+        retry_within(THREAD_ATTEMPTS, THREAD_WAIT_CAP_MS, || {
+            self.try_append_message(&msg, unread_uids)
+        })
+        .await??;
         Ok(msg)
     }
 
@@ -884,7 +1094,7 @@ impl Repository for FirestoreRepository {
             builder = builder.limit(limit as u32);
         }
         let mut msgs: Vec<Message> = builder.obj().query().await.map_err(map_fs_err)?;
-        msgs.sort_by_key(|a| a.created_at);
+        msgs.sort_by(|a, b| (a.created_at, &a.id).cmp(&(b.created_at, &b.id)));
         Ok(msgs)
     }
 
