@@ -571,6 +571,8 @@ The check is one function in `ember-domain`. Every place that gives, offers, sta
 
 **A message with `@coder-7b21` and "Dispatch as Task" selected is an assignment, not a mention.** The person chose to create a task, and the first mentioned agent of this project becomes the assignee. The same rule and the same errors apply as for "Assign to". Only the owner can do it for a registered agent, and if it fails, neither message nor task is written. If "Dispatch as Task" is not selected, `@coder-7b21` is a mention and starts nothing.
 
+Continuing a running claim (renew, checkpoint, ask for approval) calls it too, without point 3; [connector protocol](agent-connector-protocol.md) section 7.4 has the error.
+
 **Tasks that an agent cannot take must not be in its poll query.** The poll reads at most 10 records. If it filtered them only afterwards, 10 tasks that it cannot take would hide the eleventh. So `poll_keys` contains only agents that pass the rule. An unassigned task has no registered agent in it, and with hand-made agents turned off it is empty. In Plan A, connector PR 2 is responsible for this. The check in the poll stays as a second one. If it finds a record whose agent does not fit, it removes the agent from `poll_keys`, so the record is in the way only once. An agent that does not accept tasks **for now** stays in `poll_keys`, and its poll does not run the query.
 
 Poll and claim check the same as the assignment, so a task that got its assignee in another way still does not start. Connector PR 5 replaces the owner in point 4 with the trigger list. The other points stay.
