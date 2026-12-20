@@ -96,7 +96,7 @@ async fn a_download_without_content_is_404_also_after_the_backfill() {
 async fn a_person_writes_a_memory_for_an_agent_that_does_not_exist() {
     let dir = std::env::temp_dir().join(format!("ember-api-backfill-{}", Uuid::new_v4()));
     let app = app(&dir).await;
-    let entry = json!({"scope": "agent:nobody", "title": "t", "summary": "s"});
+    let entry = json!({"scope": {"agent": "nobody"}, "title": "t", "summary": "s"});
     let (status, body) = send(
         &app,
         Method::POST,
@@ -106,6 +106,6 @@ async fn a_person_writes_a_memory_for_an_agent_that_does_not_exist() {
     .await;
     assert_eq!(status, StatusCode::CREATED);
     let stored: Value = serde_json::from_slice(&body).expect("entry");
-    assert_eq!(stored["scope"], "agent:nobody");
+    assert_eq!(stored["scope"], json!({"agent": "nobody"}));
     assert_eq!(stored["project_id"], "default");
 }
