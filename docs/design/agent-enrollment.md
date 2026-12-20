@@ -4,7 +4,7 @@
 Issue: [#43](https://github.com/chrischeng-c4/ember/issues/43), epic [#42](https://github.com/chrischeng-c4/ember/issues/42).
 
 In this document, **Current** means what the code does today. Everything else is the approved design, which is not built yet.
-*Connector protocol* means the draft in PR [#24](https://github.com/chrischeng-c4/ember/pull/24) (epic [#23](https://github.com/chrischeng-c4/ember/issues/23)). Both designs use the same agents and the same agent keys. Section 16 lists what that draft must change.
+*Connector protocol* means the draft in [agent-connector-protocol.md](agent-connector-protocol.md) (epic [#23](https://github.com/chrischeng-c4/ember/issues/23)). Both designs use the same agents and the same agent keys. Section 16 lists what that draft had to change; it contains these changes now.
 *Projects* means the approved design in [projects.md](projects.md) (epic [#48](https://github.com/chrischeng-c4/ember/issues/48)). It defines what a project is, its fields and its error codes. This document only says how registration uses it, in section 5.4.
 
 ## 1. Goals and non-goals
@@ -629,19 +629,20 @@ Enrollment is behind a flag that is **`off`** by default. "The flag" below means
 | Needed before the flag | PRs |
 |---|---|
 | projects.md: P1–P4, P5a, P5b, P6 | 7 |
-| Connector protocol: 1, 2, 6a | 3 |
+| Connector protocol: 1, 2a, 2, 6a | 4 |
 | This design: E1–E8 and E10 (E6 is two PRs) | 10 |
-| **Total** | **20** |
+| **Total** | **21** |
 
-**Not chosen: Plan B**, which waits for connector PRs 3, 4 and 5 and for E9 before the flag. It has 24 PRs before the flag, and mentions work from the start. The owner checks of E5 are the small extra work of Plan A. Connector PR 5 later replaces them with the trigger list.
+**Not chosen: Plan B**, which waits for connector PRs 3, 4 and 5 and for E9 before the flag. It has 25 PRs before the flag, and mentions work from the start. The owner checks of E5 are the small extra work of Plan A. Connector PR 5 later replaces them with the trigger list.
 
 **Why Plan A is safe enough.** PR 5 protects against work that starts without the right person: through a mention, or through a chain of agents. In Plan A there is no such path to a registered agent. Each task starts with a click of the owner, and the check "assigned by the owner" replaces the trigger list. No task is automatic, so the daily limit for automatic tasks is not needed either.
 
 **All 7 PRs of projects.md (P1–P4, P5a, P5b, P6) come before the flag**, with the backfill done. Otherwise agents or content without a project would exist in production (section 5.4).
 
-**Why connector PRs 1, 2 and 6a cannot be left out:**
+**Why connector PRs 1, 2a, 2 and 6a cannot be left out:**
 
 - **PR 1:** without it, the cost grows with every agent and every open browser (section 12.2).
+- **PR 2a:** without it, there is no version to go back to after PR 2.
 - **PR 2:** without `run_id`, `claim_id` and cancel, a restart can run the same task twice on somebody's machine, and a cancel does not reach the session. The tasks of a revoked agent also need its `needs_human`.
 - **PR 6a:** the client that takes tasks safely.
 
@@ -813,7 +814,7 @@ If it is still valid and no agent file names it, `ember login` and `ember machin
 
 ### 12.1 Assumptions
 
-Same method as section 14 of the connector protocol, with 50 agents on one machine. Each request reads **4** documents: key (`agent_keys`), agent, machine record (new), and one for the request itself. The project adds at most one read a minute for each project and instance, which is left out here. A request is billed for 100 ms with 1 vCPU and 0.5 GiB and no overlap, so Cloud Run is an upper bound, not a measurement. No free Firestore quota, because the pricing page gives none to named databases. Reads by the web UI are not included.
+Same method as section 14 of the connector protocol, with 50 agents on one machine. Each request reads key (`agent_keys`), agent and machine record (new), then: **1** document for an idle poll (the empty query), and **2** for a working poll (held task and run record) or a renewal (run record and project). So 4 or 5 reads. The project adds at most one read a minute for each project and instance, which is left out here. A request is billed for 100 ms with 1 vCPU and 0.5 GiB and no overlap. This is an assumption, not a measurement and not a limit. No free Firestore quota, because the pricing page gives none to named databases. Reads by the web UI are not included.
 
 Prices (checked 2026-12-20): Firestore $0.03 per 100,000 reads and $0.09 per 100,000 writes ([pricing](https://cloud.google.com/firestore/pricing)). Cloud Run $0.000024 per vCPU-second, $0.0000025 per GiB-second, $0.40 per million requests. Free each month: 180,000 vCPU-seconds, 360,000 GiB-seconds, 2 million requests ([pricing](https://cloud.google.com/run/pricing)). Other locations can differ.
 
@@ -824,13 +825,13 @@ Prices (checked 2026-12-20): Firestore $0.03 per 100,000 reads and $0.09 per 100
 | 50 agents | Requests a day | Reads a day | Writes a day | Firestore a month | Cloud Run a month | Total a month |
 |---|---|---|---|---|---|---|
 | Draft, all idle | 192,000 | 768,000 | 72,000 | $8.86 | $11.01 | **$19.86** |
-| Draft, 8 h work | 435,200 | 1,740,800 | 91,200 | $18.13 | $32.17 | **$50.30** |
-| Draft, all work 24 h | 921,600 | 3,686,400 | 129,600 | $36.68 | $74.85 | **$111.53** |
+| Draft, 8 h work | 435,200 | 2,048,000 | 91,200 | $20.89 | $32.17 | **$53.06** |
+| Draft, all work 24 h | 921,600 | 4,608,000 | 129,600 | $44.97 | $74.85 | **$119.82** |
 | This design, all idle | 72,000 | 288,000 | 72,000 | $4.54 | $0.93 | **$5.46** |
-| This design, 8 h work | 163,200 | 652,800 | 91,200 | $8.34 | $8.59 | **$16.93** |
-| This design, all work 24 h | 345,600 | 1,382,400 | 129,600 | $15.94 | $24.31 | **$40.25** |
+| This design, 8 h work | 163,200 | 768,000 | 91,200 | $9.37 | $8.59 | **$17.96** |
+| This design, all work 24 h | 345,600 | 1,728,000 | 129,600 | $19.05 | $24.31 | **$43.36** |
 
-Arithmetic for "Draft, 8 h work": polls 50×28,800/5 + 50×57,600/22.5 = 416,000; renewals 50×28,800/75 = 19,200; writes 50×1,440 presence + 19,200. Reads: 1,740,800×30/100,000×$0.03 = $15.67. Writes: 91,200×30/100,000×$0.09 = $2.46. The machine read is 435,200 of the daily reads, about $3.92 a month.
+Arithmetic for "Draft, 8 h work": polls 50×28,800/5 + 50×57,600/22.5 = 416,000; renewals 50×28,800/75 = 19,200; writes 50×1,440 presence + 19,200. Reads: (288,000 working polls×5) + (128,000 idle polls×4) + (19,200 renewals×5) = 2,048,000; ×30/100,000×$0.03 = $18.43. Writes: 91,200×30/100,000×$0.09 = $2.46. The machine read is 435,200 of the daily reads, about $3.92 a month.
 
 Registration is cheap: 50 agents are a few hundred reads and writes.
 
@@ -1078,7 +1079,7 @@ Registered agents that the older server did not touch work again without a new r
 
 ## 16. Changes that the connector protocol needs
 
-These are for PR #24. This document does not change it.
+These were for PR #24, which contains them now.
 
 | Section there | Change |
 |---|---|
@@ -1105,7 +1106,7 @@ These are for PR #24. This document does not change it.
 | 11 | Automatic tasks per owner and day: 500 for all agents. Offline after 180 s. |
 | 12 | "The server does not collect machine names" becomes: it has one machine name, which the user can choose, and still no paths, tab titles or session ids. |
 | 13 | The connector also keeps the machine credential from its sessions, with a sandbox or the keychain. |
-| 14 | 4 reads for each request of a registered agent, and the numbers for 50 agents |
+| 14 | 4 or 5 reads for each request of a registered agent (section 12.1), and the numbers for 50 agents |
 | 10, 16, 20.4 | Say the same in all three places: existing agents work as today until PR 5. From then on they get no work and are revoked and replaced, by registration or in the web UI. Section 14.6 here says the same. |
 | 17 | Agent card: machine and "not accepting tasks" |
 | 18 | PR 1 must be done before many agents register. PR 5 uses `created_by` from E1 and replaces the owner in the function of section 8.3. |
@@ -1130,7 +1131,7 @@ Each PR writes its tests first, works alone and can be deployed with the flag of
 | E9 | Mentions and daily limit. Trigger list in place of the owner checks. | E5, connector 5 | `not_accepting`, `dormant` and `owner_daily_limit` |
 | E10 | End-to-end scenario in the emulator, operations notes: the test of the source address (3.3), the settings and commands (14.4), hand-made agents off and on again (8.3), the emergency stop with `paused` (14.6), the rollback (14.6) | E1–E8, connector 2 and 6a | login → approve → register → assigned task → restart → revoke. **Must fail:** a registered agent claims an unassigned task; another user assigns, approves or retries its task; it reaches a task, thread or file of another project or without a project; its mention of any agent has an effect; with the setting `off`, a hand-made key works, also while enrollment is `paused`; during `paused`, a machine is approved or an agent registered. |
 
-**The CLI does not have to wait for connector PR 6a.** Login and registration use none of the task endpoints. So E6a creates the `ember-client` crate, and connector PR 6a later adds poll and claim to it. E6a can start after E4, at the same time as connector PR 2. E6a and 6a change the same crate, so they run one after the other.
+**The CLI does not have to wait for connector PR 6a.** Login and registration use none of the task endpoints. So E6a creates the `ember-client` crate, and connector PR 6a later adds poll and claim to it. E6a can start after E4. E6a, connector 2 and 6a change `ember-cli` or this crate, so they run one after the other, in that order.
 
 P1–P6 are the PRs of projects.md. There is no separate PR for projects here: the selection is in E2, the check in E3, `--project` in E6a and the screens in E7.
 
@@ -1141,7 +1142,7 @@ P1–P6 are the PRs of projects.md. There is no separate PR for projects here: t
 3. P4 and E1
 4. E2, E3, E4, E5, and at the same time P5a, P5b
 5. Projects flag on, **after E1**, because only its slug reservation makes agent slugs unique (projects.md section 6), and after P5b. Then the second run of the backfill, `hub projects backfill --check`, and only if it succeeds **P6**
-6. E6a and connector 2, then connector 6a, E6b, E7, E8, E10
+6. Connector 2a and E6a, then connector 2, then connector 6a, E6b, E7, E8, E10
 7. **Enrollment flag on**
 8. Connector 3, 4, 5 and E9
 
@@ -1181,7 +1182,7 @@ Each error code that a person can meet has a state: wrong, expired or used code,
 
 | Date | Decision | Reason |
 |---|---|---|
-| 2026-12-20 | **Production starts with the limited version, Plan A**: registered agents take only tasks that their owner assigns directly | Usable after 20 PRs in place of 24. No task can start through a mention or another agent, so it does not need the trigger list of connector PR 5. Section 8.4. |
+| 2026-12-20 | **Production starts with the limited version, Plan A**: registered agents take only tasks that their owner assigns directly | Usable after 21 PRs in place of 25 (20 and 24 when decided; connector PR 2a was added later). No task can start through a mention or another agent, so it does not need the trigger list of connector PR 5. Section 8.4. |
 | 2026-12-20 | **Registered agents always have a name with an identifier**, like `@coder-7b21` | Many agents can have the same display name without a conflict, and short names such as `@coder` stay free for agents that a person creates. Section 5.3. |
 | 2026-12-20 | **When enrollment is turned on, hand-made agents are turned off in production, until connector PR 5 is done** | They have wider permissions than registered agents. The accepted price: the agents that production has now must register, and people cannot create agents by hand for that time. Section 8.3. |
 

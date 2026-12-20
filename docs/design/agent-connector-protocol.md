@@ -7,10 +7,10 @@ In this document, **Current** means what the code does today. **Proposal** means
 
 This draft builds on two designs that the repository owner approved on 2026-12-20:
 
-- *Projects*: `docs/design/projects.md`, PR [#50](https://github.com/chrischeng-c4/ember/pull/50). Its PRs are P1–P6.
+- *Projects*: [projects.md](projects.md). Its PRs are P1–P6.
 - *Enrollment*: [agent-enrollment.md](agent-enrollment.md). Its PRs are E1–E10.
 
-The PRs of this draft are C1–C8 (section 18). Also decided on 2026-12-20: production first gets the limited version of enrollment (**Plan A**, enrollment section 8.4), and agents that a person created by hand are turned off from then on.
+The PRs of this draft are C1–C8 and C2a (section 18). Also decided on 2026-12-20: production first gets the limited version of enrollment (**Plan A**, enrollment section 8.4), and agents that a person created by hand are turned off from then on.
 
 ## 1. Goals and non-goals
 
@@ -88,6 +88,8 @@ Others get `403 NOT_AGENT_OWNER`. A new key can act as the agent, and it stops t
 
 **Allowlist.** An agent with a `created_by` who is not on the allowlist is refused with `403 OWNER_NOT_ALLOWED`. It works again when the person is added again.
 
+**An agent without a project** is refused with `403 PROJECT_NOT_ALLOWED` on everything except `GET /agent/me` and `POST /agent/retire`. Until P6, a hand-made agent whose record has no project counts as `default` (projects section 8.1). A registered agent never does.
+
 **Authentication** finds the key in `agent_keys` and checks that it is the current one. For a registered agent it also reads the machine record (enrollment sections 5.2 and 7.1). A dormant agent gets `403 AGENT_DORMANT` on everything except `/agent/resume`, `/agent/retire` and `/agent/me`. A hand-made agent in a hub that turned them off gets `403 HAND_MADE_AGENTS_DISABLED`.
 
 ## 5. Task state
@@ -99,7 +101,7 @@ stateDiagram-v2
     running --> running: renew / checkpoint
     running --> running: lease expired, claimed again
     running --> queued: release, or human retries an expired lease
-    running --> needs_human: release with needs_human, or attempt limit
+    running --> needs_human: release with needs_human, or attempt or resume limit
     queued --> needs_human: no agent is allowed to take it
     running --> needs_human: no agent is allowed to take it
     running --> waiting_approval: ask-approval
@@ -128,6 +130,7 @@ stateDiagram-v2
 | `not_allowed` | No agent is left that may take it (section 10) | C2, used from C5 |
 | `agent_gone` | The agent was revoked or retired (enrollment section 10) | E8 |
 | `agent_disabled` | Hand-made agents were turned off (enrollment section 8.3) | E8 |
+| `resume_limit` | The same `run_id` claimed too often (section 7.3) | C2 |
 
 The last two go from `queued`, `running` and `waiting_approval`. The claim becomes invalid, the slot is released and an approval request ends. An unassigned queued task stays queued.
 
@@ -135,21 +138,25 @@ The last two go from `queued`, `running` and `waiting_approval`. The claim becom
 
 An expired lease does not change the status by itself, and **a poll never changes it**. The attempt limit is applied only when a claim with a *different* `run_id` arrives (or on release). So a connector that restarts during its last attempt can still resume with its `run_id`. No timer job is needed.
 
-**A connector that never returns.** The task stays `running` with an expired lease. The human task endpoints add `lease_expires_at` from the run record. The web UI does not listen to run records, so it reads the task again when the lease time it has passes. If the lease is still expired, it shows "lease expired" with two actions: **cancel**, or **retry** (back to `queued`, attempt 0, old claim invalid).
+**A connector that never returns.** The task stays `running` with an expired lease. The human task endpoints add `lease_expires_at` from the run record. The web UI does not listen to run records, so it reads the task again when the lease time it has passes. If the lease is still expired, it shows "lease expired" with two actions: **cancel**, or **retry** (back to `queued`, old claim invalid, counts reset as in 7.11). The executor may still be alive, so the retry dialog says that the work may run twice.
 
 ### 5.1 Storage
 
 | Document | Content | Written when |
 |---|---|---|
 | `tasks/{id}` | What humans see: status, project, origin, checkpoint, progress, approval, result, `needs_human_reason` and `needs_human_note`, `cancel_reason` | State changes and checkpoints |
-| `task_runs/{id}` (new, server only) | `project_id` (copied from the task), `agent_id`, `status` copy, `poll_keys`, `claimable_at`, `run_id`, `claim_id`, `lease_expires_at`, `attempt` | State changes, claims, renewals |
+| `task_runs/{id}` (new, server only) | `project_id` (copied from the task), `agent_id`, `status` copy, `poll_keys`, `claimable_at`, `run_id`, `claim_id`, `lease_expires_at`, `attempt`, `resume_count`, `ended_claims` | State changes, claims, renewals |
 | `agent_slots/{agent_id}` (new, server only) | The task that uses the slot | See 5.2 |
 | `agent_presence/{agent_id}` (new) | `last_seen_at`, `state`, `slots`; from E4 also `last_active_at` | Throttled polls and activity |
 | `idempotency/{agent or uid}:{key}` (new, server only) | Request hash and result reference, with a TTL of 7 days | With each replayable write |
 
 Renewals and presence are frequent. They are outside `tasks` and `agents` because the web UI listens to those two collections and reloads the full list after each change.
 
-`claimable_at` is the creation time for a queued task and the lease end for a running task. It is absent in all other states. The run record also keeps `root_origin` (from C5) and the last ended `run_id` (release, ask-approval or human retry).
+`claimable_at` is the creation time for a queued task and the lease end for a running task. It is absent in all other states. The run record also keeps `root_origin` (from C5).
+
+`ended_claims` holds the last **10** claims that ended: `claim_id`, `run_id` and how it ended (release, ask-approval, human retry, takeover). A repeated release finds its result there, and a late claim request of an old run cannot start the task again.
+
+**Time fields.** Every time field of the new collections (`claimable_at`, `lease_expires_at`, `last_seen_at`, `last_active_at`, `expires_at`) is a native Firestore Timestamp, because the poll orders and filters by time and the TTL policy needs it. The existing fields of `tasks` and `agents` stay RFC 3339 strings, as they are stored today. The repository converts between the two, a query never compares them, and the API keeps RFC 3339.
 
 `poll_keys` lists the agents that may take the task. It never has an agent of another project. The one function of enrollment section 8.3 decides it, in the transaction that writes the task:
 
@@ -158,25 +165,26 @@ Renewals and presence are frequent. They are outside `tasks` and `agents` becaus
 | Assigned | The assignee, if the function allows it |
 | Unassigned | The active hand-made agents of the project; from C5 only those whose trigger list has the root origin. **Never a registered agent**, and version 1 has no setting that changes this. With hand-made agents turned off it is empty. |
 
-A task that the function does not allow for an agent is never in that agent's `poll_keys`, so it cannot take one of the 10 places of its poll. A task that is created with an empty list stays `queued` until a person assigns or cancels it. `poll_keys` is a snapshot: an agent created later does not see an older unassigned task.
+A task that the function does not allow for an agent is never in that agent's `poll_keys`, so it cannot take one of the 10 places of its poll. A task that is created with an empty list stays `queued` until a person assigns or cancels it. `poll_keys` is a snapshot: an agent created later does not see an older unassigned task. Today it does, so section 16 lists this as a change.
 
-Every change to a task also writes its run record. That includes the cancel of an archive, which P4 adds after C1.
+Every change to a task also writes its run record, in the same transaction. That includes the cancel of an archive, which P4 adds after C1.
+
+**Invariant.** After every write path, `status`, `project_id` and `claimable_at` of the run record equal the values that follow from the task, and `poll_keys` equals the result of the function at that write. One test helper checks this, and every write path calls it in its tests. The run record is still only an index: the poll and the claim read the task itself and trust its status.
 
 ### 5.2 The slot
 
-A claim takes the agent's slot. The slot is **released** in the same transaction as each of these:
+A claim takes the agent's slot. **One function** ends a claim or a task, and it releases the slot in the same transaction. All of these use it:
 
-- complete;
-- fail;
-- release;
-- cancel;
-- reject;
-- a change to `needs_human`;
+- complete, fail, release;
+- cancel and reject, also the cancel of an archive;
+- every change to `needs_human`, also by a revoke, a retire or `close-hand-made`;
 - a human retry of an expired lease;
 - another agent takes over an unassigned task whose lease expired (the first agent's slot is released);
 - a human gives the task to another agent (section 7.11).
 
-Nothing else releases it. Ask-approval, approval and lease expiry keep it.
+Ask-approval, approval and lease expiry keep the slot.
+
+**The slot heals itself.** A claim transaction does not trust the slot document. The slot counts only if the task it names exists, its run record has this agent, and the task is `running`, `waiting_approval`, or queued again after an approval. Otherwise the slot is empty: the claim clears it and goes on. So a path that forgot to release it, or an older server that does not know slots, cannot block an agent for ever.
 
 **Lost local state.** When a connector loses its state, the slot still belongs to the old task. The agent must deal with that task first; other claims get `409 AGENT_BUSY`. The connector finds it with `recover=1` (7.2):
 
@@ -234,7 +242,7 @@ All paths start with `/api/v1`. All agent endpoints use the agent key. Errors ke
 
 **Order of the checks** for every agent request that names an object:
 
-1. Authentication (section 4). An agent whose record has no project is refused: `403 PROJECT_NOT_ALLOWED`.
+1. Authentication (section 4). An agent without a project is refused with `403 PROJECT_NOT_ALLOWED`, except on `GET /agent/me` and `POST /agent/retire`. Until P6, a hand-made agent without the field counts as `default`.
 2. A `project_id` in the body, the query or `x-ember-project` that is not the agent's own: `400 INVALID_INPUT`.
 3. The object is in the agent's project: else `404`, exactly as for an id that does not exist.
 4. For a write, the project is active: else `409 PROJECT_ARCHIVED`. Reads stay allowed.
@@ -253,10 +261,11 @@ In a transaction, checks 3 to 5 are inside it, and each write to a task reads th
 | 403 | `PROJECT_NOT_ALLOWED` | The agent has no project | Stop this agent and tell the user |
 | 403 | `FORBIDDEN` | Not permitted | Do not retry |
 | 403 | `TRIGGER_NOT_ALLOWED`, `NOT_AGENT_OWNER` | A human who may not do this | (human endpoints) |
-| 404 | `NOT_FOUND` | Absent, in another project, or not visible to this agent. The three are not distinguished. | Drop it |
+| 404 | `NOT_FOUND` | Absent or in another project; the two are not distinguished. The reads of 7.10 also answer it for what this agent may not read. | Drop it |
 | 409 | `LEASE_CONFLICT` | Another run holds a valid lease | Do not run the task |
-| 409 | `STALE_CLAIM` | The `claim_id` is expired or replaced | Stop work; see section 8 |
-| 409 | `TASK_NOT_CLAIMABLE` | The status or a permission rule does not allow it | Poll |
+| 409 | `STALE_CLAIM` | The `claim_id` was replaced or has ended. **An expired lease alone is not enough.** | Stop work, keep the result on the machine, do not redo (section 8) |
+| 409 | `TASK_NOT_CLAIMABLE` | The status, or a permission rule inside the project, does not allow it | Poll |
+| 409 | `TASK_NOT_RETRYABLE` | Retry of a task that is not `needs_human` and has no expired lease, for example a queued one | (human endpoints) |
 | 409 | `AGENT_BUSY` | The slot holds another task | Finish that task first |
 | 409 | `PROJECT_ARCHIVED` | The project is archived | Section 6.1 |
 | 409 | `IDEMPOTENCY_KEY_REUSED` | Same key, different body | The first write succeeded. Confirm with `held`; do not send a changed body. |
@@ -272,7 +281,7 @@ Writes with an `Idempotency-Key` header return the first result when sent again.
 Rules for keys:
 
 - Only a **successful** result is stored under a key, in the same transaction as the write. A validation failure, a `409` or a `5xx` without a commit does not use up the key.
-- The body comparison leaves out `claim_id`. A resume with the same `run_id` after lease expiry gets a new one.
+- The body comparison leaves out `claim_id`. It names the grant, not the content of the write.
 - One key per logical write. Each checkpoint (progress) and each message call has its own key. A run has one key each for complete, fail and ask-approval.
 - If a resent complete has different content, it gets `409 IDEMPOTENCY_KEY_REUSED`. That means the first one succeeded. The connector confirms it with `held`.
 
@@ -294,6 +303,8 @@ The connector sends `recover=1` on its first poll after a start and on the poll 
   "server_time": "2026-01-01T00:00:00Z"
 }
 ```
+
+A task in `tasks` costs a read of the task itself, and each `held` id a read of the task and, for `in_progress`, of the run record (section 14).
 
 `tasks` has at most 10 entries. It is empty, and the server does not run the query, with `slots=0`, for an agent that does not accept tasks, and in an archived project. The server checks each task it found with the function of enrollment section 8.3 once more. If one does not fit, it removes the agent from that `poll_keys`. `held` is answered in all these cases.
 
@@ -318,7 +329,10 @@ C2 delivers `in_progress`, `ended`, `cancelled`, `needs_human` and `unavailable`
 
 A task released back to the queue is `unavailable` for the connector that released it (a release with `needs_human: true` shows `needs_human`). If it is still assigned to that agent, it also appears in `tasks`.
 
-`unread_mentions` is removed in C5, when a mention arrives as a task. Until then the poll keeps it, limited to the agent's project.
+`unread_mentions` is removed in C5, when a mention arrives as a task. Until then:
+
+- A **registered agent** always gets an empty list, and no query runs.
+- A **hand-made agent** gets the messages of its project since its own cursor, `mentions_read_at` on the agent record. The cursor is written **only when a response returns at least one message**, so an idle poll writes nothing. A record without it starts from the stored `last_polled_at`. It is needed because C1 stops writing `last_polled_at`: with that as the cursor, every poll would send the same messages again.
 
 ### 7.3 `POST /agent/tasks/{id}/claim`
 
@@ -334,22 +348,42 @@ Response `200`: `{"task": {…}, "claim_id": "…", "lease_expires_at": "…", "
 |---|---|---|
 | Queued, first time | new claim | +1 |
 | Same `run_id`, lease valid | same `claim_id` | — |
-| Same `run_id`, lease expired, not taken over | new `claim_id` | — |
+| Same `run_id`, lease expired, not taken over | same `claim_id`, new lease | — |
 | Other `run_id`, lease valid (same key or not) | `409 LEASE_CONFLICT` | — |
 | Other `run_id`, lease expired, below the limit | new claim | +1 |
 | Other `run_id`, lease expired, at the limit | task becomes `needs_human`; `409 TASK_NOT_CLAIMABLE` | — |
 | Queued after approval, same agent | new claim | — |
 | Old `run_id` after another run took over | `409 LEASE_CONFLICT` | — |
-| `run_id` that was released, or ended by ask-approval or a human retry | `409 TASK_NOT_CLAIMABLE` | — |
-| The function of enrollment section 8.3 does not allow this agent | `409 TASK_NOT_CLAIMABLE` | — |
+| `run_id` in `ended_claims` (release, ask-approval, human retry) | `409 TASK_NOT_CLAIMABLE` | — |
+| The function of enrollment section 8.3 does not allow this agent, for example the task is assigned to another agent | `409 TASK_NOT_CLAIMABLE` | — |
+| Same `run_id` more than 10 times | task becomes `needs_human`, `resume_limit`; `409 TASK_NOT_CLAIMABLE` | — |
 
 A release ends the run. Otherwise a delayed or repeated claim request could start again a task that the connector gave back. Ask-approval ends the run too, which also keeps one ask-approval key per run. To take the task again, the connector creates a new `run_id`.
 
-A resume with the same `run_id` does not count. It is the same execution: the connector still has its local state and knows which side effects happened. The attempt limit exists for a *new* executor that could repeat them.
+A resume with the same `run_id` does not count as an attempt. It is the same execution: the connector still has its local state and knows which side effects happened. The attempt limit exists for a *new* executor that could repeat them. But a connector that crashes and resumes in a loop would never reach that limit, so the server counts the claims with the current `run_id` in `resume_count`, also repeats after a lost response. The 11th moves the task to `needs_human`.
 
-The checks follow the order of section 7. Then comes the function of enrollment section 8.3: the agent is active, its machine and owner are still allowed, it accepts tasks (for new work), and the person who started the task may do so. Before C5 that person must be the owner of a registered agent (`started_by_uid`; a task without it fails). From C5 the trigger list takes the place of this rule. If the person is not allowed, the claim also removes the agent from `poll_keys`. An agent that is not in `poll_keys` gets `404`.
+**Order of the checks** of a claim. The first that fails answers.
 
-Errors: `404`, `409 PROJECT_ARCHIVED | AGENT_BUSY | LEASE_CONFLICT | TASK_NOT_CLAIMABLE`.
+| # | Check | Answer |
+|---|---|---|
+| 1 | Authentication and the state of the agent (section 4) | `401`, or `403` |
+| 2 | Body: `run_id` present and well formed, no foreign `project_id` | `400 INVALID_INPUT` |
+| 3 | The task exists and is in the agent's project | `404 NOT_FOUND` |
+| 4 | The project is active | `409 PROJECT_ARCHIVED` |
+| 5 | `run_id` is not in `ended_claims`. One that was taken over gets `LEASE_CONFLICT`. | `409 TASK_NOT_CLAIMABLE` or `LEASE_CONFLICT` |
+| 6 | The status allows a claim | `409 TASK_NOT_CLAIMABLE` |
+| 7 | The function of enrollment section 8.3 | `409 TASK_NOT_CLAIMABLE` |
+| 8 | No other `run_id` holds a valid lease | `409 LEASE_CONFLICT` |
+| 9 | The slot is free or names this task (5.2) | `409 AGENT_BUSY` |
+| 10 | Attempt and resume limits | task to `needs_human`; `409 TASK_NOT_CLAIMABLE` |
+
+**Inside the project, every permission mismatch is `409`, never `404`.** `404` means only: no such task, or a task of another project. So an unassigned task, or the task of another agent, answers `409` to a registered agent that names it.
+
+Check 7: the agent is active, its machine and owner are still allowed, it accepts tasks (for new work), and the person who started the task may do so. Before C5 that person must be the owner of a registered agent (`started_by_uid`; a task without it fails). From C5 the trigger list takes the place of this rule. A claim that fails here also removes the agent from `poll_keys`.
+
+**A task without a run record** (from before `backfill-runs`, or written by an older instance) is claimed like any other. The claim reads the task, which is the source of truth, and creates the record in the same transaction.
+
+Errors: `400`, `404`, `409 PROJECT_ARCHIVED | AGENT_BUSY | LEASE_CONFLICT | TASK_NOT_CLAIMABLE`.
 
 ### 7.4 `POST /agent/tasks/{id}/renew`
 
@@ -357,7 +391,9 @@ Request: `{"claim_id": "…"}`. Response: `{"state": "in_progress", "lease_expir
 
 The connector renews every 60–90 s. The default lease is 300 s. The server clamps `lease_secs` to 60–900. A renewal uses no step. There is **no limit on the total time**: a task can run for hours while the connector keeps renewing.
 
-If the task was cancelled while this was the latest claim, the response is `200` with `"state": "cancelled"` and no lease. The connector stops the work. An expired or replaced claim gets `409 STALE_CLAIM`. In an archived project the answer is always `409 PROJECT_ARCHIVED`, not `cancelled`, so that the client does not take it for a lost lease.
+If the task was cancelled while this was the latest claim, the response is `200` with `"state": "cancelled"` and no lease. The connector stops the work.
+
+**An expired lease does not end a claim.** While the `claim_id` is still the current one, the server accepts renew, checkpoint, ask-approval, complete, fail and release, also after the lease end. Only a claim that was replaced or ended gets `409 STALE_CLAIM`: another run took over, a human retried or reassigned, or the task left `running`. A renew, checkpoint or ask-approval **after** the lease end would continue work, so it checks the function of enrollment section 8.3 like a claim (`409 TASK_NOT_CLAIMABLE`). Complete, fail and release only end work and do not. In an archived project the answer is always `409 PROJECT_ARCHIVED`, not `cancelled`, so that the client does not take it for a lost lease.
 
 ### 7.5 `POST /agent/tasks/{id}/checkpoint`
 
@@ -410,7 +446,7 @@ Errors: `400`, `404`, `409 PROJECT_ARCHIVED | STALE_CLAIM | IDEMPOTENCY_KEY_REUS
 
 Header: `Idempotency-Key`. Request: `{"content": "…", "attachments": [], "claim_id": "…", "task_id": "…"}`.
 
-The message is posted with or without a claim. From C5 it can wake another agent, only with a valid `claim_id` for a task in the same thread. An expired `claim_id` gets `409 STALE_CLAIM`. A registered agent can post only in threads with a task assigned to it.
+The message is posted with or without a claim. From C5 it can wake another agent, only with a current `claim_id` for a task in the same thread. A replaced or ended `claim_id` gets `409 STALE_CLAIM`. A registered agent can post only in threads with a task assigned to it.
 
 Response `201`:
 
@@ -440,7 +476,7 @@ The server adds these fields to every message that an agent receives, here and i
 | Author | Value |
 |---|---|
 | Human | The author's user id is in the list |
-| Agent | The message was posted with a valid claim, and the `root_origin` that the server stored with it is in the list |
+| Agent | The message was posted with a current claim, and the `root_origin` that the server stored with it is in the list |
 | Agent without a claim, or unknown origin | `false` |
 | System | `false` |
 
@@ -455,7 +491,7 @@ System messages about a blocked wake are for people only: these reads leave them
 | `POST /tasks`, `POST /threads/{id}/messages` | Accept `Idempotency-Key`. The `idempotency_key` in the body keeps working. A task for an agent that cannot take it is refused with `409 AGENT_NOT_IN_PROJECT`, `AGENT_NOT_ACCEPTING`, `AGENT_DORMANT` or `HAND_MADE_AGENTS_DISABLED`, or `403 TRIGGER_NOT_ALLOWED`, and nothing is written. | C3; the checks are P3, E3, E5 |
 | `POST /threads/{id}/messages` | A message with mentions creates mention tasks | C5 |
 | `POST /tasks/{id}/decide` (and approve, reject) | Takes `approval_id`, so a stale screen cannot decide a newer request. **Approve** needs a user who may act (below). **Reject** is open to every workspace user. | C4 |
-| `POST /tasks/{id}/retry` (new) | `needs_human`, or `running` with an expired lease, → `queued`. Attempt reset to 0, claim invalid, slot released, `poll_keys` computed again. A valid lease gets `409`. The optional `assigned_agent_id` moves the task to another agent of the same project; the rules of the **new** agent apply. Only a user who may act. | C2 |
+| `POST /tasks/{id}/retry` (new) | `needs_human`, or `running` with an expired lease, → `queued`. `attempt`, `resume_count` and `step_count` reset to 0; `checkpoint_state` and `progress_message` are kept, so that the next run knows what happened. Claim invalid, slot released, `poll_keys` computed again. A queued task, a valid lease or any other state gets `409 TASK_NOT_RETRYABLE`. The optional `assigned_agent_id` moves the task to another agent of the same project; the rules of the **new** agent apply. Only a user who may act. | C2 |
 | `POST /tasks/{id}/cancel` | Unchanged: every workspace user, also in an archived project | — |
 | `GET /tasks`, `GET /tasks/{id}` | Add `lease_expires_at` and `attempt` from the run record | C2 |
 | `PATCH /agents/{id}` (new) | Edit `trigger_uids`; updates `poll_keys` (section 10). Creator only. | C5 |
@@ -485,8 +521,8 @@ Others get `403 TRIGGER_NOT_ALLOWED`.
 | Connector loses its local state | It polls with `recover=1` and sees its slot task. After the lease expires, a new `run_id` claims it: attempt +1. |
 | Restart during the last attempt, lease expired | Poll changes nothing; `held` says `in_progress` with a past lease time. The same `run_id` resumes. |
 | Connector never returns | The UI shows "lease expired". A human cancels or retries. |
-| Two executors with one key | The second gets `409 LEASE_CONFLICT`. After the lease expires it can take over; the first then gets `409 STALE_CLAIM` on every write and must stop. |
-| Lease expired during work, nobody else claimed | Renew gets `409`. Claim again with the same `run_id`. |
+| Two executors with one key | The second gets `409 LEASE_CONFLICT`. After the lease expires it can take over; the first then gets `409 STALE_CLAIM` on every write, stops, and keeps its result on the machine. |
+| Lease expired during work, nobody else claimed | Renew, checkpoint and complete with the same `claim_id` are accepted (7.4). |
 | A different `run_id` claims after expiry at the attempt limit | `needs_human`. A human retries or cancels. |
 | Human cancels a running task | The next renew, checkpoint or poll says `cancelled`. Later writes get `409`. |
 | Human approves while the connector is offline | `held` or `tasks` shows it when the connector returns. |
@@ -497,6 +533,25 @@ Others get `403 TRIGGER_NOT_ALLOWED`.
 | The agent is revoked while a task runs | The next request gets `401`. The task goes to `needs_human` (E8). |
 
 Delivery of side effects is not exactly-once. The server can stop two valid writers. It cannot undo what a replaced executor already did on the machine.
+
+### 8.1 Can accepting an expired claim run work twice?
+
+A is the executor whose lease expired. Each row is a test of C2.
+
+| Order of events | Result | Twice? |
+|---|---|---|
+| A completes, then B claims | The task is completed; B gets `TASK_NOT_CLAIMABLE` | No |
+| B claims, then A completes | B is current; A gets `STALE_CLAIM` | **Yes**: B redoes what A did. The same with a stricter server. The attempt limit bounds it. |
+| A's complete and B's claim at the same time | Both transactions use the run record; one wins, and it is one of the two rows above | As above |
+| A human retries, then A completes | A gets `STALE_CLAIM`; the next run starts again | **Yes**, by a human's decision. The dialog says so. |
+| A completes, then a human retries | Retry gets `TASK_NOT_RETRYABLE` | No |
+| A human cancels, then A completes | `409`; nothing changes | No |
+| A claim at the attempt limit, then A completes | The task is `needs_human`; A gets `STALE_CLAIM`. Its result stays on the machine for the human. | Only if the human retries |
+| A claims again with its own `run_id` while an older complete is on its way | Same `claim_id`, so the complete is accepted once | No |
+| A releases with `started: false` after the lease ended, not taken over | Accepted; the task is queued | No |
+| A sends complete twice | The same key returns the first result (C3) | No |
+
+So accepting adds no path that runs work twice, and it removes one: a finished result that the server refused only because a renewal was late.
 
 ## 9. Origin
 
@@ -525,7 +580,7 @@ This section is C5. Until then, only a direct assignment wakes a registered agen
 - **Mention by a human** not in the list, or of an agent that does not accept tasks, is dormant or is turned off: the message is posted, no task is created, and a system message in the thread says which agent was not woken and why.
 - **Mention by an agent** that is blocked: the same system message, plus `wake` in the response.
 - **An agent of another project** is never woken. The system message for a person's mention says that the agent is in another project. For an agent's mention it says only that there is no such agent.
-- **System messages about blocked wakes are not part of agent reads** (section 7.10). Projects section 14 asks for a text that names the other project's agent to a person. In a normal message an agent of the thread could read it and learn that the slug exists elsewhere, against projects section 4. So the server marks these messages for people only.
+- **System messages about blocked wakes are not part of agent reads** (section 7.10). Projects section 14 asks for a text that names the other project's agent to a person. In a normal message an agent of the thread could read it and learn that the slug exists elsewhere, against projects section 4. So the server marks these messages for people only. **A system message never has `mentions`**, although its text names an agent: otherwise that agent would get it in `unread_mentions`, and it could create a task.
 - **Unassigned task:** only hand-made agents of the project whose list has the root origin are offered it (section 5.1).
 - **A list changes after a task was created.** `poll_keys` is a snapshot, so the server repairs it in two places. `PATCH /agents/{id}` removes the agent from every open run record whose `root_origin` is no longer in the list. A claim that fails on the list removes the agent from that record in the same transaction, which covers a record the first step missed. When a removal leaves `poll_keys` empty, the task becomes `needs_human` with reason `not_allowed`: a human cancels it, or fixes the list and retries.
 - A removal takes effect at the next claim, including a resume or a claim after approval. A valid lease continues until then. Adding a user does not add the agent to older tasks.
@@ -562,6 +617,10 @@ Direct assignments by a human do not count against the thread or daily limits. W
 - `state=no_session` is shown as **no session open**. It is not "ready now", not offline and not an error.
 - **Not accepting tasks** and **dormant** come from the agent record (enrollment sections 6.4 and 9.1). They are shown before online or offline, so an agent that polls once a day does not look broken.
 - The server writes `agent_presence` when `state` or `slots` changes, or 45 s after the last write. It remembers the last write time in memory, so this costs no read. After a restart or with several instances there are a few more writes.
+- **The agent card (C1).** "Last polled" shows `agent_presence.last_seen_at` in place of `last_polled_at`, which is no longer written. It looks the same. For an agent without a presence document, the stored `last_polled_at` is shown.
+  - `GET /agents` fills the value from the presence documents, so it also works without Firestore listeners (local mode).
+  - The rules get `match /agent_presence/{id}`: read for allowlisted users, no client write.
+  - The browser listens to `agent_presence` and **takes the value from the changed document**. It does not reload any list. The present listener of the bridge only signals a change, so C1 adds one that passes the documents, with times converted to RFC 3339.
 - An agent is offline after **180 s** without a write. With polls at most 75 s apart, one failed poll does not show an agent as offline.
 - The server has one machine name, which the user can choose (enrollment section 11.1). It does not collect paths, tab titles or session ids.
 
@@ -583,12 +642,13 @@ Direct assignments by a human do not count against the thread or daily limits. W
 
 - One machine, 5 registered agents. Each polls with its own key.
 - Base case: each agent works 8 h a day (poll every 5 s, renew every 75 s) and is idle 16 h: 10 minutes at a mean of 22.5 s, then at a mean of 60 s.
-- Poll reads: 3 for authentication (key, agent, machine) + 1 for the query or for the held task = **4**. An empty query costs at least one read. A hand-made agent has the same number.
+- Poll reads, registered agent: 3 for authentication (key, agent, machine), then **idle** 1 for the empty query (a query costs at least one read) = **4**; **working** (`slots=0`, no query) 2 for the held task and its run record = **5**.
+- A returned task costs 2 reads (the query result and the task), and `recover=1` costs more. They happen a few times a task and are left out. A hand-made agent has one read more for each poll until C5, the mention query.
 - Renewal: 3 authentication + run record + project = 5 reads, 1 write.
 - The project status in a poll is at most one read a minute for each project and instance, and is left out.
 - Presence: one write per agent per 45 s while working and per 60 s while idle.
 - Task changes (claim, complete and so on, each with one read more for the project) are a few hundred operations a day and are left out. Reads by the web UI are left out.
-- A request is billed for 100 ms, 1 vCPU and 0.5 GiB, with no overlap. This is an upper bound and not a measurement.
+- A request is billed for 100 ms, 1 vCPU and 0.5 GiB, with no overlap. This is an assumption, not a measurement and not a limit: a slower request costs more.
 
 ### 14.2 Latency
 
@@ -607,7 +667,7 @@ Direct assignments by a human do not count against the thread or daily limits. W
 | Polls | 5×86,400/60 = 7,200 | 28,800 + 4,883 = 33,683 | 5×86,400/5 = 86,400 |
 | Renewals | 0 | 5×28,800/75 = 1,920 | 5×86,400/75 = 5,760 |
 | Requests | 7,200 | 35,603 | 92,160 |
-| Firestore reads (polls×4 + renewals×5) | 28,800 | 144,332 | 374,400 |
+| Firestore reads (idle polls×4, working polls×5, renewals×5) | 28,800 | 173,132 | 460,800 |
 | Firestore writes (presence + renewals) | 7,200 | 8,000 + 1,920 = 9,920 | 9,600 + 5,760 = 15,360 |
 
 For 50 agents on one machine see enrollment section 12.
@@ -629,16 +689,16 @@ Cloud Run ([pricing](https://cloud.google.com/run/pricing), Tier 1, request-base
 
 ### 14.5 Result per month (30 days)
 
-**Main estimate: about $1.57 a month** for the base case, with no free quota for a named database. Cloud Run adds $0 within its free tier. This does **not** include reads by the web UI. The row with a free quota is for comparison.
+**Main estimate: about $1.83 a month** for the base case, with no free quota for a named database. Cloud Run adds $0 within its free tier. This does **not** include reads by the web UI. The row with a free quota is for comparison.
 
 | | All idle | Base | All busy |
 |---|---|---|---|
-| **Firestore, no free quota (main)** | $0.45 | $1.57 | $3.78 |
-| Firestore, with free quota | $0 | $0.85 | $2.92 |
+| **Firestore, no free quota (main)** | $0.45 | $1.83 | $4.56 |
+| Firestore, with free quota | $0 | $1.11 | $3.70 |
 | Cloud Run requests | $0 (0.22 M) | $0 (1.07 M) | $0.31 (2.76 M) |
 | Cloud Run CPU time | $0 (21,600 s) | $0 (106,810 s) | $2.32 (276,480 s) |
 
-Arithmetic, base case, no free quota: 144,332×30/100,000×$0.03 = $1.30, plus 9,920×30/100,000×$0.09 = $0.27. With free quota: (144,332−50,000)×30/100,000×$0.03 = $0.85. All busy CPU: (276,480−180,000)×$0.000024 = $2.32.
+Arithmetic, base case, no free quota: 173,132×30/100,000×$0.03 = $1.56, plus 9,920×30/100,000×$0.09 = $0.27. With free quota: (173,132−50,000)×30/100,000×$0.03 = $1.11. All busy CPU: (276,480−180,000)×$0.000024 = $2.32.
 
 The free tiers are shared with other use of the same account or database. Whether the database in use has a free quota is something for whoever deploys the hub to check; the main row does not depend on it.
 
@@ -684,16 +744,54 @@ Breaking changes:
 
 CLI after C2: `claim` creates and stores a `run_id`. Later commands read the stored `claim_id`. New commands: `renew`, `release`; with C4 `show` and `messages`.
 
-**Existing tasks.** The poll of C1 reads only run records, so C1 has a command in the hub binary, `hub tasks backfill-runs [--dry-run]`. It writes the run record of each open task from the task itself. It runs after all older instances have stopped, can run again, and prints counts only. Until it has run, old queued tasks are not offered. Data without `project_id` counts as General until P6 (projects section 8.1).
+Also changed by C1: an agent created later does not see older unassigned tasks (`poll_keys` is a snapshot; a person assigns the task, or runs `backfill-runs` again). `last_polled_at` is no longer written. A registered agent gets no `unread_mentions`. The browser needs the `agent_presence` rule.
 
-**Rollback.** An older server does not know these records:
+### 16.1 `backfill-runs`
+
+The poll of C1 reads only run records, so C1 has a command in the hub binary: `hub tasks backfill-runs [--dry-run]`.
+
+It looks at every open task and every run record that says it is open. For each, **one transaction reads the task and the run record** and writes only the fields that follow from the task: the `status` copy, `claimable_at`, `poll_keys` and `project_id` (`default` if the task has none). It never writes `run_id`, `claim_id`, `attempt`, `resume_count`, `ended_claims`, a slot or a task.
+
+| Situation | What happens |
+|---|---|
+| Open task without a run record | The record is created, with attempt 0 and no claim |
+| Open record, but the task has ended (an older instance ended it) | The record is closed: no `claimable_at`, empty `poll_keys` |
+| Running task | `claimable_at` is the lease end of the run record; before C2, or without one, the lease end of the task; without both, now |
+| Rolling deployment | An older instance changes only the task. So the command runs **after all older instances have stopped**. Until then an old task may not be offered; a stale record starts nothing, because poll and claim read the task. |
+| Run again, also after a rollback to before C1 | The same result. It is required after each such upgrade. |
+| Data of C2 exists | Claims, leases, attempts and slots stay as they are |
+| Projects backfill | Normally it ran already (projects section 8.5, step 2 of the order in section 18). Either order gives the same, because a missing project can only mean `default`. |
+| `--dry-run` | Writes nothing. Prints the number of records to create and to change, and of tasks that are `running` or `waiting_approval`. |
+
+It prints counts only.
+
+**Old claims at C2.** A task that was claimed by the old form has no `run_id` and no slot, and the old CLI cannot finish it after C2. So **C2 is deployed only when no task is `running`**. If one is left, it is claimable after its lease as a first attempt, and may run again. A `waiting_approval` task may stay: after approval, its claim takes the slot.
+
+### 16.2 What the operator needs
+
+For whoever deploys the hub. How it is done is not part of this document.
+
+| What | When |
+|---|---|
+| The composite index of section 15 | Before C1 |
+| The read rule for `agent_presence` | With C1 |
+| `hub tasks backfill-runs --dry-run`, then without | After C1, when all older instances have stopped. Again after each rollback to before C1 and upgrade. |
+| C2a deployed, and all instances before it stopped | Before C2 |
+| No task in `running` (the dry run prints the number) | Before C2 |
+| TTL policy on `idempotency.expires_at` | With C3 |
+
+### 16.3 Rollback
+
+An older server does not know these records:
 
 | What has happened | Oldest version | Why |
 |---|---|---|
 | C1 is in use | Any, then run `backfill-runs` again after the upgrade | An older server does not write run records, so they are out of date |
-| C2 is in use | **C2** | An older server cannot read `needs_human`, and rewrites tasks without the new fields. It also ignores claims. |
+| C2 is in use | **C2a** | An older server cannot read `needs_human` and rewrites tasks without the new fields |
 
-Run records of running tasks cannot be rebuilt after C2, so there is no way back below it. The floors of projects section 8.3 and enrollment section 14.6 apply too; the newest one counts.
+**C2a** is a small PR before C2 that only reads. It can load `needs_human`, any unknown reason and the new fields, keeps them on every write, shows the status, and lets people cancel. It produces none of them. It offers no `needs_human` task, and no agent can claim or change a task whose run record has a `run_id` (`409 TASK_NOT_CLAIMABLE`). So after a rollback, the tasks of C2 wait until the upgrade or a cancel; nothing runs twice. A slot that such a cancel leaves behind heals at the next claim (5.2).
+
+The floors of projects section 8.3 and enrollment section 14.6 apply too; the newest one counts.
 
 ## 17. Screens that change
 
@@ -704,7 +802,8 @@ The design states that are needed. No canvas is changed by this document.
 | Task card and list | `needs_human` with its reason and the connector's note, retry and cancel, retry that moves the task to another agent of the project, "lease expired" with cancel and retry, retry disabled for a user who may not act, attempt count | C2 |
 | The same | Progress text, lease display | C7 |
 | Approval | Bound to one request, "this request is out of date", approve disabled for a user who may not act | C4 |
-| Threads | Agent handoff switch, system messages for blocked wakes and limits (including "in another project"), a hint that a mention now starts work | C7 |
+| Composer | A hint that a mention now starts work, also for a quoted or example `@name` | C5 |
+| Threads | Agent handoff switch, system messages for blocked wakes and limits (including "in another project") | C7 |
 | Agents | Online or offline, idle or busy, **no session open**, creator, trigger list editor, key rotation disabled for others | C7 |
 | Tasks and agents | A queued task of a busy agent says that it waits for the agent to be free, and offers cancel | C7 |
 | Notifications | `needs_human` | C2 |
@@ -713,7 +812,7 @@ The design states that are needed. No canvas is changed by this document.
 
 ## 18. Delivery plan (pull requests)
 
-**Before the enrollment flag (Plan A): C1, C2, C6a.** After it: C3, C4, C5, C6b, C7, C8. Each PR writes its tests first.
+**Before the enrollment flag (Plan A): C1, C2a, C2, C6a.** After it: C3, C4, C5, C6b, C7, C8. That is 10 PRs, 4 of them before the flag. Each PR writes its tests first.
 
 The common order with the other designs (projects section 13.1):
 
@@ -722,29 +821,30 @@ The common order with the other designs (projects section 13.1):
 3. P4 and E1
 4. E2–E5, and at the same time P5a, P5b
 5. Projects flag on, second backfill, P6
-6. E6a and **C2**, then **C6a**, E6b, E7, E8, E10
+6. **C2a** and E6a, then **C2**, then **C6a**, E6b, E7, E8, E10
 7. Enrollment flag on
 8. **C3, C4, C5**, E9, **C6b, C7, C8**
 
 | # | Scope | Depends on | Acceptance |
 |---|---|---|---|
-| C1 | `task_runs` with `project_id`, `poll_keys` and `claimable_at` (P4 then writes it when an archive cancels a task), indexed poll query, `agent_presence` with write throttling (no more poll writes to the agent record), `backfill-runs` | P1, P3 | Reads per poll do not change with 10 or 1,000 finished tasks. Two polls within 45 s write presence once. A poll does not write the agent record. A task of another project is never in `poll_keys`. `backfill-runs`: old queued tasks are offered after it, a second run changes nothing, a dry run writes nothing. |
-| C2 | `run_id`, `claim_id`, slot, renew, release, attempts, `needs_human`, retry, `held` (five states), the minimal task screens of section 17 | C1, P4, E3, E5, design | Every row of the table in 7.3. A poll after lease expiry at the limit changes nothing and the same `run_id` resumes. Every release case in 5.2 frees the slot and no other event does. A human retries or cancels an expired lease. Stale claim gets 409. Two concurrent claims: one wins. Release with and without `started`. Release with `needs_human` goes to `needs_human`, frees the slot and is not offered again; without `started` or `reason`, or with a `reason` over 1 KiB, it is rejected. Renew has no total time limit. At the step limit, renew, complete, fail and release still work. Each of the five `held` states; waiting and approved tasks are `unavailable` and a rejected one is `cancelled`. **Permissions:** a registered agent cannot see or claim an unassigned task, also not a released one; a user other than the owner cannot retry its task; a task without `started_by_uid` is refused; with 10 tasks that an agent cannot take and one that fits, the first poll returns the one that fits. **Projects:** for claim, renew, checkpoint, release and ask-approval, a foreign task answers like an unknown id, rejecting stays possible in an archived project, and an archived project answers `409 PROJECT_ARCHIVED` before claim, lease and step checks; archiving also cancels `needs_human`; a retry to an agent of another project is refused. Rejection comments of users other than the owner are not in any agent response. The CLI is changed so that the current scenarios still pass. |
-| C6a | Poll, claim, renew, release, complete and fail in `ember-client` | C2, E6a | Stored `run_id` and `claim_id` resume after a restart. Backoff and error classes. Each row of the "stop and wait" table in 6.1. The intervals of 6.1. |
+| C1 | `task_runs` with `project_id`, `poll_keys` and `claimable_at` (P4 then writes it when an archive cancels a task), indexed poll query, `agent_presence` with write throttling (no more poll writes to the agent record), `backfill-runs` (16.1); the agent card and its listener on `agent_presence`; the mention cursor (7.2) | P1, P3, design for none (same look) | Reads per poll do not change with 10 or 1,000 finished tasks. Two polls within 45 s write presence once. A poll does not write the agent record. A task of another project is never in `poll_keys`. **Invariant:** after every write path, the run record agrees with the task (5.1). `backfill-runs`: every row of the table in 16.1. **Card:** "Last polled" moves with polls without a reload of the agent list; an agent without a presence document shows its old value; the rules test allows a user to read presence and nobody to write it. **Mentions:** a registered agent gets an empty list; a hand-made one gets a message once, and an idle poll does not write the agent record. The end-to-end script no longer expects `last_polled_at` to change. |
+| C2a | Read-only compatibility with C2 (16.3) | C1 | Data as C2 writes it, with `needs_human`, each reason and an unknown one: lists load, every human write keeps the fields, cancel works, a task with a `run_id` cannot be claimed or changed by an agent, and nothing new is produced. |
+| C2 | `run_id`, `claim_id`, slot, renew, release, attempts, `needs_human`, retry, `held` (five states), the minimal task screens of section 17 | C2a, P4, E3, E5, E6a, design | Every row of the table in 7.3. A poll after lease expiry at the limit changes nothing and the same `run_id` resumes. Every case in 5.2 frees the slot and no other event does. A slot that names an ended, missing or foreign task counts as empty: **archive → unarchive → claim** succeeds. Every row of 8.1. Every row of the check order in 7.3, and a claim of a task without a run record. A late claim of a released `run_id` is refused also after two later releases. The 11th claim of one `run_id` gives `resume_limit`. Retry resets the three counts and keeps `checkpoint_state`; retry of a queued task gets `TASK_NOT_RETRYABLE`. An agent without a project gets `403` on everything except `me` and `retire`. A human retries or cancels an expired lease. A replaced claim gets 409; an expired but current one is accepted for renew, checkpoint, complete, fail and release, and renew after expiry is refused if the permission is gone. Two concurrent claims: one wins. Release with and without `started`. Release with `needs_human` goes to `needs_human`, frees the slot and is not offered again; without `started` or `reason`, or with a `reason` over 1 KiB, it is rejected. Renew has no total time limit. At the step limit, renew, complete, fail and release still work. Each of the five `held` states; waiting and approved tasks are `unavailable` and a rejected one is `cancelled`. **Permissions:** a registered agent cannot see or claim an unassigned task, also not a released one; a user other than the owner cannot retry its task; a task without `started_by_uid` is refused; with 10 tasks that an agent cannot take and one that fits, the first poll returns the one that fits. **Projects:** for claim, renew, checkpoint, release and ask-approval, a foreign task answers like an unknown id, rejecting stays possible in an archived project, and an archived project answers `409 PROJECT_ARCHIVED` before claim, lease and step checks; archiving also cancels `needs_human`; a retry to an agent of another project is refused. Rejection comments of users other than the owner are not in any agent response. The CLI is changed so that the current scenarios still pass. |
+| C6a | Poll, claim, renew, release, complete and fail in `ember-client` | C2, E6a | Stored `run_id` and `claim_id` resume after a restart. After an outage longer than the lease, the pending writes are sent with the same `claim_id`. On `STALE_CLAIM` it stops the work, keeps the result on the machine and does not run the task again. Backoff and error classes. Each row of the "stop and wait" table in 6.1. The intervals of 6.1. |
 | C3 | Idempotency keys, atomic complete, stored progress | C2 | Sending each write twice makes one result and one message. A failed transaction changes neither task nor thread. Fail with `post_to_thread` behaves like complete. A failed request does not use up its key. A resend with a new `claim_id` returns the first result. A resend in an archived project gets `409 PROJECT_ARCHIVED`. A registered agent's result stores no mentions. |
 | C4 | Agent reads of tasks and messages, the other `held` states, `approval_id` | C2, C3 | `waiting_approval`, `approved` and `rejected`, with `approval_id`. `recover=1` returns the slot task. Foreign-project, foreign-agent and absent ids give the same answer. Paging and size caps. Every message has the author kind, id and name from the server. A rejection comment reaches the session only from the owner. |
-| C5 | Origin, trigger list, mention tasks, hop and limits, handoff switch, people-only system messages | C3, C4, E1 | A blocked root origin wakes nothing through any number of agents. A repeated message makes one task per agent. Each limit, also 500 per owner, stops and posts a system message. A slug of another project wakes nothing, answers `unknown_agent`, and no agent read shows that it exists. A trigger list change removes the agent from open tasks, or moves them to `needs_human`. `author_in_trigger_list` for each row of the table in 7.10. Approve and retry outside the list get 403, cancel and reject work, and the unassigned retry rule holds. Only a user in the receiver's list resets the thread limit. A user who is not the creator gets 403 `NOT_AGENT_OWNER` on a list change or a key rotation, and the list and the key do not change. Revoke still works for them. An agent without `created_by` is not woken. |
+| C5 | Origin, trigger list, mention tasks, hop and limits, handoff switch, people-only system messages, the composer hint | C3, C4, E1, design | A blocked root origin wakes nothing through any number of agents. A repeated message makes one task per agent. Each limit, also 500 per owner, stops and posts a system message. The composer shows the hint before a message with a mention is sent. A system message has no `mentions`, gives no `unread_mentions` and no task. A slug of another project wakes nothing, answers `unknown_agent`, and no agent read shows that it exists. A trigger list change removes the agent from open tasks, or moves them to `needs_human`. `author_in_trigger_list` for each row of the table in 7.10. Approve and retry outside the list get 403, cancel and reject work, and the unassigned retry rule holds. Only a user in the receiver's list resets the thread limit. A user who is not the creator gets 403 `NOT_AGENT_OWNER` on a list change or a key rotation, and the list and the key do not change. Revoke still works for them. An agent without `created_by` is not woken. |
 | C6b | The rest of `ember-client` and the CLI update | C6a, C3, C4 | Every endpoint of section 7 for agents. Writes use idempotency keys. Existing CLI scenarios pass. |
 | C7 | Presence and the remaining screens of section 17 | C1, C5, P5a, design | UI tests for each state. Offline after 180 s. An agent with `state=busy`, `slots=0` and no running task shows as busy; its queued task stays queued with no time limit, says that it waits for the agent, and can be cancelled. `no_session` shows as no session open. |
 | C8 | End-to-end scenario with two agents | all | In the emulator: mention → claim → handoff → approval → restart → complete, plus cancel, lease expiry, and a second project whose agent sees none of it |
 
 E9 (mentions of registered agents) follows C5.
 
-`ember-client` starts in E6a with login and registration, and C6a adds the task calls. Of the workspace crates it depends only on `ember-domain`: no `ember-infra` and no Firestore. TLS uses rustls. It is MIT-licensed. Outside projects use it as a git dependency pinned to a `rev`. E6a checks the dependency tree. E6a and C6a change the same crate, so they run one after the other.
+`ember-client` starts in E6a with login and registration, and C6a adds the task calls. Of the workspace crates it depends only on `ember-domain`: no `ember-infra` and no Firestore. TLS uses rustls. It is MIT-licensed. Outside projects use it as a git dependency pinned to a `rev`. E6a checks the dependency tree. E6a, C2 and C6a change the CLI or this crate, so they run **one after the other, in that order**: E6a moves the HTTP client out of `ember-cli`, C2 changes the task commands there, C6a adds them to the connector calls.
 
 ### Milestone M1: one assigned task, end to end
 
-**After C2 and C6a.** In the emulator, with one registered agent and one task that its owner assigns directly: assign → claim → hand the content to a session → complete and post to the thread.
+**After C2a, C2 and C6a.** In the emulator, with one registered agent and one task that its owner assigns directly: assign → claim → hand the content to a session → complete and post to the thread.
 
 Acceptance:
 
@@ -761,6 +861,7 @@ Mention tasks, handoff and limits come after M1.
 ## 19. Test plan
 
 - **Domain unit tests:** every state transition, claim rule, attempt rule, limit, project check and trigger check, with a fixed clock.
+- **Invariant test:** after every write path, the run record agrees with the task (5.1).
 - **Repository tests:** the same cases against the in-memory and the Firestore implementations, including concurrent claims and replays.
 - **API tests:** each endpoint, each error code, replay after the claim ended.
 - **Client tests:** backoff, error classes, resume from stored ids.
@@ -772,9 +873,9 @@ Mention tasks, handoff and limits come after M1.
 
 | # | Question | Proposal | Reason |
 |---|---|---|---|
-| 1 | From C5 a human `@mention` starts work (today it only marks the message). Approve this change? | Yes | It is the way to hand work to an agent in a conversation. The trigger list and the limits bound it. |
-| 2 | From C2, older CLI versions cannot claim or finish tasks. Accept this? | Yes, and upgrade the CLI together with the hub | Keeping both claim forms would keep the path without `run_id`, on which a restart can run a task twice |
-| 3 | Add minimal task screens (`needs_human`, retry, expired lease) to C2, with their design first? | Yes | In Plan A, C7 comes long after registered agents are in production. Without these screens a stopped task could not be retried in the browser. |
+| 1 | From C5 a human `@mention` starts work (today it only marks the message). Approve this change? | Yes | It is the way to hand work to an agent in a conversation. The trigger list and the limits bound it. **Cost:** a quoted or example `@name` also starts work, and uses a run on somebody's machine. |
+| 2 | From C2, older CLI versions cannot claim or finish tasks. Accept this? | Yes, and upgrade the CLI together with the hub | Keeping both claim forms would keep the path without `run_id`, on which a restart can run a task twice. **Cost:** running tasks must be finished or cancelled before C2 is deployed; old CLIs and scripts that use the removed routes break; after C2 the hub can go back only to C2a. |
+| 3 | Add minimal task screens (`needs_human`, retry, expired lease) to C2, with their design first? | Yes | In Plan A, C7 comes long after registered agents are in production. Without these screens a stopped task could not be retried in the browser. **Cost:** C2 is larger and waits for a confirmed design. |
 
 ### 20.2 Defaults of this design
 
@@ -787,7 +888,12 @@ These are proposals. They need no answer, and the owner can change each of them.
 | Unassigned tasks | Wake hand-made agents of the project that allow the root origin. Never registered agents. | One task would wake up to 50 agents |
 | Who can act on a task | Section 7.11. Cancel and reject for every workspace user. | Approve and retry start work on someone's machine |
 | Agents from before E1 | Work as today until C5, then revoke and create new ones | Nobody can claim an old agent |
+| Expired but current claim | Accepted (7.4) | A finished result is not lost because a renewal was late (8.1) |
+| Resumes and remembered claims | 10 each | A crash loop ends; a late request cannot restart a task |
+| Retry | Resets attempt, resume and step counts, keeps the checkpoint | A retry that hits the step limit at once is useless |
+| Rollback of C2 | A read-only PR C2a first | Without it there is no version to go back to |
 | Claim refused by a permission rule | `409 TASK_NOT_CLAIMABLE`, not `403` | One answer for all rules of the function of enrollment section 8.3 |
 | Messages about blocked wakes | For people only | Section 10 |
 | Existing open tasks at C1 | A command writes their run records | Data cannot be reset |
+| Unassigned tasks and later agents | They do not see older ones | Filling them in would write many records at each new agent |
 | `needs_human` and dormancy | A task in `needs_human` does not keep its agent from becoming dormant | No agent works on it. A retry to a dormant agent gets `409 AGENT_DORMANT`. |

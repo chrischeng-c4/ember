@@ -3,7 +3,7 @@
 **Status: Approved by the repository owner on 2026-12-20, with the design. No code implements it yet.**
 Issue: [#49](https://github.com/chrischeng-c4/ember/issues/49), epic [#48](https://github.com/chrischeng-c4/ember/issues/48).
 
-*Connector protocol* means the draft in PR [#24](https://github.com/chrischeng-c4/ember/pull/24) (epic [#23](https://github.com/chrischeng-c4/ember/issues/23)).
+*Connector protocol* means the draft in [agent-connector-protocol.md](agent-connector-protocol.md) (epic [#23](https://github.com/chrischeng-c4/ember/issues/23)).
 *Agent enrollment* means the approved design in [agent-enrollment.md](agent-enrollment.md) (epic [#42](https://github.com/chrischeng-c4/ember/issues/42)).
 Section 14 lists what the connector protocol must change. Agent enrollment has no open changes (section 15).
 
@@ -684,13 +684,13 @@ C is a PR of the connector protocol, E one of agent enrollment.
 | 4 | **P4** and **E1** | E1 changes agent creation; P4 is mostly new files. E1 uses the name cleaning that P1 added, and makes agent slugs unique under concurrent creation (section 6). |
 | 5 | **E2**, **E3**, **E4**, **E5** on the server, and at the same time **P5a**, **P5b** in the UI | Different crates. Approving needs a list of projects from P4, not the switcher. |
 | 6 | **Projects flag on**, after P5b and E1. Then the second run of the backfill and **P6** | Projects are useful without enrollment. From here on, nothing without a project can be reached by an agent. |
-| 7 | **E6a** and **C2**, then **C6a**, **E6b**, **E7**, **E8**, **E10** | As in agent enrollment, Plan A |
+| 7 | **C2a** and **E6a**, then **C2**, then **C6a**, **E6b**, **E7**, **E8**, **E10** | As in agent enrollment, Plan A. E6a, C2 and C6a change the CLI or its library, so they are one after the other. |
 | 8 | **Enrollment flag on**, only after P6 and the complete backfill | Agents register themselves in their project |
 | 9 | **C3**, **C4**, **C5**, **E9**, **C6b**, **C7**, **C8** | Mentions and handoff, inside a project |
 
 - **All 7 PRs of this plan and the complete backfill are conditions for turning enrollment on**, in Plan A and in Plan B. Without P6, a missing field would still mean General, and a registered agent could meet content or a record without a project. Without P5a and P5b, people could not tell the projects apart or create one for a workspace.
 - The code of E1 to E8 can be merged before P6, because the enrollment flag is off. E1 needs P1, E2 needs P4, E3 needs P3 and E7 needs P5a.
-- In Plan A, 20 PRs come before the enrollment flag: 7 of this plan, 3 of the connector protocol and 10 of agent enrollment. In Plan B, 24.
+- In Plan A, 21 PRs come before the enrollment flag: 7 of this plan, 4 of the connector protocol and 10 of agent enrollment. In Plan B, 25.
 - The result of steps 1 to 3 is useful alone. Changes that are in production now or on their way do not wait for this plan.
 - If the owner chooses Plan B of agent enrollment, C3, C4, C5 and E9 move before step 8. The rest stays.
 
@@ -707,7 +707,7 @@ C is a PR of the connector protocol, E one of agent enrollment.
 
 ## 14. Changes that the connector protocol needs
 
-For PR #24. This document does not change it. That draft does not mention projects yet, so every row is still open.
+For the [connector protocol](agent-connector-protocol.md), which contains these rows now. One differs: the system message about an agent of another project is for people only (its section 10).
 
 | Section there | Change |
 |---|---|
@@ -733,7 +733,7 @@ For PR #24. This document does not change it. That draft does not mention projec
 
 Nothing is open. [agent-enrollment.md](agent-enrollment.md) contains every change that this document needs. The two documents agree on everything in section 12, on the permissions inside a project, on the refusal of an agent without a project, and on the common order with P6 before the enrollment flag.
 
-The numbers that both documents quote: 7 PRs here, 20 before the enrollment flag in Plan A and 24 in Plan B.
+The numbers that both documents quote: 7 PRs here, 21 before the enrollment flag in Plan A and 25 in Plan B.
 
 ## 16. Security model
 
