@@ -5,6 +5,7 @@
 //! The query and the header are checked when the agent is authenticated, a JSON
 //! body by [`Body`] and [`OptionalBody`]. An uploaded file is never parsed.
 
+use std::fmt;
 use std::sync::Arc;
 
 use axum::Json;
@@ -13,8 +14,9 @@ use axum::extract::{FromRequest, Query, Request};
 use axum::http::request::Parts;
 use axum::response::{IntoResponse, Response};
 use ember_domain::{DomainError, same_project};
-use serde::de::DeserializeOwned;
-use serde_json::Value;
+use serde::de::{DeserializeOwned, IgnoredAny, MapAccess, Visitor};
+use serde::{Deserialize, Deserializer};
+use serde_json::value::RawValue;
 
 use crate::error::ApiError;
 use crate::state::AppState;
@@ -48,6 +50,37 @@ pub(crate) fn check_agent_request(parts: &mut Parts, own: &str) -> Result<(), Ap
     Ok(())
 }
 
+/// Every `project_id` at the top level of a JSON object, with `None` for a
+/// value that is not text. Other values are skipped without being built, so
+/// neither their depth nor a repeated key hides one.
+struct TopLevel(Vec<Option<String>>);
+
+impl<'de> Deserialize<'de> for TopLevel {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        deserializer.deserialize_map(Self(Vec::new()))
+    }
+}
+
+impl<'de> Visitor<'de> for TopLevel {
+    type Value = Self;
+
+    fn expecting(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter.write_str("a JSON object")
+    }
+
+    fn visit_map<A: MapAccess<'de>>(mut self, mut map: A) -> Result<Self, A::Error> {
+        while let Some(key) = map.next_key::<String>()? {
+            if key == "project_id" {
+                let value = map.next_value::<Box<RawValue>>()?;
+                self.0.push(serde_json::from_str(value.get()).ok());
+            } else {
+                map.next_value::<IgnoredAny>()?;
+            }
+        }
+        Ok(self)
+    }
+}
+
 /// For an agent, looks at the top level of a JSON body before anything else
 /// reads it.
 async fn checked(request: Request, state: &Arc<AppState>) -> Result<Request, Response> {
@@ -58,10 +91,11 @@ async fn checked(request: Request, state: &Arc<AppState>) -> Result<Request, Res
     let bytes = Bytes::from_request(Request::from_parts(parts.clone(), body), state)
         .await
         .map_err(IntoResponse::into_response)?;
-    if let Ok(Value::Object(fields)) = serde_json::from_slice(&bytes)
-        && let Some(named) = fields.get("project_id")
-    {
-        check(named.as_str(), &own).map_err(IntoResponse::into_response)?;
+    // A body that is not a JSON object is left to the reader behind this step.
+    if let Ok(TopLevel(named)) = serde_json::from_slice(&bytes) {
+        for named in named {
+            check(named.as_deref(), &own).map_err(IntoResponse::into_response)?;
+        }
     }
     Ok(Request::from_parts(parts, axum::body::Body::from(bytes)))
 }

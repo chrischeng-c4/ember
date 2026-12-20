@@ -1,6 +1,7 @@
 # Firestore 寫入衝突的重試
 
-適用於記憶的寫入和刪除（`put_memory`、`delete_memory`），以及 agent 金鑰的換發和撤銷
+適用於建立 task（`create_task`）、記憶的寫入和刪除（`put_memory`、`update_memory`、`delete_memory`），
+以及 agent 金鑰的換發和撤銷
 （`rotate_agent_key`、`revoke_agent`，見 [agent 資料更新](agent-updates.md)）。相關 issue：#27。
 
 ## 為什麼會衝突
@@ -24,7 +25,7 @@
 伺服器存取 Firestore 被拒（`PERMISSION_DENIED`、`UNAUTHENTICATED`）也是部署問題：
 回 500 `internal error` 並記 log，不回 403 或 401。
 
-權限規則的拒絕（例如 id 已被別人使用）不是衝突，不重試。
+權限規則的拒絕（例如修改別人建立的共用記憶）不是衝突，不重試。
 其他錯誤也不重試。
 
 ## 上限
@@ -39,7 +40,8 @@
 
 | 情況 | HTTP | `code` |
 |---|---|---|
-| 私有記憶的 id 已被別人使用 | 409 | `CONFLICT` |
+| 人指定的記憶 id 已被別人的私有記憶使用 | 409 | `CONFLICT` |
+| agent 帶 `id`，記憶不存在或它看不到 | 404 | `NOT_FOUND` |
 | 修改別人建立的共用記憶 | 403 | `FORBIDDEN` |
 | 次數用完，什麼都沒寫入 | 503 | `BUSY` |
 
@@ -50,3 +52,8 @@ CLI 和網頁都直接顯示回應裡的 `code` 和 `message`，不會自動重�
 
 讀取失敗時要 rollback。`FirestoreTransaction` 被丟棄時不會自動 rollback，
 文件會一直鎖到逾時，期間其他寫入都會失敗。
+
+讀取或暫存寫入之後提早返回，也一樣要 rollback。做法是讓結束交易的地方只有一個：
+
+- `create_task`：`stage_task` 做讀取和暫存寫入，`try_create_task` 依結果 commit 或 rollback。
+- task 的寫入：`begin_task_tx` 在交易裡讀 task，任何錯誤都先 rollback。agent 的請求在交易開始前先檢查一次專案，交易內再檢查一次。

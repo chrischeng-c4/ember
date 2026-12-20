@@ -75,6 +75,16 @@ impl AgentScope<'_> {
     }
 }
 
+/// Whether a store can have a document with this id. No agent has another one.
+pub fn can_be_document_id(id: &str) -> bool {
+    !id.is_empty()
+        && id.len() <= 1500
+        && !id.contains('/')
+        && id != "."
+        && id != ".."
+        && !(id.len() >= 4 && id.starts_with("__") && id.ends_with("__"))
+}
+
 /// Refuses to assign work in `project_id` to an agent of another project, or
 /// to one that does not exist.
 pub fn ensure_assignable(

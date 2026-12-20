@@ -429,6 +429,7 @@ So a missing project means General only for people, and only while there is noth
 | Person: `POST /agents` with a name that gives a reserved word | `201` | `400 INVALID_INPUT` (section 6) |
 | A mention of an existing agent whose slug is a reserved word | Reached the agent | No effect (section 6) |
 | Person: a message with an attachment that is not a stored file of the thread's project | Accepted | `400 INVALID_INPUT` (section 3.2) |
+| Person or agent: a memory whose `source_thread_id` is not a thread of the memory's project | Accepted | `400 INVALID_INPUT` (section 3.2) |
 | Person: a task or a thread for an agent that does not exist | Accepted | `409 AGENT_NOT_IN_PROJECT` (section 3.2) |
 | Agent: `…/complete` with `artifact_ids` that are not stored files of its project, or more than 100 different ones | Accepted | `400 INVALID_INPUT` (sections 3.2 and 4.2) |
 

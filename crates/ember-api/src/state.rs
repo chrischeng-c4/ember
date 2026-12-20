@@ -4,7 +4,7 @@ use std::time::{Duration, Instant};
 
 use ember_domain::{
     ArtifactMeta, AttachmentRef, ClientConfig, DEFAULT_PROJECT_ID, DomainError, ProjectSummary,
-    ensure_assignable, mention_candidates, mentioned_in_project, same_project,
+    can_be_document_id, ensure_assignable, mention_candidates, mentioned_in_project, same_project,
     should_offload_content,
 };
 use ember_infra::{
@@ -92,10 +92,14 @@ impl AppState {
         agent_id: &str,
         project_id: &str,
     ) -> Result<(), DomainError> {
-        let agent = match self.repo.get_agent(agent_id).await {
-            Ok(agent) => Some(agent),
-            Err(DomainError::NotFound(_)) => None,
-            Err(err) => return Err(err),
+        let agent = if can_be_document_id(agent_id) {
+            match self.repo.get_agent(agent_id).await {
+                Ok(agent) => Some(agent),
+                Err(DomainError::NotFound(_)) => None,
+                Err(err) => return Err(err),
+            }
+        } else {
+            None
         };
         ensure_assignable(agent.as_ref(), project_id)
     }

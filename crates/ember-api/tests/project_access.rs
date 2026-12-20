@@ -1404,6 +1404,7 @@ async fn every_project_id_in_a_body_is_checked(f: &Fixture) {
         format!(r#"{{"content":"x","extra":{deep},"project_id":"{OTHER}"}}"#),
         format!(r#"{{"content":"x","project_id":"{OTHER}","extra":{deep}}}"#),
         format!(r#"{{"content":"x","project_id":{deep}}}"#),
+        r#"{"content":"x","project_id":1e999}"#.to_owned(),
     ] {
         let start: String = body.chars().take(80).collect();
         let reply = send(body).await;
