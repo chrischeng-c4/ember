@@ -27,6 +27,34 @@ const KEYS_MARK: &str = "agent_keys";
 /// the inner one is a refusal.
 type Outcome = Result<Result<AgentProfile, DomainError>, DomainError>;
 
+/// What the reads and staged writes of a transaction leave to do.
+enum End<T> {
+    Commit(T),
+    Rollback(T),
+}
+
+/// The one place where a transaction of this module ends: also after an error,
+/// because a dropped transaction keeps its locks.
+async fn end_tx<T>(
+    tx: FirestoreTransaction<'_>,
+    staged: Result<End<T>, DomainError>,
+) -> Result<T, DomainError> {
+    match staged {
+        Ok(End::Commit(value)) => {
+            tx.commit().await.map_err(map_fs_err)?;
+            Ok(value)
+        }
+        Ok(End::Rollback(value)) => {
+            let _ = tx.rollback().await;
+            Ok(value)
+        }
+        Err(err) => {
+            let _ = tx.rollback().await;
+            Err(err)
+        }
+    }
+}
+
 #[derive(serde::Serialize, serde::Deserialize)]
 struct SlugHolder {
     agent_id: String,
@@ -108,9 +136,19 @@ impl FirestoreRepository {
         secret: &AgentSecret,
     ) -> Outcome {
         let (mut tx, tx_db) = self.begin_tx().await?;
-        // Dropping the transaction on a store error rolls it back.
+        let staged = self.stage_agent(&mut tx, &tx_db, profile, secret).await;
+        end_tx(tx, staged).await
+    }
+
+    async fn stage_agent(
+        &self,
+        tx: &mut FirestoreTransaction<'_>,
+        tx_db: &FirestoreDb,
+        profile: &AgentProfile,
+        secret: &AgentSecret,
+    ) -> Result<End<Result<AgentProfile, DomainError>>, DomainError> {
         let refused = async {
-            if read_in::<AgentProfile>(&tx_db, COL_AGENTS, &profile.id)
+            if read_in::<AgentProfile>(tx_db, COL_AGENTS, &profile.id)
                 .await?
                 .is_some()
             {
@@ -120,7 +158,7 @@ impl FirestoreRepository {
                 ))));
             }
             // Agents from before have no slug document.
-            let taken = read_in::<SlugHolder>(&tx_db, COL_AGENT_SLUGS, &profile.slug)
+            let taken = read_in::<SlugHolder>(tx_db, COL_AGENT_SLUGS, &profile.slug)
                 .await?
                 .is_some();
             let found: Vec<AgentProfile> = tx_db
@@ -139,18 +177,17 @@ impl FirestoreRepository {
                     profile.slug
                 ))));
             }
-            let held = read_in::<AgentKey>(&tx_db, COL_AGENT_KEYS, &secret.key_hash)
+            let held = read_in::<AgentKey>(tx_db, COL_AGENT_KEYS, &secret.key_hash)
                 .await?
                 .is_some()
-                || !Self::secrets_of_hash(&tx_db, &secret.key_hash)
+                || !Self::secrets_of_hash(tx_db, &secret.key_hash)
                     .await?
                     .is_empty();
             Ok::<_, DomainError>(held.then(key_in_use))
         }
         .await?;
         if let Some(refused) = refused {
-            let _ = tx.rollback().await;
-            return Ok(Err(refused));
+            return Ok(End::Rollback(Err(refused)));
         }
 
         let mut profile = profile.clone();
@@ -158,17 +195,16 @@ impl FirestoreRepository {
         if is_registered_agent(&profile) {
             profile.key_version = Some(key_version(&profile));
         } else {
-            self.stage_new(&mut tx, COL_AGENT_SECRETS, &profile.id, secret)?;
+            self.stage_new(tx, COL_AGENT_SECRETS, &profile.id, secret)?;
         }
-        self.stage_new(&mut tx, COL_AGENTS, &profile.id, &profile)?;
+        self.stage_new(tx, COL_AGENTS, &profile.id, &profile)?;
         let holder = SlugHolder {
             agent_id: profile.id.clone(),
         };
-        self.stage_new(&mut tx, COL_AGENT_SLUGS, &profile.slug, &holder)?;
+        self.stage_new(tx, COL_AGENT_SLUGS, &profile.slug, &holder)?;
         let key = active_key(&profile, key_version(&profile));
-        self.stage_new(&mut tx, COL_AGENT_KEYS, &secret.key_hash, &key)?;
-        tx.commit().await.map_err(map_fs_err)?;
-        Ok(Ok(profile))
+        self.stage_new(tx, COL_AGENT_KEYS, &secret.key_hash, &key)?;
+        Ok(End::Commit(Ok(profile)))
     }
 
     /// The active documents of an agent, read in the transaction of `tx_db`.
@@ -205,14 +241,28 @@ impl FirestoreRepository {
         between: impl Future<Output = ()>,
     ) -> Outcome {
         let (mut tx, tx_db) = self.begin_tx().await?;
+        let staged = self
+            .stage_replacement(&mut tx, &tx_db, agent_id, new_secret, between)
+            .await;
+        end_tx(tx, staged).await
+    }
+
+    async fn stage_replacement(
+        &self,
+        tx: &mut FirestoreTransaction<'_>,
+        tx_db: &FirestoreDb,
+        agent_id: &str,
+        new_secret: &AgentSecret,
+        between: impl Future<Output = ()>,
+    ) -> Result<End<Result<AgentProfile, DomainError>>, DomainError> {
         let new_hash = new_secret.key_hash.as_str();
         let planned = async {
-            let Some(mut agent) = read_in::<AgentProfile>(&tx_db, COL_AGENTS, agent_id).await?
+            let Some(mut agent) = read_in::<AgentProfile>(tx_db, COL_AGENTS, agent_id).await?
             else {
                 return Ok(Err(DomainError::NotFound(format!("agent {agent_id}"))));
             };
-            let old: Option<AgentSecret> = read_in(&tx_db, COL_AGENT_SECRETS, agent_id).await?;
-            if let Some(key) = read_in::<AgentKey>(&tx_db, COL_AGENT_KEYS, new_hash).await? {
+            let old: Option<AgentSecret> = read_in(tx_db, COL_AGENT_SECRETS, agent_id).await?;
+            if let Some(key) = read_in::<AgentKey>(tx_db, COL_AGENT_KEYS, new_hash).await? {
                 // The same replacement again writes nothing.
                 let repeat = key.agent_id == agent.id && key.state == KeyState::Active;
                 return Ok(if repeat {
@@ -221,17 +271,17 @@ impl FirestoreRepository {
                     Err(key_in_use())
                 });
             }
-            let holders = Self::secrets_of_hash(&tx_db, new_hash).await?;
+            let holders = Self::secrets_of_hash(tx_db, new_hash).await?;
             if holders.iter().any(|holder| holder.agent_id != agent_id) {
                 return Ok(Err(key_in_use()));
             }
             let registered = is_registered_agent(&agent);
             let present = old.as_ref().filter(|_| !registered);
             let present_key = match present {
-                Some(old) => read_in(&tx_db, COL_AGENT_KEYS, &old.key_hash).await?,
+                Some(old) => read_in(tx_db, COL_AGENT_KEYS, &old.key_hash).await?,
                 None => None,
             };
-            let active = Self::active_keys(&tx_db, agent_id).await?;
+            let active = Self::active_keys(tx_db, agent_id).await?;
             let mut writes = end_keys(
                 &agent,
                 present.map(|old| (old.key_hash.as_str(), present_key.as_ref())),
@@ -252,22 +302,15 @@ impl FirestoreRepository {
         between.await;
         match planned {
             Ok((agent, Some((writes, registered)))) => {
-                self.stage_keys(&mut tx, &writes)?;
-                self.stage_set(&mut tx, COL_AGENTS, agent_id, &agent)?;
+                self.stage_keys(tx, &writes)?;
+                self.stage_set(tx, COL_AGENTS, agent_id, &agent)?;
                 if !registered {
-                    self.stage_set(&mut tx, COL_AGENT_SECRETS, agent_id, new_secret)?;
+                    self.stage_set(tx, COL_AGENT_SECRETS, agent_id, new_secret)?;
                 }
-                tx.commit().await.map_err(map_fs_err)?;
-                Ok(Ok(agent))
+                Ok(End::Commit(Ok(agent)))
             }
-            Ok((agent, None)) => {
-                let _ = tx.rollback().await;
-                Ok(Ok(agent))
-            }
-            Err(refused) => {
-                let _ = tx.rollback().await;
-                Ok(Err(refused))
-            }
+            Ok((agent, None)) => Ok(End::Rollback(Ok(agent))),
+            Err(refused) => Ok(End::Rollback(Err(refused))),
         }
     }
 
@@ -279,18 +322,32 @@ impl FirestoreRepository {
         between: impl Future<Output = ()>,
     ) -> Outcome {
         let (mut tx, tx_db) = self.begin_tx().await?;
+        let staged = self
+            .stage_revoke(&mut tx, &tx_db, agent_id, now, between)
+            .await;
+        end_tx(tx, staged).await
+    }
+
+    async fn stage_revoke(
+        &self,
+        tx: &mut FirestoreTransaction<'_>,
+        tx_db: &FirestoreDb,
+        agent_id: &str,
+        now: DateTime<Utc>,
+        between: impl Future<Output = ()>,
+    ) -> Result<End<Result<AgentProfile, DomainError>>, DomainError> {
         let planned = async {
-            let Some(mut agent) = read_in::<AgentProfile>(&tx_db, COL_AGENTS, agent_id).await?
+            let Some(mut agent) = read_in::<AgentProfile>(tx_db, COL_AGENTS, agent_id).await?
             else {
                 return Ok(None);
             };
             let mut secret: Option<AgentSecret> = if is_registered_agent(&agent) {
                 None
             } else {
-                read_in(&tx_db, COL_AGENT_SECRETS, agent_id).await?
+                read_in(tx_db, COL_AGENT_SECRETS, agent_id).await?
             };
             let present_key: Option<AgentKey> = match &secret {
-                Some(secret) => read_in(&tx_db, COL_AGENT_KEYS, &secret.key_hash).await?,
+                Some(secret) => read_in(tx_db, COL_AGENT_KEYS, &secret.key_hash).await?,
                 None => None,
             };
             let writes = end_keys(
@@ -298,7 +355,7 @@ impl FirestoreRepository {
                 secret
                     .as_ref()
                     .map(|secret| (secret.key_hash.as_str(), present_key.as_ref())),
-                Self::active_keys(&tx_db, agent_id).await?,
+                Self::active_keys(tx_db, agent_id).await?,
                 KeyState::Revoked,
             );
             agent.status = AgentStatus::Revoked;
@@ -312,16 +369,15 @@ impl FirestoreRepository {
         .await?;
         between.await;
         let Some((agent, secret, writes)) = planned else {
-            let _ = tx.rollback().await;
-            return Ok(Err(DomainError::NotFound(format!("agent {agent_id}"))));
+            let missing = DomainError::NotFound(format!("agent {agent_id}"));
+            return Ok(End::Rollback(Err(missing)));
         };
-        self.stage_keys(&mut tx, &writes)?;
-        self.stage_set(&mut tx, COL_AGENTS, agent_id, &agent)?;
+        self.stage_keys(tx, &writes)?;
+        self.stage_set(tx, COL_AGENTS, agent_id, &agent)?;
         if let Some(secret) = &secret {
-            self.stage_set(&mut tx, COL_AGENT_SECRETS, agent_id, secret)?;
+            self.stage_set(tx, COL_AGENT_SECRETS, agent_id, secret)?;
         }
-        tx.commit().await.map_err(map_fs_err)?;
-        Ok(Ok(agent))
+        Ok(End::Commit(Ok(agent)))
     }
 
     /// One transaction that adds the document of a key found in
@@ -333,26 +389,33 @@ impl FirestoreRepository {
         between: impl Future<Output = ()>,
     ) -> Outcome {
         let (mut tx, tx_db) = self.begin_tx().await?;
-        let secret: Option<AgentSecret> = read_in(&tx_db, COL_AGENT_SECRETS, agent_id).await?;
-        let agent: Option<AgentProfile> = read_in(&tx_db, COL_AGENTS, agent_id).await?;
-        let key: Option<AgentKey> = read_in(&tx_db, COL_AGENT_KEYS, key_hash).await?;
+        let staged = self
+            .stage_adoption(&mut tx, &tx_db, agent_id, key_hash, between)
+            .await;
+        end_tx(tx, staged).await
+    }
+
+    async fn stage_adoption(
+        &self,
+        tx: &mut FirestoreTransaction<'_>,
+        tx_db: &FirestoreDb,
+        agent_id: &str,
+        key_hash: &str,
+        between: impl Future<Output = ()>,
+    ) -> Result<End<Result<AgentProfile, DomainError>>, DomainError> {
+        let secret: Option<AgentSecret> = read_in(tx_db, COL_AGENT_SECRETS, agent_id).await?;
+        let agent: Option<AgentProfile> = read_in(tx_db, COL_AGENTS, agent_id).await?;
+        let key: Option<AgentKey> = read_in(tx_db, COL_AGENT_KEYS, key_hash).await?;
         between.await;
         let outcome = adopt(key_hash, agent.as_ref(), secret.as_ref(), key.as_ref())
             .and_then(|new| Ok((agent.ok_or_else(unknown_key)?, new)));
         match outcome {
             Ok((agent, Some(new))) => {
-                self.stage_new(&mut tx, COL_AGENT_KEYS, key_hash, &new)?;
-                tx.commit().await.map_err(map_fs_err)?;
-                Ok(Ok(agent))
+                self.stage_new(tx, COL_AGENT_KEYS, key_hash, &new)?;
+                Ok(End::Commit(Ok(agent)))
             }
-            Ok((agent, None)) => {
-                let _ = tx.rollback().await;
-                Ok(Ok(agent))
-            }
-            Err(refused) => {
-                let _ = tx.rollback().await;
-                Ok(Err(refused))
-            }
+            Ok((agent, None)) => Ok(End::Rollback(Ok(agent))),
+            Err(refused) => Ok(End::Rollback(Err(refused))),
         }
     }
 
@@ -403,20 +466,23 @@ impl FirestoreRepository {
     /// replaced or revoked.
     async fn try_end_stale_key(&self, key_hash: &str) -> Result<(), DomainError> {
         let (mut tx, tx_db) = self.begin_tx().await?;
-        if let Some(key) = read_in::<AgentKey>(&tx_db, COL_AGENT_KEYS, key_hash).await?
-            && let (_, KeyCheck::Stale(state)) = self.check_key(&tx_db, key_hash, &key).await?
+        let staged = self.stage_stale_key(&mut tx, &tx_db, key_hash).await;
+        end_tx(tx, staged).await
+    }
+
+    async fn stage_stale_key(
+        &self,
+        tx: &mut FirestoreTransaction<'_>,
+        tx_db: &FirestoreDb,
+        key_hash: &str,
+    ) -> Result<End<()>, DomainError> {
+        if let Some(key) = read_in::<AgentKey>(tx_db, COL_AGENT_KEYS, key_hash).await?
+            && let (_, KeyCheck::Stale(state)) = self.check_key(tx_db, key_hash, &key).await?
         {
-            self.stage_set(
-                &mut tx,
-                COL_AGENT_KEYS,
-                key_hash,
-                &AgentKey { state, ..key },
-            )?;
-            tx.commit().await.map_err(map_fs_err)?;
-            return Ok(());
+            self.stage_set(tx, COL_AGENT_KEYS, key_hash, &AgentKey { state, ..key })?;
+            return Ok(End::Commit(()));
         }
-        let _ = tx.rollback().await;
-        Ok(())
+        Ok(End::Rollback(()))
     }
 
     pub(super) async fn every_agent_id(&self) -> Result<Vec<String>, DomainError> {
@@ -443,27 +509,36 @@ impl FirestoreRepository {
         dry_run: bool,
     ) -> Result<KeyAdoption, DomainError> {
         let (mut tx, tx_db) = self.begin_tx().await?;
-        let Some(agent) = read_in::<AgentProfile>(&tx_db, COL_AGENTS, agent_id).await? else {
-            let _ = tx.rollback().await;
-            return Ok(KeyAdoption::NotNeeded);
+        let staged = self
+            .stage_backfill(&mut tx, &tx_db, agent_id, dry_run)
+            .await;
+        end_tx(tx, staged).await
+    }
+
+    async fn stage_backfill(
+        &self,
+        tx: &mut FirestoreTransaction<'_>,
+        tx_db: &FirestoreDb,
+        agent_id: &str,
+        dry_run: bool,
+    ) -> Result<End<KeyAdoption>, DomainError> {
+        let Some(agent) = read_in::<AgentProfile>(tx_db, COL_AGENTS, agent_id).await? else {
+            return Ok(End::Rollback(KeyAdoption::NotNeeded));
         };
-        let secret: Option<AgentSecret> = read_in(&tx_db, COL_AGENT_SECRETS, agent_id).await?;
+        let secret: Option<AgentSecret> = read_in(tx_db, COL_AGENT_SECRETS, agent_id).await?;
         let key: Option<AgentKey> = match &secret {
-            Some(secret) => read_in(&tx_db, COL_AGENT_KEYS, &secret.key_hash).await?,
+            Some(secret) => read_in(tx_db, COL_AGENT_KEYS, &secret.key_hash).await?,
             None => None,
         };
         let step = adoption(&agent, secret.as_ref(), key.as_ref());
         match secret {
             Some(secret) if step == KeyAdoption::Created && !dry_run => {
                 let new = active_key(&agent, key_version(&agent));
-                self.stage_new(&mut tx, COL_AGENT_KEYS, &secret.key_hash, &new)?;
-                tx.commit().await.map_err(map_fs_err)?;
+                self.stage_new(tx, COL_AGENT_KEYS, &secret.key_hash, &new)?;
+                Ok(End::Commit(step))
             }
-            _ => {
-                let _ = tx.rollback().await;
-            }
+            _ => Ok(End::Rollback(step)),
         }
-        Ok(step)
     }
 
     pub(super) async fn write_keys_mark(
