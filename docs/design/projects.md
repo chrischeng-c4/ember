@@ -1,6 +1,6 @@
 # Projects
 
-**Status: Approved by the repository owner on 2026-12-20, with the design. Implemented so far: P1, P2 and P3 (section 13).**
+**Status: Approved by the repository owner on 2026-12-20, with the design. Implemented so far: P1, P2 and P3 (section 13). P4 is in progress.**
 Issue: [#49](https://github.com/chrischeng-c4/ember/issues/49), epic [#48](https://github.com/chrischeng-c4/ember/issues/48).
 
 *Connector protocol* means the approved design in [agent-connector-protocol.md](agent-connector-protocol.md) (epic [#23](https://github.com/chrischeng-c4/ember/issues/23)).
@@ -523,6 +523,15 @@ An agent learns this only about its own project. For another project it gets `40
 **A completed task with `post_to_thread`:** if the archive comes between the two writes, the task stays completed with its result, and the message is left out. The server logs it.
 
 **Where the status is read.** Every write to a task except cancel and reject by a person, and registering an agent, read the project in their transaction: one read more. Other requests, for example messages and memories, may use a copy in memory that is at most 60 seconds old. Archive is for order, not for an emergency. To stop an agent at once, revoke it.
+
+### 9.1 Details that P4 settles
+
+- The rules of one archive (start, continue, "is it still the same one", unarchive) are functions in `ember-domain`, used by both stores.
+- The open tasks of one round are taken in random order. A task that always fails can then not use up the 10 seconds in front of the others again and again. Only cancelled tasks count against the limit of 50.
+- The body of the archive request is read without looking at `Content-Type`. So a request with `archive_seq` is never taken for one without it.
+- Unarchive of an active project succeeds and changes nothing.
+- An archived project can be renamed. The name is not content.
+- A memory that a person writes without a project keeps its own project; with another one it gets `400 PROJECT_FIXED`. A new memory of an agent gets the project of that agent; another one gets `400 INVALID_INPUT`.
 
 ## 10. Firestore
 
