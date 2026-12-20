@@ -17,13 +17,14 @@ use super::composer::{
 };
 use super::icons::{self, outline};
 use super::shared::{format_bytes, render_attachment_button};
+use super::shell::render_inline_banners;
 use super::state::{Tab, WorkspaceState};
-use super::tasks::load_tasks;
+use super::tasks::{load_tasks, short_id};
 use super::time::{full_time, time_view};
 use crate::bridge;
 use crate::reactive::reactive_slot;
 
-const COMPOSER_ID: &str = "ember-composer";
+pub(super) const COMPOSER_ID: &str = "ember-composer";
 const FILE_INPUT_ID: &str = "ember-file-input";
 pub(super) const BACK_ID: &str = "ember-back";
 const MENTION_LIST_ID: &str = "ember-mention-list";
@@ -544,6 +545,7 @@ fn render_active_thread(state: WorkspaceState) -> View {
             {reactive_slot("div", "ember-message-list", move || render_message_stream(state))}
         </div>
 
+        {render_inline_banners(state)}
         {render_composer(state)}
     }
 }
@@ -585,21 +587,64 @@ fn render_message_stream(state: WorkspaceState) -> View {
     view! { <>{items}{failure}</> }
 }
 
+/// The task of a message, by its title once the tasks are loaded.
+fn task_chip(state: WorkspaceState, task_id: String, agent: bool) -> View {
+    let id = task_id.clone();
+    let title = move || {
+        state.tasks.0.with(|tasks| {
+            tasks
+                .iter()
+                .find(|t| t.id == id && !t.title.trim().is_empty())
+                .map(|t| t.title.clone())
+        })
+    };
+    let kind = if agent {
+        "ember-task-chip ember-task-chip-agent"
+    } else {
+        "ember-task-chip"
+    };
+    let class = {
+        let title = title.clone();
+        move || match title() {
+            Some(_) => kind.to_owned(),
+            None => format!("{kind} ember-task-chip-unknown"),
+        }
+    };
+    let hint = {
+        let (title, id) = (title.clone(), task_id.clone());
+        move || match title() {
+            Some(title) => format!("{title} ({id})"),
+            None => format!("Task {id}"),
+        }
+    };
+    let spoken = {
+        let (title, id) = (title.clone(), task_id.clone());
+        move || {
+            let name = title().unwrap_or_else(|| short_id(&id).to_owned());
+            format!("Task: {name}")
+        }
+    };
+    let text = move || title().unwrap_or_else(|| format!("Task {}", short_id(&task_id)));
+    view! {
+        <button
+            type="button"
+            class=class
+            title=hint
+            aria-label=spoken
+            on:click=move |_| state.show_tab(Tab::Tasks)
+        >
+            {outline(icons::TASKS)}
+            <span>{text}</span>
+        </button>
+    }
+}
+
 fn render_message(state: WorkspaceState, msg: Message, uid: &str) -> View {
     let agent_task = msg.role != MessageRole::Human;
-    let task_badge = msg.task_id.as_ref().map_or(View::Empty, |tid| {
-        let label = format!("Task {tid}");
-        let cls = if agent_task {
-            "ember-task-chip ember-task-chip-agent"
-        } else {
-            "ember-task-chip"
-        };
-        view! {
-            <button type="button" class=cls on:click=move |_| state.active_tab.1.set(Tab::Tasks)>
-                {label}
-            </button>
-        }
-    });
+    let task_badge = msg
+        .task_id
+        .clone()
+        .map_or(View::Empty, |tid| task_chip(state, tid, agent_task));
     let attachments = if msg.attachments.is_empty() {
         View::Empty
     } else {
@@ -675,7 +720,7 @@ fn render_message(state: WorkspaceState, msg: Message, uid: &str) -> View {
 /// What the copy button says afterwards.
 fn report_copy(state: WorkspaceState, worked: bool) {
     state.clear_error();
-    state.notice_banner.1.set(None);
+    state.clear_notice();
     if worked {
         state.set_notice("Thread ID copied.");
     } else {
@@ -847,6 +892,8 @@ fn render_mention_list(state: WorkspaceState) -> View {
         };
     };
     let selected = state.mention_index.0.get().min(agents.len() - 1);
+    // Measured once the list is on the page.
+    bridge::after(0, fit_mentions);
     let options: Vec<View> = agents
         .into_iter()
         .enumerate()
@@ -874,6 +921,11 @@ fn render_mention_list(state: WorkspaceState) -> View {
             {options}
         </ul>
     }
+}
+
+/// Keeps an open `@` list inside the window.
+pub(super) fn fit_mentions() {
+    bridge::fit_above(MENTION_LIST_ID, COMPOSER_ID);
 }
 
 fn pick_mention(state: WorkspaceState, query: &MentionQuery, slug: &str) {
@@ -1247,9 +1299,10 @@ mod tests {
     use ember_domain::{AttachmentRef, ThreadStatus};
 
     use super::super::composer::{Staged, UploadStatus};
-    use super::super::test_support::assert_download_button;
+    use super::super::test_support::{assert_download_button, sample_task};
     use super::*;
     use crate::bridge::AuthUser;
+    use ember_domain::TaskStatus;
 
     fn html(view: View) -> String {
         weave::render(view).html
@@ -1365,6 +1418,53 @@ mod tests {
         assert!(!out.contains("<img"), "{out}");
         assert_eq!(out.matches("ember-msg-mine").count(), 1, "{out}");
         assert!(out.contains("ember-msg-system"), "{out}");
+    }
+
+    fn task_message() -> Message {
+        let mut msg = message("m1", MessageRole::Agent, "bot", "done");
+        msg.task_id = Some("9f3c2a7e-5b41-4d8e".into());
+        msg
+    }
+
+    #[test]
+    fn a_task_chip_names_the_task_and_keeps_the_full_id_at_hand() {
+        let state = signed_in();
+        let mut task = sample_task(TaskStatus::Running);
+        task.id = "9f3c2a7e-5b41-4d8e".into();
+        state.tasks.1.set(vec![task]);
+        show_messages(state, vec![task_message()]);
+        let out = html(render_message_stream(state));
+        assert!(out.contains(">Deploy release</span>"), "{out}");
+        assert!(
+            out.contains("title=\"Deploy release (9f3c2a7e-5b41-4d8e)\""),
+            "{out}"
+        );
+        assert!(out.contains("aria-label=\"Task: Deploy release\""), "{out}");
+        assert!(!out.contains("ember-task-chip-unknown"), "{out}");
+    }
+
+    #[test]
+    fn a_task_chip_without_its_task_shows_the_short_id() {
+        let state = signed_in();
+        show_messages(state, vec![task_message()]);
+        let out = html(render_message_stream(state));
+        assert!(out.contains(">Task 9f3c2a7e</span>"), "{out}");
+        assert!(out.contains("title=\"Task 9f3c2a7e-5b41-4d8e\""), "{out}");
+        assert!(out.contains("aria-label=\"Task: 9f3c2a7e\""), "{out}");
+        assert!(out.contains("ember-task-chip-unknown"), "{out}");
+    }
+
+    #[test]
+    fn the_conversation_has_a_place_for_messages_above_the_composer() {
+        let state = signed_in();
+        state.selected_thread_id.1.set(Some("thread-1".into()));
+        let out = html(render_active_thread(state));
+        let slot = out.find("ember-banners-inline").expect(&out);
+        assert!(
+            slot > out.find("ember-message-stream").expect(&out),
+            "{out}"
+        );
+        assert!(slot < out.find("ember-composer-box").expect(&out), "{out}");
     }
 
     #[test]

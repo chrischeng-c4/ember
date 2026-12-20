@@ -455,6 +455,8 @@ fn element(id: &str) -> Option<web_sys::HtmlElement> {
 
 /// Focuses the element with this id (no effect while it is not displayed).
 pub fn focus(id: &str) {
+    #[cfg(test)]
+    test_dom::set_focused(id);
     #[cfg(target_arch = "wasm32")]
     if let Some(el) = element(id) {
         let _ = el.focus();
@@ -636,6 +638,264 @@ pub fn rewrite_times(text: impl Fn(&str) -> Option<String>) {
     let _ = text;
 }
 
+/// Tells whether the page is hidden, now and on every change.
+pub fn on_visibility(changed: impl Fn(bool) + 'static) {
+    #[cfg(target_arch = "wasm32")]
+    if let Some(document) = web_sys::window().and_then(|w| w.document()) {
+        use wasm_bindgen::JsCast;
+        changed(document.hidden());
+        let watched = document.clone();
+        let listener =
+            wasm_bindgen::closure::Closure::<dyn FnMut()>::new(move || changed(watched.hidden()));
+        let added = document.add_event_listener_with_callback(
+            "visibilitychange",
+            listener.as_ref().unchecked_ref(),
+        );
+        if added.is_ok() {
+            listener.forget();
+        }
+    }
+    #[cfg(not(target_arch = "wasm32"))]
+    let _ = changed;
+}
+
+/// Whether the element with this id is on the page and displayed.
+pub fn is_shown(id: &str) -> bool {
+    #[cfg(test)]
+    return test_dom::shown(id);
+    #[cfg(not(test))]
+    {
+        #[cfg(target_arch = "wasm32")]
+        {
+            element(id).is_some_and(|el| el.get_bounding_client_rect().width() > 0.0)
+        }
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            let _ = id;
+            false
+        }
+    }
+}
+
+/// Where a list has to scroll to so that the item at `top`, `height` high and
+/// measured from the start of the content, shows in a view of `view` height.
+pub fn scroll_to_show(top: f64, height: f64, scroll: f64, view: f64) -> f64 {
+    if top < scroll {
+        top
+    } else if top + height > scroll + view {
+        top + height - view
+    } else {
+        scroll
+    }
+}
+
+/// Whether the pointer rests on an element that matches `selector`. Touch
+/// screens, where `:hover` stays after a tap, never do.
+pub fn is_hovered(selector: &str) -> bool {
+    #[cfg(test)]
+    return test_dom::hovered(selector);
+    #[cfg(not(test))]
+    {
+        #[cfg(target_arch = "wasm32")]
+        {
+            web_sys::window().is_some_and(|window| {
+                let hovers = window
+                    .match_media("(hover: hover)")
+                    .ok()
+                    .flatten()
+                    .is_some_and(|media| media.matches());
+                hovers
+                    && window
+                        .document()
+                        .is_some_and(|d| d.query_selector(selector).ok().flatten().is_some())
+            })
+        }
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            let _ = selector;
+            false
+        }
+    }
+}
+
+/// The height for a list that opens upwards: the room between `floor` and the
+/// top of its field, at most `most`.
+pub fn room_above(field_top: f64, floor: f64, most: f64) -> f64 {
+    // 4px between the list and its field, and 4px below the floor. One option
+    // always shows.
+    (field_top - floor - 8.0).clamp(48.0, most)
+}
+
+/// Keeps the list above the field with this id inside the window and below the
+/// header, so that it scrolls instead of being cut off.
+pub fn fit_above(list_id: &str, field_id: &str) {
+    #[cfg(target_arch = "wasm32")]
+    {
+        use wasm_bindgen::JsCast;
+        let Some(window) = web_sys::window() else {
+            return;
+        };
+        let (Some(list), Some(field)) = (element(list_id), element(field_id)) else {
+            return;
+        };
+        let header = window
+            .document()
+            .and_then(|d| d.query_selector(".ember-header").ok().flatten())
+            .map_or(0.0, |header| header.get_bounding_client_rect().bottom());
+        // With an on-screen keyboard the visible part may start lower down.
+        let visible = js_sys::Reflect::get(&window, &"visualViewport".into())
+            .ok()
+            .and_then(|viewport| js_sys::Reflect::get(&viewport, &"offsetTop".into()).ok())
+            .and_then(|top| top.as_f64())
+            .unwrap_or(0.0);
+        let room = room_above(
+            field.get_bounding_client_rect().top(),
+            header.max(visible),
+            240.0,
+        );
+        if let Ok(list) = list.dyn_into::<web_sys::HtmlElement>() {
+            let _ = list
+                .style()
+                .set_property("max-height", &format!("{room}px"));
+            show_selected(&list);
+        }
+    }
+    #[cfg(not(target_arch = "wasm32"))]
+    let _ = (list_id, field_id);
+}
+
+/// Scrolls the list, and not the page, to its selected option.
+#[cfg(target_arch = "wasm32")]
+fn show_selected(list: &web_sys::HtmlElement) {
+    let Some(option) = list.query_selector("[aria-selected=true]").ok().flatten() else {
+        return;
+    };
+    let scroll = f64::from(list.scroll_top());
+    let option = option.get_bounding_client_rect();
+    let top = option.top() - list.get_bounding_client_rect().top() - f64::from(list.client_top())
+        + scroll;
+    let to = scroll_to_show(
+        top,
+        option.height(),
+        scroll,
+        f64::from(list.client_height()),
+    );
+    #[allow(clippy::cast_possible_truncation)]
+    list.set_scroll_top(to.round() as i32);
+}
+
+/// Calls `changed` when the window or its visible part changes size.
+pub fn on_resize(changed: impl Fn() + 'static) {
+    #[cfg(target_arch = "wasm32")]
+    if let Some(window) = web_sys::window() {
+        use wasm_bindgen::JsCast;
+        let listener = wasm_bindgen::closure::Closure::<dyn FnMut()>::new(changed);
+        let callback = listener.as_ref().unchecked_ref();
+        let _ = window.add_event_listener_with_callback("resize", callback);
+        if let Some(viewport) = js_sys::Reflect::get(&window, &"visualViewport".into())
+            .ok()
+            .and_then(|viewport| viewport.dyn_into::<web_sys::EventTarget>().ok())
+        {
+            let _ = viewport.add_event_listener_with_callback("resize", callback);
+        }
+        listener.forget();
+    }
+    #[cfg(not(target_arch = "wasm32"))]
+    let _ = changed;
+}
+
+/// The focus and pointer of native tests.
+#[cfg(test)]
+pub mod test_dom {
+    use std::cell::RefCell;
+
+    thread_local! {
+        static FOCUSED: RefCell<Option<String>> = const { RefCell::new(None) };
+        static HOVERED: RefCell<Option<String>> = const { RefCell::new(None) };
+        static HIDDEN: RefCell<Option<String>> = const { RefCell::new(None) };
+    }
+
+    /// Says that the element with this id is not displayed.
+    pub fn set_hidden(id: &str) {
+        HIDDEN.set(Some(id.to_owned()));
+    }
+
+    pub(super) fn shown(id: &str) -> bool {
+        HIDDEN.with_borrow(|h| h.as_deref() != Some(id))
+    }
+
+    pub fn set_focused(id: &str) {
+        FOCUSED.set(Some(id.to_owned()));
+    }
+
+    pub(super) fn focused() -> Option<String> {
+        FOCUSED.with_borrow(Clone::clone)
+    }
+
+    pub fn set_hovered(selector: Option<&str>) {
+        HOVERED.set(selector.map(str::to_owned));
+    }
+
+    pub(super) fn hovered(selector: &str) -> bool {
+        HOVERED.with_borrow(|h| h.as_deref() == Some(selector))
+    }
+}
+
+/// Runs `task` once, `ms` milliseconds from now.
+pub fn after(ms: u32, task: impl FnOnce() + 'static) {
+    #[cfg(target_arch = "wasm32")]
+    if let Some(window) = web_sys::window() {
+        use wasm_bindgen::JsCast;
+        let run = wasm_bindgen::closure::Closure::once_into_js(task);
+        let _ = window.set_timeout_with_callback_and_timeout_and_arguments_0(
+            run.unchecked_ref(),
+            i32::try_from(ms).unwrap_or(i32::MAX),
+        );
+    }
+    #[cfg(test)]
+    test_clock::add(ms, Box::new(task));
+    #[cfg(all(not(target_arch = "wasm32"), not(test)))]
+    let _ = (ms, task);
+}
+
+/// The timers of native tests, which move only when a test says so.
+#[cfg(test)]
+pub mod test_clock {
+    use std::cell::{Cell, RefCell};
+
+    type Timer = (u64, Box<dyn FnOnce()>);
+
+    thread_local! {
+        static NOW: Cell<u64> = const { Cell::new(0) };
+        static TIMERS: RefCell<Vec<Timer>> = const { RefCell::new(Vec::new()) };
+    }
+
+    pub(super) fn add(ms: u32, task: Box<dyn FnOnce()>) {
+        let due = NOW.get() + u64::from(ms);
+        TIMERS.with_borrow_mut(|timers| timers.push((due, task)));
+    }
+
+    /// Lets `ms` milliseconds pass and runs what comes due.
+    pub fn advance(ms: u64) {
+        let end = NOW.get() + ms;
+        // In the order they come due, so a timer that sets the next one works.
+        loop {
+            let next = TIMERS.with_borrow_mut(|timers| {
+                let (at, _) = timers
+                    .iter()
+                    .enumerate()
+                    .filter(|(_, (due, _))| *due <= end)
+                    .min_by_key(|(at, (due, _))| (*due, *at))?;
+                Some(timers.remove(at))
+            });
+            let Some((due, task)) = next else { break };
+            NOW.set(due);
+            task();
+        }
+        NOW.set(end);
+    }
+}
+
 /// Runs `task` once a minute for as long as the page is open.
 pub fn every_minute(task: fn()) {
     #[cfg(target_arch = "wasm32")]
@@ -669,6 +929,15 @@ pub fn is_phone() -> bool {
 
 /// The id of the element that has the focus, if it has one.
 pub fn focused_id() -> Option<String> {
+    #[cfg(test)]
+    let focused = test_dom::focused;
+    #[cfg(not(test))]
+    let focused = page_focused_id;
+    focused()
+}
+
+#[cfg(not(test))]
+fn page_focused_id() -> Option<String> {
     #[cfg(target_arch = "wasm32")]
     {
         web_sys::window()

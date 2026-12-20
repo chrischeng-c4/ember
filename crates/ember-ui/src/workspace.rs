@@ -32,7 +32,7 @@ use agents::{load_agents, reset_agents};
 use auth::render_auth_gate;
 use confirm::reset_confirm;
 use memories::{load_memories, reset_memories};
-use shell::{render_authenticated_layout, render_banners, render_header, render_loading};
+use shell::{render_authenticated_layout, render_banner_place, render_header, render_loading};
 use state::{Access, WorkspaceState};
 use tasks::{load_tasks, reset_tasks};
 use threads::{load_messages, load_threads};
@@ -50,9 +50,7 @@ pub fn workspace_view(app_name: String) -> View {
             bootstrap_workspace(state);
         })
         .child(render_header(app_name, state))
-        .child(reactive_slot("div", "ember-banners", move || {
-            render_banners(state)
-        }))
+        .child(render_banner_place(state))
         .child(reactive_slot("div", "ember-body", move || {
             if !state.auth_ready.0.get() {
                 return render_loading();
@@ -71,6 +69,8 @@ pub fn workspace_view(app_name: String) -> View {
 
 fn bootstrap_workspace(state: WorkspaceState) {
     bridge::every_minute(time::refresh_times);
+    bridge::on_resize(threads::fit_mentions);
+    bridge::on_visibility(move |hidden| state.hold_notice(state::Hold::PageHidden, hidden));
 
     // Deep links from push notification clicks (`/?thread=...&task=...`).
     if let Some(task_id) = bridge::query_param("task")
@@ -155,7 +155,7 @@ fn adopt_user(state: WorkspaceState, user: bridge::AuthUser) {
     if other {
         forget_user(state);
         state.clear_error();
-        state.notice_banner.1.set(None);
+        state.clear_notice();
     }
     state.account.1.set(Some(user.uid.clone()));
     state.auth_user.1.set(Some(user));
@@ -316,6 +316,32 @@ mod tests {
             assert!(state.notice_banner.0.get_untracked().is_none());
             assert_ne!(state.session.0.get_untracked(), before);
         }
+    }
+
+    #[test]
+    fn a_timer_of_the_last_account_does_not_close_the_new_ones_message() {
+        use crate::bridge::test_clock::advance;
+        let user = |uid: &str| bridge::AuthUser {
+            uid: uid.into(),
+            email: String::new(),
+            display_name: String::new(),
+            is_demo: false,
+            token_sign_in: None,
+        };
+        let state = WorkspaceState::new();
+        apply_auth_user(state, Some(user("a")));
+        state.set_notice("about a");
+        advance(5_000);
+        apply_auth_user(state, None);
+        apply_auth_user(state, Some(user("b")));
+        state.set_notice("about b");
+        advance(5_999);
+        assert_eq!(
+            state.notice_banner.0.get_untracked().as_deref(),
+            Some("about b")
+        );
+        advance(1);
+        assert!(state.notice_banner.0.get_untracked().is_none());
     }
 
     #[test]

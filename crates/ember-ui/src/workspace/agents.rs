@@ -136,7 +136,7 @@ pub(super) fn show_key(state: WorkspaceState, ticket: Ticket, agent: &AgentProfi
     if ticket.visit != state.agent_visit.0.get_untracked()
         || state.active_tab.0.get_untracked() != Tab::Agents
     {
-        state.set_notice(format!(
+        state.set_lasting_notice(format!(
             "A new API key for {} was not shown because you left the Agents screen. \
              Rotate the key to get another one.",
             agent.name
@@ -695,6 +695,8 @@ mod tests {
         let notice = state.notice_banner.0.get_untracked().unwrap_or_default();
         assert!(notice.contains("Rotate"), "{notice}");
         assert!(!notice.contains("emb_secret_value"), "{notice}");
+        crate::bridge::test_clock::advance(60_000);
+        assert!(state.notice_banner.0.get_untracked().is_some());
     }
 
     #[test]

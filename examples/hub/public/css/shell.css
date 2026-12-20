@@ -124,8 +124,18 @@
   gap: 8px;
 }
 
-.ember-banners:not(:empty) {
+.ember-banners:has(.sm-banner) {
   padding: 12px 20px 0;
+}
+
+/* An empty place takes no gap, and stays on the page for screen readers. */
+.ember-banners > :empty {
+  position: absolute;
+}
+
+/* The place inside the conversation is for phones. */
+.ember-banners-inline {
+  display: none;
 }
 
 .ember-banners .sm-button--text {
@@ -260,19 +270,57 @@
     height: 48px;
   }
 
-  /* Messages sit above the navigation bar, like a snackbar. */
-  .ember-banners:not(:empty) {
-    position: fixed;
-    left: 12px;
-    right: 12px;
-    bottom: calc(92px + env(safe-area-inset-bottom));
-    z-index: 50;
-    padding: 0;
+  /* The workspace fills the window and only its content scrolls, so that
+     messages take room of their own above the navigation bar. */
+  .ember-shell:has(.ember-workspace) {
+    height: 100dvh;
+    padding-bottom: calc(80px + env(safe-area-inset-bottom));
+  }
+
+  .ember-shell:has(.ember-workspace) > .ember-header {
+    flex: none;
+  }
+
+  .ember-shell:has(.ember-workspace) > .ember-body {
+    /* Holds the hidden texts that are placed absolutely. */
+    position: relative;
+    min-height: 0;
+    overflow-y: auto;
+  }
+
+  .ember-shell:has(.ember-workspace) > .ember-banners {
+    order: 1;
+  }
+
+  .ember-banners:has(.sm-banner) {
+    flex: none;
+    max-height: min(200px, 25dvh);
+    padding: 8px 12px;
+    overflow-y: auto;
+  }
+
+  .ember-banners > * {
+    flex: none;
+  }
+
+  /* In a conversation they sit above the composer instead. */
+  .ember-shell:has(.ember-conversation-open .ember-banners-inline) > .ember-banners {
+    display: none;
+  }
+
+  .ember-conversation-open .ember-banners-inline {
+    display: flex;
+  }
+
+  /* They give way, and scroll, before the composer under them does. */
+  .ember-conversation-open .ember-banners-inline:has(.sm-banner) {
+    flex: 0 100 auto;
+    min-height: 56px;
   }
 
   .ember-workspace {
     grid-template-columns: minmax(0, 1fr);
-    padding-bottom: calc(80px + env(safe-area-inset-bottom));
+    min-height: 100%;
   }
 
   .ember-nav {

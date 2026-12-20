@@ -26,7 +26,9 @@ wasm-bindgen.workspace = true
 wasm-bindgen-futures.workspace = true
 web-sys = { workspace = true, features = [
     "Blob",
+    "CssStyleDeclaration",
     "Document",
+    "DomRect",
     "Element",
     "Event",
     "EventTarget",
@@ -37,6 +39,7 @@ web-sys = { workspace = true, features = [
     "HtmlInputElement",
     "HtmlSelectElement",
     "HtmlTextAreaElement",
+    "MediaQueryList",
     "KeyboardEvent",
     "Location",
     "MouseEvent",
