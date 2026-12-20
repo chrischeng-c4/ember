@@ -203,7 +203,7 @@ A workspace without a project registers no agent and takes no task.
 
 - The switcher is in the header of every screen. It lists **All projects**, then the active projects by name, then **New project** and **Manage projects**.
 - It filters all four screens. The browser remembers the last choice for each account. Without one, or when that project is archived or does not exist any more, it is All projects.
-- A project shows the number of threads that are unread for this person plus tasks that wait for approval. The badges at Threads and Tasks count the chosen project. A dot on the switcher says that another project needs attention.
+- A project shows the number of threads that are unread for this person plus tasks that wait for approval or have stopped (`needs_human`, or an expired lease that the page knows of). The badges at Threads and Tasks count the chosen project. (Counting stopped tasks is a default set on 2026-12-20, [connector protocol](agent-connector-protocol.md) section 20.3.) A dot on the switcher says that another project needs attention.
 - With more than 8 projects, the list has a field that filters it by name or slug.
 
 **The browser keeps loading all threads, tasks, agents and memories, as today, and filters them.** Every project's count needs this data anyway, switching is immediate, and there is no extra subscription. The API also filters with `?project_id=`. When the lists become too large, the UI uses that and the counts move to the server. That is later work.
@@ -485,7 +485,7 @@ Rules for this:
 
 **No task can slip through.** Every transaction that leaves a task in `queued`, `running` or `waiting_approval` (and `needs_human` later) reads the project in the same transaction and refuses if it is archived. These are: create, also by `dispatch_task`; claim; checkpoint; ask for approval; approve; and later renew, release, retry, handoff and tasks from mentions. If it was first, the archive waits for it or comes after it, and the search finds the task. If the archive was first, it is refused. So an approval cannot move a task from "waiting" to "queued" between two searches and leave it there for the next unarchive.
 
-**Running work is lost, and the confirmation says so.** The result that an agent has not sent yet cannot be saved. The dialog shows the number of open tasks and the sentence "Running work stops. Results that were not sent yet are not saved." A task cancelled this way stores `cancel_reason: "project_archived"`, and its card shows "Cancelled because the project was archived".
+**Running work is lost, and the confirmation says so.** The result that an agent has not sent yet cannot be saved. The dialog shows the number of open tasks and the sentence "Running work stops. Results that were not sent yet are not saved." A task cancelled this way stores `cancel_reason: "project_archived"`, and its card shows "Cancelled because the project was archived". A task that was running is also marked `cancelled_while_running`, and its card says that the work may have continued ([connector protocol](agent-connector-protocol.md) section 7.11, confirmed by the repository owner on 2026-12-20).
 
 **The agent always gets `409 PROJECT_ARCHIVED`**, also when its task is cancelled already, its lease has ended or the step limit is reached. The project check comes before those (section 4.1). So the agent does not take it for a lost lease and try again. Complete and fail therefore also read the project in their transaction.
 
@@ -499,7 +499,7 @@ Rules for this:
 | People approve | `409 PROJECT_ARCHIVED`, because the task would become open again |
 | Agent `GET /agent/me`, own and shared memories, files | Yes |
 | Agent poll | Empty, with `project.status: "archived"`. The client asks once every 15 minutes, so that an unarchive reaches it soon. A client that polls less often for another reason keeps that. |
-| Any other agent write, also on a running or cancelled task | `409 PROJECT_ARCHIVED`. The client stops the work. |
+| Any other agent write, also on a running or cancelled task | `409 PROJECT_ARCHIVED`. The client stops the work, as in [connector protocol](agent-connector-protocol.md) section 7.4. |
 | A new agent, a resume from dormant, or a repeated registration of a dormant agent | `409 PROJECT_ARCHIVED` |
 | Agent keys | Stay valid. They work again after unarchive. |
 | Notifications | None |
