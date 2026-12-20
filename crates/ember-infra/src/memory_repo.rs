@@ -107,6 +107,26 @@ pub struct InMemoryRepository {
 struct Hooks {
     pauses: HashMap<&'static str, Gate>,
     uncancellable: HashSet<String>,
+    refuse_first: Option<Refusals>,
+    cancel_takes: Option<std::time::Duration>,
+}
+
+/// The task that [`InMemoryRepository::refuse_first_cancel`] refuses.
+#[derive(Clone, Default)]
+pub struct Refusals(Arc<std::sync::Mutex<(Option<String>, usize)>>);
+
+impl Refusals {
+    /// How often an archive tried to cancel it.
+    pub fn attempts(&self) -> usize {
+        self.0.lock().expect("refusals").1
+    }
+
+    fn refuses(&self, task_id: &str) -> bool {
+        let mut held = self.0.lock().expect("refusals");
+        let refused = held.0.get_or_insert_with(|| task_id.to_owned()) == task_id;
+        held.1 += usize::from(refused);
+        refused
+    }
 }
 
 /// One pause of the store. See [`InMemoryRepository::pause_at`].
@@ -143,6 +163,19 @@ impl InMemoryRepository {
     pub async fn refuse_to_cancel(&self, task_id: &str) {
         let mut hooks = self.hooks.lock().await;
         hooks.uncancellable.insert(task_id.to_owned());
+    }
+
+    /// For tests: the first task that an archive tries to cancel can never be
+    /// cancelled.
+    pub async fn refuse_first_cancel(&self) -> Refusals {
+        let refusals = Refusals::default();
+        self.hooks.lock().await.refuse_first = Some(refusals.clone());
+        refusals
+    }
+
+    /// For tests: each cancel of an archive takes this long.
+    pub async fn cancel_takes(&self, time: std::time::Duration) {
+        self.hooks.lock().await.cancel_takes = Some(time);
     }
 
     async fn pause(&self, point: &'static str) {
@@ -242,7 +275,19 @@ impl ProjectAdmin for InMemoryRepository {
         archive_seq: u64,
         now: DateTime<Utc>,
     ) -> Result<bool, DomainError> {
-        if self.hooks.lock().await.uncancellable.contains(task_id) {
+        let (refused, takes) = {
+            let hooks = self.hooks.lock().await;
+            let refused = hooks.uncancellable.contains(task_id)
+                || hooks
+                    .refuse_first
+                    .as_ref()
+                    .is_some_and(|first| first.refuses(task_id));
+            (refused, hooks.cancel_takes)
+        };
+        if let Some(takes) = takes {
+            tokio::time::sleep(takes).await;
+        }
+        if refused {
             return Err(DomainError::Busy("this task cannot be cancelled".into()));
         }
         let mut state = self.state.write().await;

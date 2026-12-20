@@ -642,19 +642,41 @@ async fn a_request_with_a_number_never_starts_an_archive() {
     assert_eq!(project["status"], "active");
 }
 
+/// The first task that the cleanup tries fails every time. The request leaves
+/// it out after that, and cancels all the others.
 #[tokio::test]
 async fn one_task_that_cannot_be_cancelled_does_not_block_the_others() {
-    let (hub, _, _, tasks) = atlas(60).await;
-    hub.repo.refuse_to_cancel(&tasks[0]).await;
-    let first = hub.archive(ATLAS, Value::Null).await.1;
-    assert_eq!(first["cancelled_tasks"], 50);
-    let second = hub.archive(ATLAS, json!({"archive_seq": 1})).await.1;
+    let (hub, _, _, tasks) = atlas(20).await;
+    let refusals = hub.repo.refuse_first_cancel().await;
+    for request in [Value::Null, json!({"archive_seq": 1})] {
+        let before = refusals.attempts();
+        let got = hub.archive(ATLAS, request).await.1;
+        assert_eq!(got["remaining_tasks"], 1);
+        assert_eq!(got["cleanup_pending"], true);
+        assert_eq!(refusals.attempts(), before + 1, "once in one request");
+    }
+    let mut left = 0;
+    for task in &tasks {
+        left += usize::from(hub.task_of(task).await["status"] == "queued");
+    }
+    assert_eq!(left, 1);
+}
+
+/// The clock of the test is paused: a cancel that takes 4 seconds takes no
+/// time to run.
+#[tokio::test]
+async fn an_archive_request_stops_after_ten_seconds() {
+    let (hub, _, _, _) = atlas(5).await;
+    tokio::time::pause();
+    hub.repo
+        .cancel_takes(std::time::Duration::from_secs(4))
+        .await;
+    let got = hub.archive(ATLAS, Value::Null).await.1;
     assert_eq!(
-        (&second["cancelled_tasks"], &second["remaining_tasks"]),
-        (&json!(9), &json!(1))
+        (&got["cancelled_tasks"], &got["remaining_tasks"]),
+        (&json!(3), &json!(2))
     );
-    assert_eq!(second["cleanup_pending"], true);
-    assert_eq!(hub.task_of(&tasks[0]).await["status"], "queued");
+    assert_eq!(got["cleanup_pending"], true);
 }
 
 #[tokio::test]
@@ -973,5 +995,36 @@ async fn a_title_names_the_project_when_there_are_several() {
     assert_eq!(
         ask("default").await.title,
         "General · Approval needed: Deploy"
+    );
+}
+
+#[tokio::test]
+async fn an_agent_is_created_in_the_named_project() {
+    let hub = hub().await;
+    let create = async |body: Value| hub.post("/api/v1/agents", body).await;
+    let (status, one) = create(json!({"name": "one"})).await;
+    assert_eq!(
+        (status, &one["agent"]["project_id"]),
+        (201, &json!("default"))
+    );
+
+    hub.project(ATLAS, "Atlas").await;
+    let before = hub.get("/api/v1/agents").await.1;
+    assert_eq!(
+        code(create(json!({"name": "two"})).await),
+        is(409, "PROJECT_NOT_CHOSEN")
+    );
+    assert_eq!(
+        code(create(json!({"name": "two", "project_id": "nowhere"})).await),
+        is(404, "NOT_FOUND")
+    );
+    assert_eq!(hub.get("/api/v1/agents").await.1, before);
+    let (status, two) = create(json!({"name": "two", "project_id": ATLAS})).await;
+    assert_eq!((status, &two["agent"]["project_id"]), (201, &json!(ATLAS)));
+
+    hub.archive(ATLAS, Value::Null).await;
+    assert_eq!(
+        code(create(json!({"name": "three", "project_id": ATLAS})).await),
+        is(409, "PROJECT_ARCHIVED")
     );
 }

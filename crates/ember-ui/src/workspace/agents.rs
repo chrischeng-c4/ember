@@ -361,6 +361,7 @@ fn begin_create(state: WorkspaceState) -> Option<(CreateAgentRequest, Ticket)> {
     state.agent_errors.1.set(AgentErrors::default());
     state.agent_creating.1.set(true);
     let request = CreateAgentRequest {
+        project_id: None,
         name,
         description: state.new_agent_desc.0.get_untracked().trim().to_owned(),
         capabilities: parse_csv_list(&state.new_agent_caps.0.get_untracked()),

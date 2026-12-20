@@ -1,5 +1,10 @@
 //! Each transaction that leaves a task open against an archive, in both orders
 //! (`docs/design/projects.md`, section 9).
+//!
+//! Every scenario runs in memory and, ignored by default, on the Firestore
+//! emulator: `cargo test -p ember-infra --test project_archive -- --ignored`.
+
+use std::sync::Arc;
 
 use chrono::Utc;
 use ember_domain::{
@@ -7,7 +12,7 @@ use ember_domain::{
     CompleteTaskRequest, DecideApprovalRequest, DomainError, FailTaskRequest, NewProject,
     OPEN_TASK_STATUSES, Task, TaskStatus,
 };
-use ember_infra::{InMemoryRepository, ProjectAdmin, ProjectStore, Repository};
+use ember_infra::{FirestoreRepository, InMemoryRepository, Repository};
 use serde_json::json;
 use uuid::Uuid;
 
@@ -24,8 +29,26 @@ enum Op {
     Fail,
 }
 
-async fn store() -> InMemoryRepository {
-    let repo = InMemoryRepository::new();
+type Store = Arc<dyn Repository>;
+
+async fn memory() -> Store {
+    Arc::new(InMemoryRepository::new())
+}
+
+/// A database of its own for each store.
+async fn firestore() -> Store {
+    let host = std::env::var("FIRESTORE_EMULATOR_HOST").expect("FIRESTORE_EMULATOR_HOST");
+    let database = std::env::var("E2E_DATABASE").unwrap_or("(default)".into());
+    let project = format!("demo-pa-{}", &Uuid::new_v4().simple().to_string()[..12]);
+    Arc::new(
+        FirestoreRepository::connect(project, &database, Some(&host))
+            .await
+            .expect("connect"),
+    )
+}
+
+/// General after a backfill, the project Atlas and one agent in it.
+async fn seeded(repo: Store) -> Store {
     let now = Utc::now();
     repo.ensure_default_project(now).await.unwrap();
     repo.ensure_project_counter().await.unwrap();
@@ -38,20 +61,25 @@ async fn store() -> InMemoryRepository {
     })
     .await
     .unwrap();
+    register(&*repo, "a", PROJECT).await.unwrap();
+    repo
+}
+
+async fn register(repo: &dyn Repository, id: &str, project: &str) -> Result<(), DomainError> {
+    let now = Utc::now();
     let agent: AgentProfile = serde_json::from_value(json!({
-        "id": "a", "project_id": PROJECT, "name": "a", "slug": "a", "status": "active",
+        "id": id, "project_id": project, "name": id, "slug": id, "status": "active",
         "key_prefix": "p", "created_at": now, "updated_at": now,
     }))
     .unwrap();
     let secret = AgentSecret {
-        agent_id: "a".into(),
-        key_hash: "h".into(),
+        agent_id: id.into(),
+        key_hash: format!("hash-{id}"),
         key_prefix: "p".into(),
         created_at: now,
         revoked_at: None,
     };
-    repo.create_agent(agent, secret).await.unwrap();
-    repo
+    repo.create_agent(agent, secret).await.map(drop)
 }
 
 fn scope() -> AgentScope<'static> {
@@ -80,7 +108,7 @@ fn ask() -> AskApprovalRequest {
 }
 
 /// A task in the state that `op` starts from.
-async fn prepared(repo: &InMemoryRepository, op: Op) -> Task {
+async fn prepared(repo: &dyn Repository, op: Op) -> Task {
     let task = new_task();
     if op == Op::Create {
         return task;
@@ -101,7 +129,7 @@ async fn prepared(repo: &InMemoryRepository, op: Op) -> Task {
         .unwrap()
 }
 
-async fn run(repo: &InMemoryRepository, op: Op, task: &Task) -> Result<Task, DomainError> {
+async fn run(repo: &dyn Repository, op: Op, task: &Task) -> Result<Task, DomainError> {
     let now = Utc::now();
     let id = task.id.as_str();
     match op {
@@ -135,7 +163,7 @@ async fn run(repo: &InMemoryRepository, op: Op, task: &Task) -> Result<Task, Dom
     }
 }
 
-async fn sweep(repo: &InMemoryRepository, seq: u64) {
+async fn sweep(repo: &dyn Repository, seq: u64) {
     for id in repo.open_task_ids_in(PROJECT).await.unwrap() {
         repo.cancel_task_for_archive(&id, PROJECT, seq, Utc::now())
             .await
@@ -144,7 +172,7 @@ async fn sweep(repo: &InMemoryRepository, seq: u64) {
     repo.finish_archive(PROJECT, seq, Utc::now()).await.unwrap();
 }
 
-async fn open(repo: &InMemoryRepository) -> usize {
+async fn open(repo: &dyn Repository) -> usize {
     let tasks = repo.list_tasks(None, None).await.unwrap();
     tasks
         .iter()
@@ -162,11 +190,10 @@ const OPS: [Op; 7] = [
     Op::Fail,
 ];
 
-#[tokio::test]
-async fn an_archive_that_was_first_refuses_every_write_of_a_task() {
+async fn an_archive_that_was_first_refuses_every_write_of_a_task(new: impl AsyncFn() -> Store) {
     for op in OPS {
-        let repo = store().await;
-        let task = prepared(&repo, op).await;
+        let repo = seeded(new().await).await;
+        let task = prepared(&*repo, op).await;
         repo.archive_project(PROJECT, None, "u", Utc::now())
             .await
             .unwrap();
@@ -175,33 +202,32 @@ async fn an_archive_that_was_first_refuses_every_write_of_a_task() {
             let before = repo.list_tasks(None, None).await.unwrap();
             assert!(
                 matches!(
-                    run(&repo, op, &task).await,
+                    run(&*repo, op, &task).await,
                     Err(DomainError::ProjectArchived(_))
                 ),
                 "{op:?} swept={swept}"
             );
             assert_eq!(repo.list_tasks(None, None).await.unwrap(), before, "{op:?}");
             if !swept {
-                sweep(&repo, 1).await;
+                sweep(&*repo, 1).await;
             }
         }
         repo.unarchive_project(PROJECT, Utc::now()).await.unwrap();
-        assert_eq!(open(&repo).await, 0, "{op:?}");
+        assert_eq!(open(&*repo).await, 0, "{op:?}");
     }
 }
 
-#[tokio::test]
-async fn an_archive_that_comes_second_cancels_what_was_left_open() {
+async fn an_archive_that_comes_second_cancels_what_was_left_open(new: impl AsyncFn() -> Store) {
     for op in OPS {
-        let repo = store().await;
-        let task = prepared(&repo, op).await;
-        let after = run(&repo, op, &task).await.unwrap();
+        let repo = seeded(new().await).await;
+        let task = prepared(&*repo, op).await;
+        let after = run(&*repo, op, &task).await.unwrap();
         repo.archive_project(PROJECT, None, "u", Utc::now())
             .await
             .unwrap();
-        sweep(&repo, 1).await;
+        sweep(&*repo, 1).await;
         repo.unarchive_project(PROJECT, Utc::now()).await.unwrap();
-        assert_eq!(open(&repo).await, 0, "{op:?}");
+        assert_eq!(open(&*repo).await, 0, "{op:?}");
         let stored = repo.get_task(&after.id).await.unwrap();
         if matches!(op, Op::Complete | Op::Fail) {
             assert_eq!(stored, after, "{op:?}");
@@ -222,13 +248,12 @@ async fn an_archive_that_comes_second_cancels_what_was_left_open() {
 
 /// A archives and finds nothing, B unarchives, a task starts, C archives: the
 /// rest of A changes nothing.
-#[tokio::test]
-async fn an_old_archive_cannot_end_a_newer_one() {
-    let repo = store().await;
+async fn an_old_archive_cannot_end_a_newer_one(new: impl AsyncFn() -> Store) {
+    let repo = seeded(new().await).await;
     let now = Utc::now();
     let a = repo.archive_project(PROJECT, None, "a", now).await.unwrap();
     assert!(repo.open_task_ids_in(PROJECT).await.unwrap().is_empty());
-    sweep(&repo, a.archive_seq).await;
+    sweep(&*repo, a.archive_seq).await;
     repo.unarchive_project(PROJECT, now).await.unwrap();
     let task = repo.create_task(new_task()).await.unwrap();
 
@@ -265,9 +290,8 @@ async fn an_old_archive_cannot_end_a_newer_one() {
     assert_eq!(project.archive_seq, 2);
 }
 
-#[tokio::test]
-async fn the_counter_follows_archive_and_unarchive() {
-    let repo = store().await;
+async fn the_counter_follows_archive_and_unarchive(new: impl AsyncFn() -> Store) {
+    let repo = seeded(new().await).await;
     let now = Utc::now();
     let counter = async || {
         let c = repo.project_counter().await.unwrap().unwrap();
@@ -278,7 +302,7 @@ async fn the_counter_follows_archive_and_unarchive() {
         repo.archive_project(PROJECT, None, "u", now).await.unwrap();
         assert_eq!(counter().await, (1, 2));
     }
-    sweep(&repo, 1).await;
+    sweep(&*repo, 1).await;
     for _ in 0..2 {
         repo.unarchive_project(PROJECT, now).await.unwrap();
         assert_eq!(counter().await, (2, 2));
@@ -292,3 +316,146 @@ async fn the_counter_follows_archive_and_unarchive() {
         ))
     );
 }
+
+#[derive(Debug)]
+struct Both(Result<Task, DomainError>, Result<(), DomainError>);
+
+/// The write and the archive at the same time, without a given order.
+async fn an_archive_at_the_same_time_leaves_no_open_task(new: impl AsyncFn() -> Store) {
+    for op in OPS {
+        let repo = seeded(new().await).await;
+        let task = prepared(&*repo, op).await;
+        let got = async {
+            let (written, archived) = tokio::join!(
+                run(&*repo, op, &task),
+                repo.archive_project(PROJECT, None, "u", Utc::now()),
+            );
+            Both(written, archived.map(drop))
+        }
+        .await;
+        got.1.as_ref().expect("archive");
+        assert!(
+            matches!(
+                got.0,
+                Ok(_)
+                    | Err(DomainError::ProjectArchived(_)
+                        | DomainError::Conflict(_)
+                        | DomainError::Busy(_))
+            ),
+            "{op:?}: {got:?}"
+        );
+        sweep(&*repo, 1).await;
+        assert_eq!(open(&*repo).await, 0, "{op:?}");
+    }
+}
+
+async fn an_archived_project_takes_no_new_agent(new: impl AsyncFn() -> Store) {
+    let repo = seeded(new().await).await;
+    register(&*repo, "first", PROJECT).await.unwrap();
+    repo.archive_project(PROJECT, None, "u", Utc::now())
+        .await
+        .unwrap();
+    assert!(matches!(
+        register(&*repo, "late", PROJECT).await,
+        Err(DomainError::ProjectArchived(_))
+    ));
+    assert!(repo.get_agent("late").await.is_err());
+    repo.get_agent("first").await.unwrap();
+}
+
+async fn a_project_is_created_once_and_renamed(new: impl AsyncFn() -> Store) {
+    let repo = seeded(new().await).await;
+    let now = Utc::now();
+    let request = |id: &str, name: &str| NewProject {
+        id: id.into(),
+        name: name.into(),
+        created_by: "u".into(),
+        created_at: now,
+    };
+    let (second, third) = (
+        "0a000000-0000-4000-8000-000000000001",
+        "0a000000-0000-4000-8000-000000000002",
+    );
+    let (one, other) = tokio::join!(
+        repo.create_project_as(request(second, "Borealis")),
+        repo.create_project_as(request(third, "Borealis")),
+    );
+    let (one, other) = (one.unwrap(), other.unwrap());
+    assert!(one.1 && other.1);
+    assert_ne!(one.0.slug, other.0.slug);
+    let again = repo.create_project_as(request(second, "Borealis")).await;
+    assert_eq!(again.unwrap(), (one.0.clone(), false));
+    assert!(matches!(
+        repo.create_project_as(request(second, "Other")).await,
+        Err(DomainError::Conflict(_))
+    ));
+    let counter = repo.project_counter().await.unwrap().unwrap();
+    assert_eq!((counter.active, counter.total), (4, 4));
+
+    let renamed = repo.rename_project(second, "  Cetus  ", now).await.unwrap();
+    assert_eq!(
+        (renamed.name.as_str(), &renamed.slug),
+        ("Cetus", &one.0.slug)
+    );
+    let general = repo.rename_project("default", "Home", now).await.unwrap();
+    assert_eq!(
+        (general.name.as_str(), general.slug.as_str()),
+        ("Home", "general")
+    );
+    assert!(general.backfilled_at.is_some());
+    assert!(matches!(
+        repo.rename_project("missing", "x", now).await,
+        Err(DomainError::NotFound(_))
+    ));
+    assert_eq!(repo.list_projects().await.unwrap().len(), 4);
+}
+
+/// Unarchive waits for the cleanup, and clears what the archive wrote.
+async fn an_unarchive_waits_for_the_cleanup(new: impl AsyncFn() -> Store) {
+    let repo = seeded(new().await).await;
+    let now = Utc::now();
+    let archived = repo.archive_project(PROJECT, None, "u", now).await.unwrap();
+    assert_eq!(archived.archived_by.as_deref(), Some("u"));
+    assert!(matches!(
+        repo.unarchive_project(PROJECT, now).await,
+        Err(DomainError::ProjectCleanupPending(_))
+    ));
+    repo.finish_archive(PROJECT, 1, now).await.unwrap();
+    let back = repo.unarchive_project(PROJECT, now).await.unwrap();
+    let stored = repo.get_project(PROJECT).await.unwrap().unwrap();
+    assert_eq!(stored, back);
+    assert_eq!((stored.archived_at, stored.archived_by), (None, None));
+}
+
+macro_rules! on_both {
+    ($($name:ident),+ $(,)?) => {
+        mod in_memory {
+            $(
+                #[tokio::test]
+                async fn $name() {
+                    super::$name(super::memory).await;
+                }
+            )+
+        }
+        mod on_firestore {
+            $(
+                #[tokio::test]
+                #[ignore = "needs the Firestore emulator"]
+                async fn $name() {
+                    super::$name(super::firestore).await;
+                }
+            )+
+        }
+    };
+}
+
+on_both!(
+    an_archive_that_was_first_refuses_every_write_of_a_task,
+    an_archive_that_comes_second_cancels_what_was_left_open,
+    an_old_archive_cannot_end_a_newer_one,
+    the_counter_follows_archive_and_unarchive,
+    an_archive_at_the_same_time_leaves_no_open_task,
+    an_archived_project_takes_no_new_agent,
+    a_project_is_created_once_and_renamed,
+    an_unarchive_waits_for_the_cleanup,
+);

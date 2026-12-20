@@ -66,6 +66,9 @@ pub struct FirestoreRepository {
     db: FirestoreDb,
     /// See [`Self::thread_turn`].
     thread_turns: Arc<[Mutex<()>]>,
+    /// See [`Self::pause_at_project_check`].
+    #[cfg(test)]
+    held: Arc<std::sync::Mutex<Option<crate::memory_repo::Gate>>>,
 }
 
 /// How many threads of one server can be written at the same time, at most.
@@ -210,6 +213,8 @@ impl FirestoreRepository {
         Self {
             db,
             thread_turns: new_thread_turns(),
+            #[cfg(test)]
+            held: Arc::default(),
         }
     }
 
@@ -2256,6 +2261,7 @@ impl ProjectStore for FirestoreRepository {
 }
 
 mod agent_keys;
+mod projects;
 
 #[cfg(test)]
 #[path = "firestore_repo/run_write_tests.rs"]
