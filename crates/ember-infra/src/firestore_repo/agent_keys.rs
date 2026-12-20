@@ -400,7 +400,11 @@ impl FirestoreRepository {
             drop(turn);
             return Ok(self.judge(key_hash, &key).await);
         }
-        self.try_adopt_key(&secret.agent_id, key_hash, async {})
+        let between = async {
+            #[cfg(test)]
+            self.hold_if_asked().await;
+        };
+        self.try_adopt_key(&secret.agent_id, key_hash, between)
             .await
     }
 

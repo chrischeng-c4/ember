@@ -66,9 +66,12 @@ pub struct FirestoreRepository {
     db: FirestoreDb,
     /// See [`Self::thread_turn`].
     thread_turns: Arc<[Mutex<()>]>,
-    /// See [`Self::pause_at_project_check`].
+    /// See [`Self::pause_next`].
     #[cfg(test)]
     held: Arc<std::sync::Mutex<Option<crate::memory_repo::Gate>>>,
+    /// For tests: a request is about to wait for its turn.
+    #[cfg(test)]
+    queued: Arc<tokio::sync::Notify>,
 }
 
 /// How many threads of one server can be written at the same time, at most.
@@ -215,6 +218,8 @@ impl FirestoreRepository {
             thread_turns: new_thread_turns(),
             #[cfg(test)]
             held: Arc::default(),
+            #[cfg(test)]
+            queued: Arc::default(),
         }
     }
 
@@ -226,7 +231,27 @@ impl FirestoreRepository {
         let mut hasher = DefaultHasher::new();
         thread_id.hash(&mut hasher);
         let turn = hasher.finish() % self.thread_turns.len() as u64;
+        #[cfg(test)]
+        self.queued.notify_one();
         self.thread_turns[turn as usize].lock().await
+    }
+
+    /// For tests: the next transaction that gets to a point where it can be
+    /// held waits there: after it has read the status of a project, or, for the
+    /// first request of a key, before it writes.
+    #[cfg(test)]
+    fn pause_next(&self) -> crate::memory_repo::Gate {
+        let gate = crate::memory_repo::Gate::default();
+        *self.held.lock().expect("gate") = Some(gate.clone());
+        gate
+    }
+
+    #[cfg(test)]
+    async fn hold_if_asked(&self) {
+        let gate = self.held.lock().expect("gate").take();
+        if let Some(gate) = gate {
+            gate.hold().await;
+        }
     }
 
     /// Returns a reference to the underlying [`FirestoreDb`].
@@ -2042,12 +2067,7 @@ impl FirestoreRepository {
         }
         let project: Option<Project> = read_in(tx_db, COL_PROJECTS, id).await?;
         #[cfg(test)]
-        {
-            let gate = self.held.lock().expect("gate").take();
-            if let Some(gate) = gate {
-                gate.hold().await;
-            }
-        }
+        self.hold_if_asked().await;
         ensure_project_open(project.as_ref())
     }
 

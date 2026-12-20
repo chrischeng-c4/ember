@@ -81,7 +81,7 @@ async fn archive_during<T: Send + 'static>(
     repo: &FirestoreRepository,
     first: impl Future<Output = T> + Send + 'static,
 ) -> T {
-    let gate = repo.pause_at_project_check();
+    let gate = repo.pause_next();
     let first = tokio::spawn(first);
     tokio::time::timeout(Duration::from_secs(20), gate.reached())
         .await
