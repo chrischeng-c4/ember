@@ -5,7 +5,7 @@ Issue: [#43](https://github.com/chrischeng-c4/ember/issues/43), epic [#42](https
 
 In this document, **Current** means what the code does today. Everything else is the approved design, which is not built yet.
 *Connector protocol* means the draft in PR [#24](https://github.com/chrischeng-c4/ember/pull/24) (epic [#23](https://github.com/chrischeng-c4/ember/issues/23)). Both designs use the same agents and the same agent keys. Section 16 lists what that draft must change.
-*Projects* means `docs/design/projects.md`, the draft in PR [#50](https://github.com/chrischeng-c4/ember/pull/50) (epic [#48](https://github.com/chrischeng-c4/ember/issues/48)). It defines what a project is, its fields and its error codes. This document only says how registration uses it, in section 5.4.
+*Projects* means the approved design in [projects.md](projects.md) (epic [#48](https://github.com/chrischeng-c4/ember/issues/48)). It defines what a project is, its fields and its error codes. This document only says how registration uses it, in section 5.4.
 
 ## 1. Goals and non-goals
 
@@ -335,7 +335,7 @@ The slug of a registered agent always ends with a part of its agent id:
 - The server never refuses because of a slug.
 - **A slug is never given to another agent**, also after a revoke. An old `@coder-7b21` never points to someone else.
 - **Short names cannot be used up.** Only a human gets a slug without the id part, by creating an agent in the web UI. A stolen credential can therefore not take `coder` or `reviewer`. What it takes are names with an id part, at most 3,000, and nobody else needs those.
-- Agents that a human creates keep today's rule: the plain slug, or `409` if it is taken. `all`, `everyone`, `here`, `system` and `ember` are reserved.
+- Agents that a human creates keep today's rule: the plain slug, or `409` if it is taken. `all`, `everyone`, `here`, `system` and `ember` are reserved: a person who creates an agent with such a slug gets `400 INVALID_INPUT`, from P3 of projects.md on. Its section 6 also says what happens to an agent that already has one of these slugs. Registered agents are not affected, because their slug always has an id part.
 
 The price is a longer name, `@coder-7b21` in place of `@coder`. Most of them would need a suffix anyway, because sessions often have the same name.
 
@@ -380,7 +380,7 @@ Places and the limits of 5.1 are per machine, not per project. A slug is unique 
 | Registered, in project A | Without a project | None, as for another project |
 | Registered, but its record has no project | Anything | None. Every request except `/agent/me` and `/agent/retire` is refused with `403 PROJECT_NOT_ALLOWED`. |
 
-This also holds for a registered agent in the default project. projects.md reads a missing field as the default project until its last PR (P6), but only for people and hand-made agents. So the backfill (P2), which also covers files, must be complete, also in its second run right before P6, **and P6** must be done in production before enrollment is turned on.
+This also holds for a registered agent in the default project. projects.md reads a missing field as the default project until its last PR (P6), but only for people and hand-made agents. So the backfill (P2), which also covers files, must be complete, also in its second run right before P6. After that run, **`hub projects backfill --check` must succeed before P6 is deployed** (projects.md section 8.3). **P6** must be done in production before enrollment is turned on.
 
 ## 6. Places and idle agents
 
@@ -879,7 +879,7 @@ A new request with a `machine_id` that exists needs the credential of that machi
 
 | HTTP | Code | Meaning | Client action |
 |---|---|---|---|
-| 400 | `INVALID_INPUT` | Bad field | Do not retry |
+| 400 | `INVALID_INPUT` | Bad field, or a reserved word as the slug of an agent that a person creates (section 5.3) | Do not retry |
 | 401 | `UNAUTHORIZED` | Unknown or wrong credential or key, or a revoked agent | Stop |
 | 401 | `MACHINE_REVOKED`, `MACHINE_EXPIRED` | Section 4. Only for the correct credential. | `ember login` |
 | 401 | `CREDENTIAL_REPLACED` | Only for the correct previous credential, with the time. For every request, also a revoke. | Section 3.5. Warn the user. |
@@ -1119,7 +1119,7 @@ Each PR writes its tests first, works alone and can be deployed with the flag of
 | # | Scope | Depends on | Acceptance |
 |---|---|---|---|
 | E1 | `created_by`, `agent_keys` with the fallback for existing agents, **the present key replacement and revoke changed to section 5.2**, slug reservation and fallback slug, credential and code format, name cleaning (from P1), flag with `on`, `paused` and `off` | P1 | Two creations with the same slug or the same key hash at the same time: one wins. An existing agent still works, and its first request adds its `agent_keys` document. **The old key never works again**, in each of these cases: adding the document and a replacement at the same moment, in both orders; the same with a revoke; the last release before E1 replaces or revokes the key, then E1 runs again. 小幫手 gets `agent-` and 8 characters. Two first requests of an existing agent at the same moment both succeed. `backfill-keys` stops and runs again, sets the mark only at zero, and works after the last release replaced a key. No slug is longer than 40 characters. Every `emm_` credential is refused by every existing endpoint. |
-| E2 | Requests, lookup, decision with the allowed projects, status, renewal, `GET /machines`, `GET /machine`, `PATCH /machines/{id}` with `projects_version`, `machine_ids` in `POST /projects` (projects.md section 12.2), limits, events | E1, P4 | Each state and each code error. Each limit, also with two server instances. The server does not start with enrollment `on` and without the source address setting. **`paused`:** each row of the table in 13 for machines. A request from before the pause cannot be approved during it, and an approval from before can be finished. A false `X-Forwarded-For` changes nothing. Too few entries: no shared counter, a warning, and the hub limit still holds. A repeated request gives the same code. Two decisions at once: one wins. Each row of 3.5. The replaced credential gets `CREDENTIAL_REPLACED`, also for a revoke. A change of the projects: only the owner, at least one, no change of expiry, limit or credential, one event. Two changes with the same version: the second gets `PROJECTS_CHANGED` and writes nothing. A dialog that was open when a new project was added to the machine gets the same. |
+| E2 | Requests, lookup, decision with the allowed projects, status, renewal, `GET /machines`, `GET /machine`, `PATCH /machines/{id}` with `projects_version`, `machine_ids` in `POST /projects` (projects.md section 12.2), limits, events | E1, P4 | Each state and each code error. Each limit, also with two server instances. The server does not start with enrollment `on` and without the source address setting. **`paused`:** each row of the table in 13 for machines. A request from before the pause cannot be approved during it, and an approval from before can be finished. A false `X-Forwarded-For` changes nothing. Too few entries: no shared counter, a warning, and the hub limit still holds. A repeated request gives the same code. Two decisions at once: one wins. Each row of 3.5. The replaced credential gets `CREDENTIAL_REPLACED`, also for a revoke. A change of the projects: only the owner, at least one, no change of expiry, limit or credential, one event. Two changes with the same version: the second gets `PROJECTS_CHANGED` and writes nothing. A dialog that was open when a new project was added to the machine gets the same. A repeated `POST /projects` with another set of `machine_ids` gets `409 CONFLICT` and writes nothing: no project, no list and no `projects_version` changes (projects.md section 12.2). |
 | E3 | Registration with `project_id`, key replacement, places, limits of 5.1, machine and allowlist check in agent authentication, **permissions of 8.2 and the function of 8.3** with owner-only assignment and approval, `EMBER_HAND_MADE_AGENTS` | E2, P3 | Every row of the table in section 5 and of section 5.4. 60 registrations at once with limit 50 give exactly 50. The 101st new agent of a day and the 3,001st in total are refused. After the owner replaced a key, the machine cannot. **Replacing and revoking a registered agent through the present human endpoints creates no `agent_secrets`.** An owner outside the allowlist stops credential and agents. Each rule of 8.2 has a test that is refused, also an unassigned task, and a mention of a hand-made agent that a registered one writes. **No project:** an agent without one reads and writes nothing, and one with a project does not reach content without one, also when both have none. A repeated registration works after its project was removed from the machine. **Hand-made agents off:** each row of the first table about `off` in 8.3, each row of the start table in 14.4, also with `paused`, and the old permissions after `on`. **`paused`:** a new registration, a repeat, a key replacement and a dormant agent through registration are all refused and change nothing. A registered agent works, and a hand-made one stays refused with `off`. |
 | E4 | Revoke machine, retire, activity, dormant and resume, repair of the count, shorter agent list | E3, connector 1 | With 60 agents and a cleanup that fails after 10, all 60 keys are refused at once, and a second call completes. A place is given back only once. Each race of 6.3 in both orders. **An agent that only polls with `state=no_session` loses its place after 7 days, one with an open tab does not.** A dormant agent can only resume, retire and ask for `me`, also during `paused`. It gets no place in an archived project, neither by resume nor by registration. Right after `AGENT_LIMIT`, a revoke frees a place and the next registration gets it. A count that is too high and one that is too low are both corrected. An expired credential can revoke. |
 | E5 | `accepts_tasks` and dormant in the function of 8.3. `input_artifact_ids`. | E4 | Section 9.1 for direct assignment. A task for a revoked, dormant or not accepting agent is never written, also when both happen at once. `true` widens nothing. |
@@ -1140,7 +1140,7 @@ P1–P6 are the PRs of projects.md. There is no separate PR for projects here: t
 2. Connector 1
 3. P4 and E1
 4. E2, E3, E4, E5, and at the same time P5a, P5b
-5. Projects flag on, **after E1**, because only its slug reservation makes agent slugs unique (projects.md section 6), and after P5b. Then the second run of the backfill and **P6**
+5. Projects flag on, **after E1**, because only its slug reservation makes agent slugs unique (projects.md section 6), and after P5b. Then the second run of the backfill, `hub projects backfill --check`, and only if it succeeds **P6**
 6. E6a and connector 2, then connector 6a, E6b, E7, E8, E10
 7. **Enrollment flag on**
 8. Connector 3, 4, 5 and E9
@@ -1159,7 +1159,7 @@ The design is on the project's design canvas. The repository owner confirmed it 
 | Change the projects of a machine. Revoke a machine, with or without its agents. Replace the key of a registered agent. | Dialog |
 | Task of a closed agent, and agents that cannot be chosen | Threads and Tasks |
 
-The approval and renewal screens have the project selection, and the machine card has the action "Change projects". **Not on the canvas yet:** the project on the agent card and the project filter. They belong to the project screens of PR #50.
+The approval and renewal screens have the project selection, and the machine card has the action "Change projects". The project on the agent card and the project switcher belong to the project screens (projects.md section 5.6).
 
 Times are shown as in issue [#44](https://github.com/chrischeng-c4/ember/issues/44): in the time zone of the browser, `17:58` today, `Dec 16 22:30` in the same year, with the year otherwise. The full time is in the title and for assistive technology.
 
