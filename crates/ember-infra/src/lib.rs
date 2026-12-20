@@ -7,6 +7,7 @@ pub mod artifacts;
 pub mod auth;
 pub mod backfill;
 pub mod config;
+pub mod enrollment;
 pub mod firestore_repo;
 pub mod key_backfill;
 pub mod log_redact;
@@ -21,6 +22,7 @@ pub use artifacts::{
 };
 pub use auth::{AgentAuth, HumanAuth};
 pub use config::{EmberInfra, EmberRuntimeConfig};
+pub use enrollment::{Decided, EnrollmentStore, TimeSource};
 pub use firestore_repo::FirestoreRepository;
 pub use memory_repo::{Gate, InMemoryRepository, Refusals};
 pub use projects::{ContentKind, ProjectAdmin, ProjectStore};

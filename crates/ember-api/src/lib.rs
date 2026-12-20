@@ -1,6 +1,7 @@
 //! HTTP API routes, extractors, and handlers for Ember Hub.
 
 pub mod auth;
+mod enrollment;
 pub mod error;
 pub mod handlers_agent;
 pub mod handlers_human;

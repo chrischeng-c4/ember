@@ -327,6 +327,10 @@ pub struct Project {
     /// Only on the default project: a later run that could not finish.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub backfill_failed_at: Option<DateTime<Utc>>,
+    /// The machines that got the project when it was created, so that a
+    /// repeat of that request can be told from another one.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub created_machines: Vec<String>,
 }
 
 /// What a project is stored from. The repository gives it its slug.

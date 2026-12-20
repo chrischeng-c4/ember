@@ -69,6 +69,7 @@ fn record(id: String, name: String, slug: String, by: String, at: DateTime<Utc>)
         archive_seq: 0,
         backfilled_at: None,
         backfill_failed_at: None,
+        created_machines: Vec::new(),
     }
 }
 
@@ -109,7 +110,10 @@ pub(crate) fn project_limit() -> DomainError {
 
 /// What a creation with a used id gets: the stored project if it is a repeat.
 pub(crate) fn repeated_creation(stored: &Project, new: &Project) -> Result<Project, DomainError> {
-    if stored.name == new.name && stored.created_by == new.created_by {
+    if stored.name == new.name
+        && stored.created_by == new.created_by
+        && stored.created_machines == new.created_machines
+    {
         Ok(stored.clone())
     } else {
         Err(project_exists(&new.id))
@@ -167,7 +171,18 @@ pub(crate) fn accepted_with(
 pub trait ProjectAdmin: Send + Sync {
     /// Stores a new project with its slug and counts it. A repeat with the same
     /// id, name and creator gives the stored one and `false`.
-    async fn create_project_as(&self, new: NewProject) -> Result<(Project, bool), DomainError>;
+    async fn create_project_as(&self, new: NewProject) -> Result<(Project, bool), DomainError> {
+        self.create_project_with_machines(new, &[]).await
+    }
+
+    /// [`Self::create_project_as`], and adds the project to the lists of these
+    /// machines of the creator, all or nothing. A repeat changes no machine
+    /// and must name the same ones.
+    async fn create_project_with_machines(
+        &self,
+        new: NewProject,
+        machine_ids: &[String],
+    ) -> Result<(Project, bool), DomainError>;
 
     /// The stored projects. General is missing until its document exists.
     async fn list_projects(&self) -> Result<Vec<Project>, DomainError>;

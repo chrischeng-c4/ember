@@ -22,12 +22,14 @@ use std::collections::BTreeSet;
 
 use ember_domain::{DEFAULT_PROJECT_ID, NewProject, Project, ProjectCounter, may_take, run_of};
 
+use crate::enrollment::machine_set;
 use crate::projects::{
     ContentKind, ProjectAdmin, ProjectStore, accepted_with, archivable, backfill_required,
     count_projects, default_project, no_free_slug, prepare_project, project_exists, project_limit,
     project_not_found, repeated_creation, room_for_project,
 };
 mod agent_keys;
+mod enrollment;
 
 use crate::agent_keys::{active_key, key_in_use, key_version};
 use crate::repo::KeyAdoption;
@@ -58,6 +60,7 @@ struct StoreState {
     agent_keys: HashMap<String, AgentKey>,
     /// A new store has no agent that lacks a key document.
     agent_keys_incomplete: bool,
+    enrollment: enrollment::Records,
 }
 
 impl StoreState {
@@ -186,7 +189,10 @@ impl InMemoryRepository {
 
     /// For tests: what no request can do before E3 and E4, revoke a machine or
     /// give it places in use.
-    pub async fn alter_machine(&self, _machine_id: &str, _revoked: bool, _places_used: u32) {}
+    pub async fn alter_machine(&self, machine_id: &str, revoked: bool, places_used: u32) {
+        let mut state = self.state.write().await;
+        state.enrollment.alter(machine_id, revoked, places_used);
+    }
 
     async fn pause(&self, point: &'static str) {
         let gate = self.hooks.lock().await.pauses.remove(point);
@@ -198,8 +204,13 @@ impl InMemoryRepository {
 
 #[async_trait]
 impl ProjectAdmin for InMemoryRepository {
-    async fn create_project_as(&self, new: NewProject) -> Result<(Project, bool), DomainError> {
+    async fn create_project_with_machines(
+        &self,
+        new: NewProject,
+        machine_ids: &[String],
+    ) -> Result<(Project, bool), DomainError> {
         let (mut project, candidates) = prepare_project(new)?;
+        project.created_machines = machine_set(machine_ids);
         let mut state = self.state.write().await;
         if let Some(stored) = state.projects.get(&project.id) {
             return repeated_creation(stored, &project).map(|stored| (stored, false));
@@ -213,6 +224,9 @@ impl ProjectAdmin for InMemoryRepository {
             .find(|slug| !state.project_slugs.contains(slug))
             .ok_or_else(no_free_slug)?;
         project.slug.clone_from(&slug);
+        // Refused machines leave nothing written.
+        let machines = state.enrollment.with_project(&project)?;
+        state.enrollment.write_changed(machines);
         state.project_slugs.insert(slug);
         state.projects.insert(project.id.clone(), project.clone());
         state.project_counter = Some(counter);

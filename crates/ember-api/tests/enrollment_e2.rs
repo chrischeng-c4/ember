@@ -1013,9 +1013,9 @@ async fn a_renewal_replaces_credential_expiry_and_limit_of_the_same_machine() {
     assert_eq!(world.notifier.recorded().await.len(), 2);
 
     // The replaced credential can do nothing, and is told so.
+    // (Its request of 29 days ago is deleted, so its status is not found.)
     for reply in [
         hub.machine(&old.secret).await,
-        hub.status(&old.secret).await,
         hub.renew(&old.next(), &old).await,
     ] {
         let reply = reply.is(401, "CREDENTIAL_REPLACED");
@@ -1046,6 +1046,8 @@ async fn of_two_renewals_of_one_machine_only_one_is_approved() {
         .is(409, "MACHINE_EXISTS");
     hub.machine(&thief.secret).await.is(401, "UNAUTHORIZED");
     hub.machine(&real.secret).await.ok(200);
+    // The replaced one asks for the status of its own request of today.
+    hub.status(&old.secret).await.is(401, "CREDENTIAL_REPLACED");
 }
 
 #[tokio::test]
@@ -1083,7 +1085,7 @@ async fn a_renewal_is_too_late_after_30_days_and_refused_when_revoked() {
     let code = code_of(&hub.renew(&new, &machine).await.ok(201));
     let other = code_of(&hub.renew(&machine.next(), &machine).await.ok(201));
     hub.decide(ALEX, renewal(&code, &[ATLAS], 1)).await.ok(200);
-    let renewed = new;
+    hub.machine(&new.secret).await.ok(200);
 
     let stale = hub.connected(ALEX, &[ATLAS]).await;
     world.clock.pass(Duration::days(60) - Duration::minutes(5));
@@ -1097,6 +1099,7 @@ async fn a_renewal_is_too_late_after_30_days_and_refused_when_revoked() {
         .is(409, "RENEWAL_TOO_LATE");
     drop(other);
 
+    let renewed = hub.connected(ALEX, &[ATLAS]).await;
     let code = code_of(&hub.renew(&renewed.next(), &renewed).await.ok(201));
     world.repo.alter_machine(&renewed.id, true, 0).await;
     hub.decide(ALEX, renewal(&code, &[ATLAS], 1))

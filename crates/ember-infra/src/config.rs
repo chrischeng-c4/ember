@@ -23,6 +23,9 @@ const DEFAULT_PORT: u16 = 8080;
 #[derive(Debug, Default, Deserialize)]
 struct FileConfigOverlay {
     enrollment: Option<String>,
+    /// A number or `"off"`.
+    #[serde(default)]
+    client_ip_from_right: Option<serde_json::Value>,
     #[serde(default)]
     project_id: Option<String>,
     #[serde(default)]
@@ -140,6 +143,21 @@ fn format_emulator_url(host: &str) -> String {
     }
 }
 
+/// With enrollment `on`, the server does not start until somebody decided
+/// where the address of a caller is, so that it never guesses.
+fn check_client_ip(
+    flag: Enrollment,
+    setting: Option<ClientIpFromRight>,
+) -> Result<(), DomainError> {
+    if flag == Enrollment::On && setting.is_none() {
+        return Err(DomainError::InvalidInput(
+            "EMBER_ENROLLMENT is `on`: set EMBER_CLIENT_IP_FROM_RIGHT to a position or to `off`"
+                .into(),
+        ));
+    }
+    Ok(())
+}
+
 /// With enrollment `on`, the server does not start while an existing agent may
 /// have no key document.
 async fn check_agent_keys(flag: Enrollment, repo: &dyn Repository) -> Result<(), DomainError> {
@@ -253,6 +271,16 @@ impl EmberRuntimeConfig {
             .transpose()?
             .unwrap_or_default();
 
+        let client_ip_from_right = env_non_empty("EMBER_CLIENT_IP_FROM_RIGHT")
+            .or_else(|| {
+                overlay.client_ip_from_right.map(|value| match value {
+                    serde_json::Value::String(text) => text,
+                    other => other.to_string(),
+                })
+            })
+            .map(|text| text.parse::<ClientIpFromRight>())
+            .transpose()?;
+
         let explicit_in_memory = env_non_empty("EMBER_IN_MEMORY")
             .is_some_and(|v| matches!(v.to_ascii_lowercase().as_str(), "1" | "true" | "yes"));
         let explicit_firestore = env_non_empty("EMBER_USE_FIRESTORE")
@@ -289,7 +317,7 @@ impl EmberRuntimeConfig {
             use_in_memory_repo,
             projects_enabled,
             enrollment,
-            client_ip_from_right: None,
+            client_ip_from_right,
         })
     }
 
@@ -369,6 +397,7 @@ impl EmberRuntimeConfig {
             )
         };
 
+        check_client_ip(self.enrollment, self.client_ip_from_right)?;
         check_agent_keys(self.enrollment, repo.as_ref()).await?;
 
         let artifacts: Arc<dyn ArtifactStore> = match &self.artifact_bucket {
@@ -783,5 +812,61 @@ mod enrollment_tests {
             .await
             .unwrap();
         check_agent_keys(Enrollment::On, &repo).await.unwrap();
+    }
+
+    #[test]
+    fn the_position_of_the_caller_is_a_number_or_off() {
+        let read = |value: &str| {
+            EmberRuntimeConfig::from_vars(|key| {
+                (key == "EMBER_CLIENT_IP_FROM_RIGHT").then(|| value.to_owned())
+            })
+            .map(|config| config.client_ip_from_right)
+        };
+        assert_eq!(read("off").unwrap(), Some(ClientIpFromRight::Off));
+        assert_eq!(read("2").unwrap(), Some(ClientIpFromRight::Position(2)));
+        assert_eq!(read("").unwrap(), None);
+        for value in ["0", "-1", "OFF", "1.5", "first"] {
+            let error = read(value).unwrap_err().to_string();
+            assert!(error.contains("EMBER_CLIENT_IP_FROM_RIGHT"), "{error}");
+        }
+        let path = std::env::temp_dir().join(format!("ember-ip-{}.json", std::process::id()));
+        for json in [
+            r#"{"client_ip_from_right":3}"#,
+            r#"{"client_ip_from_right":"3"}"#,
+        ] {
+            std::fs::write(&path, json).unwrap();
+            let config = EmberRuntimeConfig::from_vars(|key| {
+                (key == "EMBER_CONFIG_PATH").then(|| path.display().to_string())
+            })
+            .unwrap();
+            assert_eq!(
+                config.client_ip_from_right,
+                Some(ClientIpFromRight::Position(3))
+            );
+        }
+        std::fs::remove_file(&path).unwrap();
+    }
+
+    #[tokio::test]
+    async fn enrollment_on_needs_the_position_of_the_caller() {
+        for (flag, setting, starts) in [
+            (Enrollment::On, None, false),
+            (Enrollment::On, Some(ClientIpFromRight::Off), true),
+            (Enrollment::On, Some(ClientIpFromRight::Position(1)), true),
+            (Enrollment::Paused, None, true),
+            (Enrollment::Off, None, true),
+        ] {
+            let config = EmberRuntimeConfig {
+                enrollment: flag,
+                client_ip_from_right: setting,
+                ..EmberRuntimeConfig::from_vars(|_| None).unwrap()
+            };
+            let built = config.build_infra().await;
+            assert_eq!(built.is_ok(), starts, "{flag:?} {setting:?}");
+            if let Err(error) = built {
+                let error = error.to_string();
+                assert!(error.contains("EMBER_CLIENT_IP_FROM_RIGHT"), "{error}");
+            }
+        }
     }
 }

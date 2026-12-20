@@ -16,6 +16,7 @@ use ember_infra::{
 };
 use tracing::warn;
 
+use crate::enrollment::Memory;
 use crate::presence::PresenceThrottle;
 use crate::projects::general_without_document;
 
@@ -37,6 +38,8 @@ pub struct AppState {
     pub client_config: ClientConfig,
     projects: Mutex<HashMap<String, (Instant, ProjectSummary)>>,
     presence_written: PresenceThrottle,
+    /// What enrollment remembers of its public endpoints.
+    pub(crate) machines: Memory,
     /// The time, so that a test can move it.
     pub(crate) clock: Clock,
 }
@@ -57,6 +60,7 @@ impl AppState {
             client_config: infra.client_config,
             projects: Mutex::default(),
             presence_written: PresenceThrottle::default(),
+            machines: Memory::default(),
             clock: Arc::new(Utc::now),
         }
     }

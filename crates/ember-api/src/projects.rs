@@ -44,6 +44,7 @@ pub(crate) fn general_without_document() -> Project {
         archive_seq: 0,
         backfilled_at: None,
         backfill_failed_at: None,
+        created_machines: Vec::new(),
     }
 }
 
@@ -60,6 +61,8 @@ impl From<Project> for ProjectView {
         // The marks of the backfill are for the operator.
         project.backfilled_at = None;
         project.backfill_failed_at = None;
+        // Only for telling a repeat of the creation.
+        project.created_machines = Vec::new();
         let is_default = project.id == DEFAULT_PROJECT_ID;
         Self {
             project,
@@ -135,6 +138,9 @@ pub struct CreateProject {
     #[serde(default)]
     id: Option<String>,
     name: String,
+    /// Machines of the caller that may register agents in it.
+    #[serde(default)]
+    machine_ids: Vec<String>,
 }
 
 pub async fn create_project(
@@ -159,7 +165,10 @@ pub async fn create_project(
         created_by: user.uid().to_owned(),
         created_at: Utc::now(),
     };
-    let (project, created) = state.repo.create_project_as(new).await?;
+    let (project, created) = state
+        .repo
+        .create_project_with_machines(new, &req.machine_ids)
+        .await?;
     let status = if created {
         StatusCode::CREATED
     } else {

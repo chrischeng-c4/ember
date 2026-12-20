@@ -2396,6 +2396,7 @@ impl ProjectStore for FirestoreRepository {
 }
 
 mod agent_keys;
+mod enrollment;
 mod projects;
 
 #[cfg(test)]

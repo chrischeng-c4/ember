@@ -1,5 +1,6 @@
 pub mod agent_key;
 pub mod api_key;
+pub mod enrollment;
 pub mod error;
 pub mod machine;
 pub mod model;
@@ -15,6 +16,7 @@ pub use api_key::{
     API_KEY_PREFIX, device_id_for_token, extract_prefix, generate_api_key, hash_api_key,
     verify_hash_ct,
 };
+pub use enrollment::EnrollmentError;
 pub use error::{ApiErrorBody, DomainError};
 pub use machine::{
     ClientIpFromRight, Enrollment, MACHINE_CREDENTIAL_PREFIX, USER_CODE_ALPHABET,
