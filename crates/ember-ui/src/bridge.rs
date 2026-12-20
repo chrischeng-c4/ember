@@ -665,16 +665,28 @@ pub fn is_shown(id: &str) -> bool {
     return test_dom::shown(id);
     #[cfg(not(test))]
     {
-        let _ = id;
-        true
+        #[cfg(target_arch = "wasm32")]
+        {
+            element(id).is_some_and(|el| el.get_bounding_client_rect().width() > 0.0)
+        }
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            let _ = id;
+            false
+        }
     }
 }
 
 /// Where a list has to scroll to so that the item at `top`, `height` high and
 /// measured from the start of the content, shows in a view of `view` height.
 pub fn scroll_to_show(top: f64, height: f64, scroll: f64, view: f64) -> f64 {
-    let _ = (top, height, view);
-    scroll
+    if top < scroll {
+        top
+    } else if top + height > scroll + view {
+        top + height - view
+    } else {
+        scroll
+    }
 }
 
 /// Whether the pointer rests on an element that matches `selector`. Touch
@@ -745,10 +757,31 @@ pub fn fit_above(list_id: &str, field_id: &str) {
             let _ = list
                 .style()
                 .set_property("max-height", &format!("{room}px"));
+            show_selected(&list);
         }
     }
     #[cfg(not(target_arch = "wasm32"))]
     let _ = (list_id, field_id);
+}
+
+/// Scrolls the list, and not the page, to its selected option.
+#[cfg(target_arch = "wasm32")]
+fn show_selected(list: &web_sys::HtmlElement) {
+    let Some(option) = list.query_selector("[aria-selected=true]").ok().flatten() else {
+        return;
+    };
+    let scroll = f64::from(list.scroll_top());
+    let option = option.get_bounding_client_rect();
+    let top = option.top() - list.get_bounding_client_rect().top() - f64::from(list.client_top())
+        + scroll;
+    let to = scroll_to_show(
+        top,
+        option.height(),
+        scroll,
+        f64::from(list.client_height()),
+    );
+    #[allow(clippy::cast_possible_truncation)]
+    list.set_scroll_top(to.round() as i32);
 }
 
 /// Calls `changed` when the window or its visible part changes size.

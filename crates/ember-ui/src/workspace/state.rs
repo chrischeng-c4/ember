@@ -371,8 +371,6 @@ impl WorkspaceState {
     fn change_error(self, error: Option<String>) {
         if self.error_banner.0.get_untracked() != error {
             self.error_banner.1.set(error);
-            // The banners are drawn again.
-            self.release_banner();
         }
     }
 
@@ -429,13 +427,20 @@ impl WorkspaceState {
         if stays {
             return;
         }
-        bridge::after(NOTICE_MS, move || {
+        self.count_down(timer, NOTICE_MS);
+    }
+
+    /// Looks every [`TICK_MS`] for a resting pointer: a message drawn under one
+    /// gets no `pointerenter`, and so no `pointerleave` either.
+    fn count_down(self, timer: u64, left: u32) {
+        bridge::after(TICK_MS, move || {
             if self.notice_timer.0.get_untracked() != timer {
                 return;
             }
-            // A message drawn under a resting pointer gets no `pointerenter`.
             if bridge::is_hovered(".ember-banner-hold:hover") {
-                self.restart_notice();
+                self.count_down(timer, NOTICE_MS);
+            } else if left > TICK_MS {
+                self.count_down(timer, left - TICK_MS);
             } else {
                 self.clear_notice();
             }
@@ -445,6 +450,7 @@ impl WorkspaceState {
 
 /// How long a success message stays.
 const NOTICE_MS: u32 = 6_000;
+const TICK_MS: u32 = 250;
 
 /// What keeps a success message from closing by itself.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]

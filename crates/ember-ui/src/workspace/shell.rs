@@ -194,19 +194,33 @@ fn trigger_enable_push(state: WorkspaceState) {
     });
 }
 
+#[cfg(test)]
 pub(super) fn render_banners(state: WorkspaceState) -> View {
     banners(state, "ember")
 }
 
 /// The place for messages outside a conversation.
 pub(super) fn render_banner_place(state: WorkspaceState) -> View {
-    live(reactive_slot("div", "ember-banners", move || {
-        render_banners(state)
-    }))
+    place(state, "ember-banners", "ember")
 }
 
-/// The place for messages is on the page before any of them, so that screen
-/// readers watch it.
+/// Errors and success messages have a place of their own each, on the page
+/// before any message. An error is an alert, which screen readers read by
+/// itself; a success message needs a region that they already watch.
+fn place(state: WorkspaceState, class: &'static str, prefix: &'static str) -> View {
+    let errors = reactive_slot("div", "ember-banner-errors", move || {
+        error_message(state, prefix)
+    });
+    let notices = reactive_slot("div", "ember-banner-notices", move || {
+        notice_message(state, prefix)
+    });
+    el("div")
+        .attr("class", class)
+        .child(errors)
+        .child(live(notices))
+        .into()
+}
+
 fn live(place: View) -> View {
     match place {
         View::Element(element) => element.attr("aria-live", "polite").into(),
@@ -217,37 +231,43 @@ fn live(place: View) -> View {
 /// The same messages between the conversation and its composer, where phones
 /// show them. The styles show one of the two places.
 pub(super) fn render_inline_banners(state: WorkspaceState) -> View {
-    live(reactive_slot(
-        "div",
-        "ember-banners ember-banners-inline",
-        move || banners(state, "ember-inline"),
-    ))
+    place(state, "ember-banners ember-banners-inline", "ember-inline")
 }
 
+#[cfg(test)]
 fn banners(state: WorkspaceState, prefix: &str) -> View {
-    let mut nodes: Vec<View> = Vec::new();
-    if let Some(err) = state.error_banner.0.get() {
-        nodes.extend(dismissible(
-            state,
-            &format!("{prefix}-error"),
-            &err,
-            BannerSeverity::Error,
-            move || state.clear_error(),
-        ));
-    }
-    if let Some(msg) = state.notice_banner.0.get() {
-        nodes.extend(
-            dismissible(
-                state,
-                &format!("{prefix}-notice"),
-                &msg,
-                BannerSeverity::Success,
-                move || state.clear_notice(),
-            )
-            .map(|banner| held_open(state, banner)),
-        );
-    }
-    View::Fragment(nodes)
+    View::Fragment(vec![
+        error_message(state, prefix),
+        notice_message(state, prefix),
+    ])
+}
+
+fn error_message(state: WorkspaceState, prefix: &str) -> View {
+    let Some(err) = state.error_banner.0.get() else {
+        return View::Empty;
+    };
+    dismissible(
+        state,
+        &format!("{prefix}-error"),
+        &err,
+        BannerSeverity::Error,
+        move || state.clear_error(),
+    )
+    .unwrap_or(View::Empty)
+}
+
+fn notice_message(state: WorkspaceState, prefix: &str) -> View {
+    let Some(msg) = state.notice_banner.0.get() else {
+        return View::Empty;
+    };
+    dismissible(
+        state,
+        &format!("{prefix}-notice"),
+        &msg,
+        BannerSeverity::Success,
+        move || state.clear_notice(),
+    )
+    .map_or(View::Empty, |banner| held_open(state, banner))
 }
 
 /// Keeps the success message while the pointer or the focus is on it.
@@ -272,7 +292,8 @@ fn dismiss(state: WorkspaceState, button_id: &str, close: impl Fn()) {
     }
     // The button is gone with its message: hand the focus to what is next.
     let in_conversation = state.active_tab.0.get_untracked() == Tab::Threads
-        && state.selected_thread_id.0.with_untracked(Option::is_some);
+        // A phone may show the list although a thread is picked.
+        && bridge::is_shown(super::threads::COMPOSER_ID);
     if state.access.0.get_untracked() != Access::Allowed {
         bridge::focus(super::access::TITLE_ID);
     } else if in_conversation {

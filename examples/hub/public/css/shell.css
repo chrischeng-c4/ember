@@ -128,6 +128,11 @@
   padding: 12px 20px 0;
 }
 
+/* An empty place takes no gap, and stays on the page for screen readers. */
+.ember-banners > :empty {
+  position: absolute;
+}
+
 /* The place inside the conversation is for phones. */
 .ember-banners-inline {
   display: none;
