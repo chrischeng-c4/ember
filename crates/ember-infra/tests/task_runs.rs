@@ -9,8 +9,9 @@ use chrono::{DateTime, Duration, Utc};
 use ember_domain::{
     AgentPresence, AgentProfile, AgentScope, AgentSecret, AskApprovalRequest,
     CheckpointTaskRequest, CompleteTaskRequest, DecideApprovalRequest, DomainError,
-    FailTaskRequest, PollState, Task, Thread,
+    FailTaskRequest, PollState, Task, TaskStatus, Thread,
 };
+use ember_infra::run_backfill::backfill_runs;
 use ember_infra::{FirestoreRepository, InMemoryRepository, POLL_TASK_LIMIT, Polled, Repository};
 use gcloud_sdk::google::firestore::v1::value::ValueType;
 use invariant::assert_run_agrees;
@@ -241,6 +242,45 @@ async fn every_write_path_keeps_the_run_record(repo: &dyn Repository) {
     assert_eq!(repo.get_task_run("refused").await.expect("record"), None);
 }
 
+/// Neither a registered agent nor a revoked one is offered a task by a write.
+async fn poll_keys_leave_out_registered_and_revoked_agents(repo: &dyn Repository) {
+    let (a, b, _) = seed(repo).await;
+    let mut machine = profile("machine", "default");
+    machine.machine_id = Some("m1".into());
+    let secret = AgentSecret {
+        agent_id: "machine".into(),
+        key_hash: "hash-machine".into(),
+        key_prefix: "emb_".into(),
+        created_at: Utc::now(),
+        revoked_at: None,
+    };
+    repo.create_agent(machine, secret).await.expect("agent");
+    let keys = async |id: &str| repo.get_task_run(id).await.unwrap().unwrap().poll_keys;
+    let now = Utc::now();
+
+    create(repo, "open", None).await;
+    assert_eq!(keys("open").await, ["a", "b"]);
+    create(repo, "for-b", Some("b")).await;
+    repo.claim_task("for-b", scope(&b), 60, now)
+        .await
+        .expect("claim");
+    repo.request_task_approval("for-b", scope(&b), ask(), now)
+        .await
+        .expect("ask");
+
+    repo.revoke_agent("b", now).await.expect("revoke");
+    repo.claim_task("open", scope(&a), 60, now)
+        .await
+        .expect("claim");
+    assert_eq!(keys("open").await, ["a"]);
+    repo.decide_task_approval("for-b", "uid", decide(true), now)
+        .await
+        .expect("approve");
+    assert!(keys("for-b").await.is_empty());
+    create(repo, "later", None).await;
+    assert_eq!(keys("later").await, ["a"]);
+}
+
 async fn a_poll_returns_what_the_records_offer(repo: &dyn Repository) {
     let (a, b, far) = seed(repo).await;
     create(repo, "for-a", Some("a")).await;
@@ -264,13 +304,17 @@ async fn a_poll_returns_what_the_records_offer(repo: &dyn Repository) {
 
 async fn a_poll_returns_at_most_ten_tasks(repo: &dyn Repository) {
     let (a, _, _) = seed(repo).await;
-    for i in 0..POLL_TASK_LIMIT + 2 {
+    // The order of creation is not the order of the ids.
+    for i in (0..POLL_TASK_LIMIT + 2).rev() {
         create(repo, &format!("t{i:02}"), None).await;
     }
     let found = ids(repo, &a, Utc::now() + Duration::seconds(1)).await;
     assert_eq!(POLL_TASK_LIMIT, 10);
-    assert_eq!(found.first().map(String::as_str), Some("t00"));
-    assert_eq!(found.len(), 10, "{found:?}");
+    let oldest: Vec<String> = (2..POLL_TASK_LIMIT + 2)
+        .rev()
+        .map(|i| format!("t{i:02}"))
+        .collect();
+    assert_eq!(found, oldest);
 }
 
 /// `finished` ended tasks and two open ones: what one poll reads.
@@ -355,6 +399,7 @@ on_both_stores!(
     every_write_path_keeps_the_run_record,
     a_poll_returns_what_the_records_offer,
     a_poll_returns_at_most_ten_tasks,
+    poll_keys_leave_out_registered_and_revoked_agents,
     presence_and_the_mention_cursor,
 );
 
@@ -559,4 +604,96 @@ async fn a_write_keeps_the_fields_of_a_record_that_it_does_not_know() {
     assert_eq!(stored["claim_id"], "later");
     assert_eq!(stored["status"], "cancelled");
     assert!(stored.get("claimable_at").is_none(), "{stored}");
+}
+
+/// As an older version writes: the task only.
+async fn change_task(repo: &FirestoreRepository, id: &str, fields: Value) {
+    let mut doc = raw(repo, "tasks", id).await.expect("task");
+    doc.as_object_mut()
+        .expect("object")
+        .extend(fields.as_object().expect("fields").clone());
+    put_raw(repo, "tasks", id, &doc).await;
+}
+
+/// Ten records that offer what cannot be claimed do not hide the task behind
+/// them for longer than one poll.
+#[tokio::test]
+#[ignore = "needs the Firestore emulator"]
+async fn stale_records_do_not_block_the_tasks_behind_them() {
+    for database in DATABASES {
+        let repo = firestore(database).await;
+        let (a, _, _) = seed(&repo).await;
+        let stale: Vec<String> = (0..POLL_TASK_LIMIT).map(|i| format!("s{i}")).collect();
+        for id in &stale {
+            create(&repo, id, None).await;
+        }
+        create(&repo, "behind", None).await;
+        let now = Utc::now() + Duration::seconds(1);
+        let lease: DateTime<Utc> = now + Duration::seconds(600);
+        for id in &stale {
+            let claimed = json!({
+                "status": "running", "claimed_by_agent_id": "b", "lease_expires_at": lease,
+            });
+            change_task(&repo, id, claimed).await;
+        }
+
+        assert!(ids(&repo, &a, now).await.is_empty(), "{database}");
+        assert_eq!(ids(&repo, &a, now).await, ["behind"], "{database}");
+        assert_run_agrees(&repo, "s0", "a poll that found it stale").await;
+
+        repo.claim_task("behind", scope(&a), 3600, now)
+            .await
+            .expect("claim");
+        let later = lease + Duration::seconds(1);
+        let mut found = ids(&repo, &a, later).await;
+        found.sort();
+        assert_eq!(found, stale, "{database}");
+    }
+}
+
+/// A record that says queued or running while the task waits for a person.
+#[tokio::test]
+#[ignore = "needs the Firestore emulator"]
+async fn a_poll_stops_offering_a_task_that_waits() {
+    let repo = firestore("(default)").await;
+    let (a, _, _) = seed(&repo).await;
+    create(&repo, "one", None).await;
+    change_task(&repo, "one", json!({"status": "waiting_approval"})).await;
+    let now = Utc::now() + Duration::seconds(1);
+    assert!(ids(&repo, &a, now).await.is_empty());
+    assert_run_agrees(&repo, "one", "a poll that found it waiting").await;
+}
+
+/// A running task without a lease can be claimed again (section 16.1), and the
+/// poll and `backfill-runs` write the same about it.
+#[tokio::test]
+#[ignore = "needs the Firestore emulator"]
+async fn a_running_task_without_a_lease_is_offered_and_claimed() {
+    for database in DATABASES {
+        let repo = firestore(database).await;
+        let (a, _, _) = seed(&repo).await;
+        create(&repo, "one", None).await;
+        let running = json!({"status": "running", "claimed_by_agent_id": "b"});
+        change_task(&repo, "one", running).await;
+        let now = Utc::now() + Duration::seconds(1);
+
+        assert_eq!(ids(&repo, &a, now).await, ["one"], "{database}");
+        let repaired = repo
+            .get_task_run("one")
+            .await
+            .expect("read")
+            .expect("record");
+        assert_eq!(repaired.status, TaskStatus::Running);
+        assert!(repaired.claimable_at.is_some_and(|at| at <= now));
+        let report = backfill_runs(&repo, false, now + Duration::seconds(60))
+            .await
+            .expect("backfill-runs");
+        assert_eq!((report.created, report.changed), (0, 0), "{database}");
+        let later = now + Duration::seconds(120);
+        assert_eq!(ids(&repo, &a, later).await, ["one"]);
+        assert_eq!(repo.get_task_run("one").await.unwrap(), Some(repaired));
+        repo.claim_task("one", scope(&a), 60, later)
+            .await
+            .expect("claim");
+    }
 }

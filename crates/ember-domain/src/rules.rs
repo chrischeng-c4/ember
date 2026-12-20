@@ -399,6 +399,10 @@ mod tests {
         running.lease_expires_at = Some(now - Duration::seconds(1));
         assert!(can_claim_task(&running, "agent-b", now).is_ok());
 
+        // A running task without a lease counts as one whose lease ended.
+        running.lease_expires_at = None;
+        assert!(can_claim_task(&running, "agent-b", now).is_ok());
+
         // Non-claimable statuses return Conflict.
         for status in [
             TaskStatus::WaitingApproval,

@@ -8,7 +8,7 @@ use axum::Router;
 use axum::body::{Body, to_bytes};
 use axum::http::header::{AUTHORIZATION, CONTENT_TYPE};
 use axum::http::{Method, Request, StatusCode};
-use chrono::{DateTime, Utc};
+use chrono::{DateTime, Duration, Utc};
 use ember_api::{AppState, router};
 use ember_domain::{AgentPresence, AgentProfile, PollState};
 use ember_infra::{
@@ -297,11 +297,9 @@ async fn a_mention_comes_once_and_only_then_is_the_agent_written() {
     assert_eq!(got["unread_mentions"][0]["content"], "@coder second");
 }
 
-/// An agent record from before the cursor, and a registered agent.
-#[tokio::test]
-async fn the_cursor_starts_at_the_stored_poll_time_and_a_registered_agent_gets_nothing() {
-    let hub = hub();
-    let stored = |name: &str, extra: Value| {
+impl Hub {
+    /// An agent record as stored, with `extra` fields. Gives its key.
+    async fn stored(&self, name: &str, extra: Value) -> String {
         let (key, prefix, hash) = ember_domain::generate_api_key();
         let mut doc = json!({
             "id": name, "name": name, "slug": name, "status": "active", "key_prefix": prefix,
@@ -318,28 +316,147 @@ async fn the_cursor_starts_at_the_stored_poll_time_and_a_registered_agent_gets_n
             created_at: Utc::now(),
             revoked_at: None,
         };
-        (key, profile, secret)
-    };
+        self.repo
+            .create_agent(profile, secret)
+            .await
+            .expect("agent");
+        key
+    }
+
+    async fn mentions(&self, key: &str) -> Vec<String> {
+        let got = self.poll(key, "").await;
+        let found = got["unread_mentions"].as_array().expect("mentions");
+        found
+            .iter()
+            .map(|m| m["content"].as_str().expect("content").to_owned())
+            .collect()
+    }
+}
+
+// A message mentions only an agent that exists when it is posted. So the agent
+// comes first, with a cursor a little ahead, and the messages on both sides.
+
+fn soon() -> DateTime<Utc> {
+    Utc::now() + Duration::milliseconds(300)
+}
+
+async fn pass(time: DateTime<Utc>) {
+    while Utc::now() <= time {
+        tokio::task::yield_now().await;
+    }
+}
+
+/// An agent record from before the cursor.
+#[tokio::test]
+async fn the_cursor_starts_at_the_stored_poll_time() {
+    let hub = hub();
+    let polled = soon();
+    let key = hub.stored("old", json!({"last_polled_at": polled})).await;
     hub.say("@old before the last poll").await;
-    hub.say("@machine for you").await;
-    let (old_key, profile, secret) = stored("old", json!({"last_polled_at": Utc::now()}));
-    hub.repo.create_agent(profile, secret).await.expect("agent");
-    let (machine_key, profile, secret) = stored("machine", json!({"machine_id": "m1"}));
-    hub.repo.create_agent(profile, secret).await.expect("agent");
-
+    pass(polled).await;
     hub.say("@old after it").await;
-    let got = hub.poll(&old_key, "").await;
-    assert_eq!(
-        got["unread_mentions"].as_array().map(Vec::len),
-        Some(1),
-        "{got}"
-    );
-    assert_eq!(got["unread_mentions"][0]["content"], "@old after it");
+    assert_eq!(hub.mentions(&key).await, ["@old after it"]);
+}
 
+/// After a rollback the older version has moved `last_polled_at` further.
+#[tokio::test]
+async fn the_later_of_both_times_starts_the_cursor() {
+    let hub = hub();
+    for (name, read, polled) in [("back", Utc::now(), soon()), ("ahead", soon(), Utc::now())] {
+        let times = json!({"mentions_read_at": read, "last_polled_at": polled});
+        let key = hub.stored(name, times).await;
+        hub.say(&format!("@{name} seen already")).await;
+        pass(read.max(polled)).await;
+        hub.say(&format!("@{name} new")).await;
+        assert_eq!(hub.mentions(&key).await, [format!("@{name} new")]);
+    }
+}
+
+#[tokio::test]
+async fn a_registered_agent_gets_no_mentions() {
+    let hub = hub();
+    let machine = hub.stored("machine", json!({"machine_id": "m1"})).await;
+    let person = hub.stored("person", json!({})).await;
     let before = hub.record("machine").await;
-    assert_eq!(
-        hub.poll(&machine_key, "").await["unread_mentions"],
-        json!([])
-    );
+    hub.say("@machine @person for you").await;
+    assert_eq!(hub.mentions(&person).await, ["@machine @person for you"]);
+    assert!(hub.mentions(&machine).await.is_empty());
     assert_eq!(hub.record("machine").await, before);
+}
+
+#[tokio::test]
+async fn several_mentions_come_once() {
+    let hub = hub();
+    let (_, key) = hub.agent("Coder").await;
+    for n in 0..3 {
+        hub.say(&format!("@coder {n}")).await;
+    }
+    assert_eq!(hub.mentions(&key).await.len(), 3);
+    assert!(hub.mentions(&key).await.is_empty());
+}
+
+/// Only the newest 50 are returned; the older ones are not sent later.
+#[tokio::test]
+async fn more_than_fifty_mentions_give_the_newest_fifty() {
+    let hub = hub();
+    let (_, key) = hub.agent("Coder").await;
+    for n in 0..53 {
+        hub.say(&format!("@coder {n}")).await;
+    }
+    let mut got = hub.mentions(&key).await;
+    got.sort();
+    let mut newest: Vec<String> = (3..53).map(|n| format!("@coder {n}")).collect();
+    newest.sort();
+    assert_eq!(got, newest);
+    assert!(hub.mentions(&key).await.is_empty());
+}
+
+#[tokio::test]
+async fn an_archived_project_gives_no_task() {
+    let hub = hub();
+    let mut keys = Vec::new();
+    for (project, status) in [("open", "active"), ("shut", "archived")] {
+        let stored: ember_domain::Project = serde_json::from_value(json!({
+            "id": project, "name": project, "slug": project, "key": project.to_uppercase(),
+            "status": status, "created_by": "uid", "created_at": Utc::now(),
+            "updated_at": Utc::now(),
+        }))
+        .expect("project");
+        hub.repo.insert_project(stored).await;
+        let key = hub.stored(project, json!({"project_id": project})).await;
+        let task: ember_domain::Task = serde_json::from_value(json!({
+            "id": project, "project_id": project, "thread_id": "th", "title": "k",
+            "status": "queued", "max_steps": 5, "created_by": "uid",
+            "created_at": Utc::now(), "updated_at": Utc::now(),
+        }))
+        .expect("task");
+        hub.repo.create_task(task).await.expect("task");
+        keys.push(key);
+    }
+    let tasks = async |key: &str| hub.poll(key, "").await["tasks"].as_array().unwrap().len();
+    assert_eq!(tasks(&keys[0]).await, 1);
+    assert_eq!(tasks(&keys[1]).await, 0);
+}
+
+/// After a rollback the stored time is the later one.
+#[tokio::test]
+async fn responses_show_the_later_of_presence_and_the_stored_time() {
+    let hub = hub();
+    let ahead = "2999-01-01T00:00:00Z";
+    let key = hub.stored("coder", json!({"last_polled_at": ahead})).await;
+    hub.poll(&key, "").await;
+    assert_eq!(
+        time(&hub.listed("coder").await),
+        ahead.parse::<DateTime<Utc>>().unwrap()
+    );
+    for action in ["rotate-key", "revoke"] {
+        let uri = format!("/api/v1/agents/coder/{action}");
+        let got = hub.person(Method::POST, &uri, Value::Null).await;
+        let agent = got.get("agent").unwrap_or(&got);
+        assert_eq!(
+            time(&agent["last_polled_at"]),
+            ahead.parse::<DateTime<Utc>>().unwrap(),
+            "{action}"
+        );
+    }
 }
