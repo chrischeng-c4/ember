@@ -257,6 +257,7 @@ DISALLOWED_USER_JSON="$(create_emulator_user "intruder@example.com" "password123
 DISALLOWED_TOKEN="$(echo "${DISALLOWED_USER_JSON}" | jq -r '.idToken')"
 
 export EMBER_ALLOWED_UIDS="${ALLOWED_UID}"
+export EMBER_PROJECTS=on
 
 echo "==> Starting Ember Hub (${EMBER_HUB})..."
 set -m
@@ -567,6 +568,8 @@ echo "PASS [Memories]: access rules on Firestore"
 (cd "${ROOT_DIR}" && cargo test -p ember-infra --lib backfill_write --locked -- --ignored)
 (cd "${ROOT_DIR}" && cargo test -p ember-infra --lib run_write --locked -- --ignored)
 (cd "${ROOT_DIR}" && cargo test -p ember-infra --lib agent_key --locked -- --ignored)
+(cd "${ROOT_DIR}" && cargo test -p ember-infra --test project_archive --locked -- --ignored)
+(cd "${ROOT_DIR}" && cargo test -p ember-infra --lib firestore_repo::projects --locked -- --ignored)
 (cd "${ROOT_DIR}" && cargo test -p ember-hub --test backfill_command --locked -- --ignored)
 echo "PASS [Database]: subcollections and collection group queries use the configured database"
 echo "PASS [Projects]: every write keeps project_id on Firestore"
@@ -611,16 +614,21 @@ curl -fsS -H "Authorization: Bearer owner" "${FS_DOCS_URL}/task_runs/${RACE_TASK
   jq -e '.fields.claimable_at.timestampValue != null and .fields.status.stringValue == "running"' >/dev/null
 echo "PASS [backfill-runs]: dry run, run and run again with the hub executable"
 
-# An agent of a second project. No endpoint creates a project yet, so the agent
-# is moved there in the store. Neither agent reaches what is in the other project.
-ATLAS_RESP="$(curl -fsS -X POST "${HUB_URL}/api/v1/agents" \
-  -H "Authorization: Bearer ${ALLOWED_TOKEN}" -H "Content-Type: application/json" \
-  -d '{"name":"Atlas Bot"}')"
-ATLAS_ID="$(echo "${ATLAS_RESP}" | jq -r '.agent.id')"
+# A second project and an agent of it. Neither agent reaches what is in the
+# other project.
+person() {
+  local method="$1" path="$2" body="${3:-}"
+  curl -sS -X "${method}" "${HUB_URL}/api/v1${path}" \
+    -H "Authorization: Bearer ${ALLOWED_TOKEN}" \
+    -H "Content-Type: application/json" ${body:+-d "${body}"}
+}
+ATLAS_PROJECT="6f1d9c2a-0b7e-4a53-9a1f-2f4c8d5e7b10"
+person POST /projects "{\"id\":\"${ATLAS_PROJECT}\",\"name\":\"Atlas\"}" |
+  jq -e '.slug == "atlas" and .status == "active"' >/dev/null
+person POST /agents '{"name":"Atlas Bot"}' | jq -e '.code == "PROJECT_NOT_CHOSEN"' >/dev/null
+ATLAS_RESP="$(person POST /agents "{\"name\":\"Atlas Bot\",\"project_id\":\"${ATLAS_PROJECT}\"}")"
 ATLAS_KEY="$(echo "${ATLAS_RESP}" | jq -r '.api_key')"
-curl -fsS -X PATCH -H "Authorization: Bearer owner" -H "Content-Type: application/json" \
-  -d '{"fields":{"project_id":{"stringValue":"p-atlas"}}}' \
-  "${FS_DOCS_URL}/agents/${ATLAS_ID}?updateMask.fieldPaths=project_id" >/dev/null
+echo "${ATLAS_RESP}" | jq -e --arg p "${ATLAS_PROJECT}" '.agent.project_id == $p' >/dev/null
 atlas() { "${EMBER_CLI}" --url "${HUB_URL}" --api-key "${ATLAS_KEY}" "$@"; }
 assert_cli_fails_with_status "404" "claim of a task of another project" atlas claim "${TASK_ID}"
 assert_cli_fails_with_status "404" "reply to a thread of another project" \
@@ -630,6 +638,29 @@ assert_cli_fails_with_status "404" "file of another project" \
 atlas --json poll | jq -e '.tasks == [] and .unread_mentions == []' >/dev/null
 atlas --json memory list | jq -e '. == []' >/dev/null
 echo "PASS [Projects]: an agent of another project reaches none of it"
+
+# A running task of the second project, then an archive of the project.
+ATLAS_THREAD="$(person POST /threads "{\"title\":\"Atlas\",\"project_id\":\"${ATLAS_PROJECT}\"}" | jq -r '.id')"
+ATLAS_TASK="$(person POST /tasks "{\"thread_id\":\"${ATLAS_THREAD}\",\"title\":\"Deploy\"}" | jq -r '.id')"
+atlas claim "${ATLAS_TASK}" >/dev/null
+person POST "/projects/${ATLAS_PROJECT}/archive" |
+  jq -e '.status == "archived" and .cancelled_tasks == 1 and .remaining_tasks == 0 and .cleanup_pending == false' >/dev/null
+person GET "/tasks/${ATLAS_TASK}" |
+  jq -e '.status == "cancelled" and .cancel_reason == "project_archived" and .cancelled_while_running' >/dev/null
+curl -fsS -H "Authorization: Bearer owner" "${FS_DOCS_URL}/task_runs/${ATLAS_TASK}" |
+  jq -e '.fields.status.stringValue == "cancelled"' >/dev/null
+atlas --json poll | jq -e '.tasks == [] and .unread_mentions == []' >/dev/null
+assert_cli_fails_with_status "409" "reply in an archived project" \
+  atlas reply "${ATLAS_THREAD}" "hello"
+assert_rules 200 "allowed UID reads projects" -H "${BROWSER_AUTH}" "${FS_DOCS_URL}/projects"
+assert_rules 403 "signed out cannot read projects" "${FS_DOCS_URL}/projects"
+assert_rules 403 "allowed UID cannot write a project" -X PATCH -H "${BROWSER_AUTH}" \
+  -H "Content-Type: application/json" -d '{"fields":{}}' "${FS_DOCS_URL}/projects/${ATLAS_PROJECT}"
+assert_rules 403 "allowed UID cannot read project counters" -H "${BROWSER_AUTH}" \
+  "${FS_DOCS_URL}/project_counters"
+person POST "/projects/${ATLAS_PROJECT}/unarchive" | jq -e '.status == "active"' >/dev/null
+atlas --json poll | jq -e '.tasks == []' >/dev/null
+echo "PASS [Projects]: archive cancels the tasks of a project, and unarchive opens it again"
 
 # -----------------------------------------------------------------------------
 # Scenario 10: Task completion & key revocation
