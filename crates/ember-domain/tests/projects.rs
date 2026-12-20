@@ -3,7 +3,8 @@
 use chrono::Utc;
 use ember_domain::{
     AgentProfile, ArtifactMeta, DEFAULT_PROJECT_ID, DomainError, MemoryActor, MemoryEntry, Project,
-    ProjectStatus, Task, Thread, authorize_memory_put, clean_name,
+    ProjectStatus, RESERVED_AGENT_SLUGS, Task, Thread, authorize_memory_put, clean_name,
+    project_slug_candidates,
 };
 use serde_json::{Value, json};
 
@@ -87,6 +88,8 @@ fn a_project_record_round_trips() {
         archived_by: None,
         cleanup_pending: false,
         archive_seq: 0,
+        backfilled_at: None,
+        backfill_failed_at: None,
     };
     let stored = serde_json::to_value(&project).expect("serialize");
     assert_eq!(stored["status"], "active");
@@ -156,5 +159,73 @@ fn changing_a_memory_keeps_its_project() {
     assert_eq!(
         (stored.title.as_str(), stored.project_id.as_str()),
         ("new", "p-atlas")
+    );
+}
+
+#[test]
+fn a_name_needs_a_visible_character() {
+    for invisible in [
+        "\u{200B}",
+        "\u{2060}",
+        "\u{3164}",
+        "\u{FEFF}",
+        "\u{00AD}",
+        "\u{200D}",
+        "\u{FE0F}",
+        "\u{115F}",
+        "\u{FFA0}",
+        "\u{2800}",
+        "\u{E0041}",
+        "\u{FFF9}",
+        "\u{200B} \u{2060}\u{3000}",
+    ] {
+        refused(invisible);
+    }
+}
+
+#[test]
+fn invisible_parts_of_a_visible_name_are_kept() {
+    for name in ["❤️", "👍🏽", "👨‍👩‍👧‍👦", "A\u{200B}B"] {
+        assert_eq!(cleaned(name), name);
+    }
+}
+
+#[test]
+fn slugs_come_from_the_name_and_then_the_id() {
+    let id = "9c04d1ee-1111-4222-8333-444455556666";
+    assert_eq!(
+        project_slug_candidates("Atlas website", id),
+        [
+            "atlas-website",
+            "atlas-website-9c04",
+            "atlas-website-9c04d1ee"
+        ]
+    );
+    assert_eq!(
+        project_slug_candidates("行銷網站 🚀", id),
+        [
+            "project-9c04d1ee",
+            "project-9c04d1ee-9c04",
+            "project-9c04d1ee-9c04d1ee"
+        ]
+    );
+    // Reserved: treated like a taken slug.
+    for name in ["All", "Default", "General"] {
+        let base = name.to_ascii_lowercase();
+        assert_eq!(
+            project_slug_candidates(name, id),
+            [format!("{base}-9c04"), format!("{base}-9c04d1ee")]
+        );
+    }
+    // Cut to 40 characters, without a hyphen at the end.
+    let long = format!("{} tail", "a".repeat(39));
+    assert_eq!(project_slug_candidates(&long, id)[0], "a".repeat(39));
+}
+
+#[test]
+fn the_reserved_words_for_agents() {
+    assert_eq!(
+        RESERVED_AGENT_SLUGS,
+        ["all", "everyone", "here", "system", "ember"]
     );
 }

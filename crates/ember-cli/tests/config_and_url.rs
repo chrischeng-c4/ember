@@ -1,10 +1,15 @@
 //! 設定檔寫入方式、hub 網址檢查、重新導向與輸出內容。
 
+#[path = "support/run.rs"]
+mod run;
+
 use std::fs;
 use std::net::SocketAddr;
 use std::path::PathBuf;
 use std::process::Command;
 use std::sync::{Arc, Mutex};
+
+use run::output_within_limit;
 
 use axum::Router;
 use axum::extract::Request;
@@ -233,14 +238,14 @@ fn an_existing_config_file_and_an_override_are_both_checked() {
 #[test]
 fn the_environment_url_is_checked() {
     let tmp = TempDir::new();
-    let output = Command::new(env!("CARGO_BIN_EXE_ember"))
-        .arg("whoami")
-        .arg("--config")
-        .arg(tmp.0.join("config.json"))
-        .env("EMBER_URL", "http://hub.example.invalid")
-        .env("EMBER_API_KEY", KEY)
-        .output()
-        .expect("run ember");
+    let output = output_within_limit(
+        Command::new(env!("CARGO_BIN_EXE_ember"))
+            .arg("whoami")
+            .arg("--config")
+            .arg(tmp.0.join("config.json"))
+            .env("EMBER_URL", "http://hub.example.invalid")
+            .env("EMBER_API_KEY", KEY),
+    );
 
     assert!(!output.status.success());
     let stderr = String::from_utf8_lossy(&output.stderr);
@@ -361,7 +366,7 @@ async fn loopback_requests_do_not_go_through_a_proxy() {
         for name in ["HTTP_PROXY", "http_proxy", "ALL_PROXY", "all_proxy"] {
             command.env(name, format!("http://{proxy}"));
         }
-        command.output().expect("run ember")
+        output_within_limit(&mut command)
     })
     .await
     .expect("join");
@@ -407,11 +412,11 @@ fn a_broken_config_file_is_not_quoted_in_the_message() {
 #[test]
 fn help_does_not_print_the_key_from_the_environment() {
     for args in [&["--help"][..], &["whoami", "--help"]] {
-        let output = Command::new(env!("CARGO_BIN_EXE_ember"))
-            .args(args)
-            .env("EMBER_API_KEY", KEY)
-            .output()
-            .expect("run ember");
+        let output = output_within_limit(
+            Command::new(env!("CARGO_BIN_EXE_ember"))
+                .args(args)
+                .env("EMBER_API_KEY", KEY),
+        );
         let stdout = String::from_utf8_lossy(&output.stdout);
         assert!(stdout.contains("EMBER_API_KEY"), "{stdout}");
         assert!(!stdout.contains(KEY), "the help text shows the key");

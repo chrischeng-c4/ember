@@ -16,6 +16,14 @@ use firestore::{
 use gcloud_sdk::{ExternalJwtFunctionSource, SecretValue, Token, TokenSourceType};
 use uuid::Uuid;
 
+use std::collections::BTreeSet;
+
+use ember_domain::{DEFAULT_PROJECT_ID, NewProject, Project, ProjectCounter};
+
+use crate::projects::{
+    ContentKind, ProjectStore, accepted_with, count_projects, default_project, no_free_slug,
+    prepare_project, project_exists,
+};
 use crate::repo::{Repository, apply_thread_update, filter_memories, is_poll_claimable};
 
 const COL_AGENTS: &str = "agents";
@@ -1509,6 +1517,414 @@ impl Repository for FirestoreRepository {
         outcome
     }
 }
+
+const COL_PROJECTS: &str = "projects";
+const COL_PROJECT_SLUGS: &str = "project_slugs";
+const COL_PROJECT_COUNTERS: &str = "project_counters";
+/// The documents of [`COL_PROJECT_COUNTERS`].
+const DOC_COUNTER: &str = "hub";
+const DOC_BACKFILL: &str = "backfill";
+
+#[derive(serde::Serialize, serde::Deserialize)]
+struct SlugOwner {
+    project_id: String,
+}
+
+#[derive(serde::Serialize, serde::Deserialize)]
+struct ProjectRef {
+    #[serde(default)]
+    project_id: Option<String>,
+    /// Filled in by the client library when a document is read.
+    #[serde(default, rename = "_firestore_updated", skip_serializing)]
+    stored_at: Option<DateTime<Utc>>,
+}
+
+#[derive(serde::Serialize, serde::Deserialize)]
+struct BackfillMarks {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    backfilled_at: Option<DateTime<Utc>>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    backfill_failed_at: Option<DateTime<Utc>>,
+}
+
+#[derive(Default, serde::Serialize, serde::Deserialize)]
+struct AcceptedFiles {
+    accepted: BTreeSet<String>,
+}
+
+#[derive(serde::Deserialize)]
+struct AgentSlug {
+    id: String,
+    slug: String,
+    status: AgentStatus,
+}
+
+fn collection_of(kind: ContentKind) -> &'static str {
+    match kind {
+        ContentKind::Thread => COL_THREADS,
+        ContentKind::Task => COL_TASKS,
+        ContentKind::Agent => COL_AGENTS,
+        ContentKind::Memory => COL_MEMORIES,
+    }
+}
+
+/// Reads a document in the transaction that `tx_db` belongs to.
+async fn read_in<T>(
+    tx_db: &FirestoreDb,
+    collection: &str,
+    id: &str,
+) -> Result<Option<T>, DomainError>
+where
+    for<'de> T: serde::Deserialize<'de> + Send,
+{
+    tx_db
+        .fluent()
+        .select()
+        .by_id_in(collection)
+        .obj::<T>()
+        .one(id)
+        .await
+        .map_err(map_fs_err)
+}
+
+impl FirestoreRepository {
+    async fn begin_tx(&self) -> Result<(FirestoreTransaction<'_>, FirestoreDb), DomainError> {
+        let tx = self.db.begin_transaction().await.map_err(map_fs_err)?;
+        let tx_db =
+            self.db
+                .clone_with_consistency_selector(FirestoreConsistencySelector::Transaction(
+                    tx.transaction_id().clone(),
+                ));
+        Ok((tx, tx_db))
+    }
+
+    fn stage_new<T>(
+        &self,
+        tx: &mut FirestoreTransaction<'_>,
+        collection: &str,
+        id: &str,
+        document: &T,
+    ) -> Result<(), DomainError>
+    where
+        T: serde::Serialize + Sync + Send,
+        for<'de> T: serde::Deserialize<'de>,
+    {
+        self.db
+            .fluent()
+            .update()
+            .in_col(collection)
+            .precondition(FirestoreWritePrecondition::Exists(false))
+            .document_id(id)
+            .object(document)
+            .add_to_transaction(tx)
+            .map(drop)
+            .map_err(map_fs_err)
+    }
+
+    /// One transaction of `create_project`. Errors split as in `try_put_memory`.
+    /// Dropping the transaction on an error rolls it back.
+    async fn try_create_project(
+        &self,
+        mut project: Project,
+        candidates: &[String],
+    ) -> Result<Result<Project, DomainError>, DomainError> {
+        let (mut tx, tx_db) = self.begin_tx().await?;
+        if read_in::<Project>(&tx_db, COL_PROJECTS, &project.id)
+            .await?
+            .is_some()
+        {
+            let _ = tx.rollback().await;
+            return Ok(Err(project_exists(&project.id)));
+        }
+        let mut free = None;
+        for slug in candidates {
+            if read_in::<SlugOwner>(&tx_db, COL_PROJECT_SLUGS, slug)
+                .await?
+                .is_none()
+            {
+                free = Some(slug);
+                break;
+            }
+        }
+        let Some(slug) = free else {
+            let _ = tx.rollback().await;
+            return Ok(Err(no_free_slug()));
+        };
+        project.slug.clone_from(slug);
+        let owner = SlugOwner {
+            project_id: project.id.clone(),
+        };
+        self.stage_new(&mut tx, COL_PROJECTS, &project.id, &project)?;
+        self.stage_new(&mut tx, COL_PROJECT_SLUGS, slug, &owner)?;
+        tx.commit().await.map_err(map_fs_err)?;
+        Ok(Ok(project))
+    }
+
+    async fn try_ensure_default_project(&self, now: DateTime<Utc>) -> Result<bool, DomainError> {
+        let (mut tx, tx_db) = self.begin_tx().await?;
+        if read_in::<Project>(&tx_db, COL_PROJECTS, DEFAULT_PROJECT_ID)
+            .await?
+            .is_some()
+        {
+            let _ = tx.rollback().await;
+            return Ok(false);
+        }
+        let project = default_project(now);
+        let owner = SlugOwner {
+            project_id: project.id.clone(),
+        };
+        self.stage_new(&mut tx, COL_PROJECTS, &project.id, &project)?;
+        self.stage_new(&mut tx, COL_PROJECT_SLUGS, &project.slug, &owner)?;
+        tx.commit().await.map_err(map_fs_err)?;
+        Ok(true)
+    }
+
+    /// Reads the counter and all projects in one transaction.
+    async fn try_ensure_project_counter(&self) -> Result<bool, DomainError> {
+        let (mut tx, tx_db) = self.begin_tx().await?;
+        if read_in::<ProjectCounter>(&tx_db, COL_PROJECT_COUNTERS, DOC_COUNTER)
+            .await?
+            .is_some()
+        {
+            let _ = tx.rollback().await;
+            return Ok(false);
+        }
+        let projects: Vec<Project> = tx_db
+            .fluent()
+            .select()
+            .from(COL_PROJECTS)
+            .obj()
+            .query()
+            .await
+            .map_err(map_fs_err)?;
+        let counter = count_projects(projects.iter());
+        self.stage_new(&mut tx, COL_PROJECT_COUNTERS, DOC_COUNTER, &counter)?;
+        tx.commit().await.map_err(map_fs_err)?;
+        Ok(true)
+    }
+
+    async fn try_accept_files(
+        &self,
+        hashes: &BTreeSet<String>,
+    ) -> Result<Result<(), DomainError>, DomainError> {
+        let (mut tx, tx_db) = self.begin_tx().await?;
+        let stored = read_in::<AcceptedFiles>(&tx_db, COL_PROJECT_COUNTERS, DOC_BACKFILL)
+            .await?
+            .unwrap_or_default();
+        let accepted = match accepted_with(&stored.accepted, hashes) {
+            Ok(accepted) => accepted,
+            Err(refused) => {
+                let _ = tx.rollback().await;
+                return Ok(Err(refused));
+            }
+        };
+        self.db
+            .fluent()
+            .update()
+            .in_col(COL_PROJECT_COUNTERS)
+            .document_id(DOC_BACKFILL)
+            .object(&AcceptedFiles { accepted })
+            .add_to_transaction(&mut tx)
+            .map_err(map_fs_err)?;
+        tx.commit().await.map_err(map_fs_err)?;
+        Ok(Ok(()))
+    }
+
+    /// Writes only `project_id`, and only to a document that still exists
+    /// without one: the same id may have been stored again since it was listed.
+    /// `true` if it was written.
+    async fn set_default_project(&self, collection: &str, id: &str) -> Result<bool, DomainError> {
+        match self.without_project_since(collection, id).await? {
+            Some(read_at) => self.write_default_project(collection, id, read_at).await,
+            None => Ok(false),
+        }
+    }
+
+    /// The `update_time` of a document that exists and names no project.
+    async fn without_project_since(
+        &self,
+        collection: &str,
+        id: &str,
+    ) -> Result<Option<DateTime<Utc>>, DomainError> {
+        let Some(stored) = read_in::<ProjectRef>(&self.db, collection, id).await? else {
+            return Ok(None);
+        };
+        if stored.project_id.is_some_and(|id| !id.is_empty()) {
+            return Ok(None);
+        }
+        stored
+            .stored_at
+            .map(Some)
+            .ok_or_else(|| DomainError::Internal("a document without update_time".into()))
+    }
+
+    /// The write of [`Self::set_default_project`]. It requires that the document
+    /// did not change since `read_at`, and holds no lock, so it never makes a
+    /// write of the server fail.
+    async fn write_default_project(
+        &self,
+        collection: &str,
+        id: &str,
+        read_at: DateTime<Utc>,
+    ) -> Result<bool, DomainError> {
+        let outcome = self
+            .db
+            .fluent()
+            .update()
+            .fields(["project_id"])
+            .in_col(collection)
+            .precondition(FirestoreWritePrecondition::UpdateTime(read_at))
+            .document_id(id)
+            .object(&ProjectRef {
+                project_id: Some(DEFAULT_PROJECT_ID.to_owned()),
+                stored_at: None,
+            })
+            .execute::<ProjectRef>()
+            .await
+            .map(drop)
+            .map_err(map_fs_err);
+        written_unless_gone(outcome)
+    }
+}
+
+/// `false` for a document that is gone: the backfill leaves it out. A store
+/// may also refuse the condition instead, which is a conflict and is retried.
+fn written_unless_gone(outcome: Result<(), DomainError>) -> Result<bool, DomainError> {
+    match outcome {
+        Ok(()) => Ok(true),
+        Err(DomainError::NotFound(_)) => Ok(false),
+        Err(err) => Err(err),
+    }
+}
+
+#[async_trait]
+impl ProjectStore for FirestoreRepository {
+    async fn create_project(&self, new: NewProject) -> Result<Project, DomainError> {
+        let (project, candidates) = prepare_project(new)?;
+        retry_contention(|| self.try_create_project(project.clone(), &candidates)).await?
+    }
+
+    async fn get_project(&self, id: &str) -> Result<Option<Project>, DomainError> {
+        read_in(&self.db, COL_PROJECTS, id).await
+    }
+
+    async fn ensure_default_project(&self, now: DateTime<Utc>) -> Result<bool, DomainError> {
+        retry_contention(|| self.try_ensure_default_project(now)).await
+    }
+
+    async fn ensure_project_counter(&self) -> Result<bool, DomainError> {
+        retry_contention(|| self.try_ensure_project_counter()).await
+    }
+
+    async fn project_counter(&self) -> Result<Option<ProjectCounter>, DomainError> {
+        read_in(&self.db, COL_PROJECT_COUNTERS, DOC_COUNTER).await
+    }
+
+    async fn record_backfill(&self, complete: bool, now: DateTime<Utc>) -> Result<(), DomainError> {
+        // A field in the mask and not in the object is removed.
+        let (fields, marks) = if complete {
+            (
+                vec!["backfilled_at", "backfill_failed_at"],
+                BackfillMarks {
+                    backfilled_at: Some(now),
+                    backfill_failed_at: None,
+                },
+            )
+        } else {
+            (
+                vec!["backfill_failed_at"],
+                BackfillMarks {
+                    backfilled_at: None,
+                    backfill_failed_at: Some(now),
+                },
+            )
+        };
+        self.db
+            .fluent()
+            .update()
+            .fields(fields)
+            .in_col(COL_PROJECTS)
+            .precondition(FirestoreWritePrecondition::Exists(true))
+            .document_id(DEFAULT_PROJECT_ID)
+            .object(&marks)
+            .execute::<BackfillMarks>()
+            .await
+            .map(drop)
+            .map_err(map_fs_err)
+    }
+
+    async fn accepted_files(&self) -> Result<BTreeSet<String>, DomainError> {
+        let stored: Option<AcceptedFiles> =
+            read_in(&self.db, COL_PROJECT_COUNTERS, DOC_BACKFILL).await?;
+        Ok(stored.unwrap_or_default().accepted)
+    }
+
+    async fn accept_files(&self, hashes: &BTreeSet<String>) -> Result<(), DomainError> {
+        retry_contention(|| self.try_accept_files(hashes)).await?
+    }
+
+    async fn ids_without_project(&self, kind: ContentKind) -> Result<Vec<String>, DomainError> {
+        // Only this field is read, so no content reaches the command.
+        let documents = self
+            .db
+            .fluent()
+            .select()
+            .fields(["project_id"])
+            .from(collection_of(kind))
+            .query()
+            .await
+            .map_err(map_fs_err)?;
+        let mut ids = Vec::new();
+        for document in &documents {
+            let read: ProjectRef = FirestoreDb::deserialize_doc_to(document).map_err(map_fs_err)?;
+            if read.project_id.is_none_or(|id| id.is_empty())
+                && let Some((_, id)) = document.name.rsplit_once('/')
+            {
+                ids.push(id.to_owned());
+            }
+        }
+        ids.sort();
+        Ok(ids)
+    }
+
+    async fn add_default_project(
+        &self,
+        kind: ContentKind,
+        ids: &[String],
+    ) -> Result<usize, DomainError> {
+        let collection = collection_of(kind);
+        let mut written = 0;
+        for id in ids {
+            let wrote = retry_contention(|| self.set_default_project(collection, id)).await?;
+            written += usize::from(wrote);
+        }
+        Ok(written)
+    }
+
+    async fn active_agents_with_slug(&self, slugs: &[&str]) -> Result<Vec<String>, DomainError> {
+        let agents: Vec<AgentSlug> = self
+            .db
+            .fluent()
+            .select()
+            .fields(["id", "slug", "status"])
+            .from(COL_AGENTS)
+            .obj()
+            .query()
+            .await
+            .map_err(map_fs_err)?;
+        let mut ids: Vec<String> = agents
+            .into_iter()
+            .filter(|a| a.status == AgentStatus::Active && slugs.contains(&a.slug.as_str()))
+            .map(|a| a.id)
+            .collect();
+        ids.sort();
+        Ok(ids)
+    }
+}
+
+#[cfg(test)]
+#[path = "firestore_repo/backfill_write_tests.rs"]
+mod backfill_write_tests;
 
 #[cfg(test)]
 mod tests {

@@ -34,6 +34,10 @@ pub trait ArtifactStore: Send + Sync {
     async fn signed_download_url(&self, artifact_id: &str) -> Result<Option<String>, DomainError>;
 }
 
+mod backfill;
+
+pub use backfill::{FileBackfill, FileList, FileState};
+
 fn validate_artifact_id(artifact_id: &str) -> Result<(), DomainError> {
     if artifact_id.is_empty()
         || !artifact_id
