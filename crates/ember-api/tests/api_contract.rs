@@ -1223,6 +1223,24 @@ async fn memory_agent_write_rules(h: TestHarness) {
     assert_eq!(titles(&h, human, "").await, ["shared-human"]);
 }
 
+/// Query strings are percent-encoded on the wire: a bad scope is a 400, never a crash.
+#[tokio::test]
+async fn memory_scope_query_checks_input_without_panicking() {
+    let h = build_harness();
+    let human = h.allowed_token.clone();
+
+    // "abcd" then a three-byte character: the byte-based prefix check used to panic here.
+    let uri = "/api/v1/memories?scope=abcd%E4%B8%AD";
+    let (status, body) = send_json(&h.app, Method::GET, uri, Some(&human), None).await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+    assert_eq!(parse_json::<Value>(&body)["code"], "INVALID_INPUT");
+
+    // Valid non-ASCII agent ids and mixed case still work.
+    let uri = "/api/v1/memories?scope=AGENT%3A%E4%B8%AD%E6%96%87";
+    let (status, _) = send_json(&h.app, Method::GET, uri, Some(&human), None).await;
+    assert_eq!(status, StatusCode::OK);
+}
+
 async fn memory_human_access(h: TestHarness) {
     let a = new_agent(&h, "Alpha").await;
     let human = &h.allowed_token;
