@@ -55,6 +55,8 @@ workflows belong in a separate private repository. The server reads its
 configuration from environment variables and from an optional JSON file at
 `EMBER_CONFIG_PATH`; see `crates/ember-infra/src/config.rs`.
 
+Deploy the whole package folder that `weave build` writes (`weave-manifest.json` and the hash folder), and the `public` folder. See [Weave upgrades](docs/design/weave-upgrades.md).
+
 Set `EMBER_ALLOWED_UIDS` (comma-separated) or `allowed_uids` in the config file to the Firebase Auth UIDs that may use the hub. Without a list, every signed-in user gets `403 Forbidden` and the server writes a warning at startup. Only emulator mode works without a list. This also applies to a local run that does not use the Auth emulator.
 
 Set `EMBER_FIRESTORE_DATABASE`, or `firestore_database` in the config file, to use a Firestore database other than `(default)`. The variable wins over the file, and a blank value counts as not set. The server and the browser then use only that database. The server does not start when the ID is not `(default)` and breaks the [Firestore database ID rules](https://firebase.google.com/docs/firestore/manage-databases#database_id). Create the database first, and deploy `examples/hub/firestore.rules` and `firestore.indexes.json` to it: Firestore keeps rules and indexes per database, so the `firestore` entry of the deployment's `firebase.json` must name it (`"database": "named-db"`). The emulator applies the rules of `firebase.json` to every database and does not check indexes, so test those on a real project.
