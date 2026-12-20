@@ -11,6 +11,8 @@ use crate::project::same_project;
 pub enum MemoryActor {
     /// An allowlisted human.
     Human,
+    /// A human whose write names a project, which a stored entry must have.
+    PersonInProject(String),
     /// An agent, by id and with its one project.
     Agent { id: String, project_id: String },
 }
@@ -19,7 +21,7 @@ impl MemoryActor {
     /// Whether the entry may be returned to this actor.
     pub fn can_view(&self, entry: &MemoryEntry) -> bool {
         match self {
-            Self::Human => true,
+            Self::Human | Self::PersonInProject(_) => true,
             Self::Agent { id, project_id } => {
                 same_project(&entry.project_id, project_id)
                     && match &entry.scope {
@@ -67,6 +69,13 @@ pub fn authorize_memory_put(
         }
         if !actor.can_change(existing) {
             return Err(DomainError::Forbidden(SHARED_NOT_YOURS.into()));
+        }
+        if let MemoryActor::PersonInProject(named) = actor
+            && !same_project(named, &existing.project_id)
+        {
+            return Err(DomainError::ProjectFixed(
+                "the project of a memory cannot change".into(),
+            ));
         }
         entry.project_id.clone_from(&existing.project_id);
         entry.created_by.clone_from(&existing.created_by);

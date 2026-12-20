@@ -12,6 +12,10 @@ use ember_domain::{
     clamp_lease_secs, ensure_assignable, ensure_running_by, same_project, truncate_fcm_text,
     validate_next_step, verify_hash_ct,
 };
+use ember_domain::{
+    MAX_ACTIVE_PROJECTS, OPEN_TASK_STATUSES, cancel_for_archive, clean_name, ensure_project_open,
+    ensure_same_archive, start_archive, unarchive,
+};
 use tokio::sync::{Mutex, Notify, RwLock};
 
 use std::collections::BTreeSet;
@@ -19,8 +23,9 @@ use std::collections::BTreeSet;
 use ember_domain::{DEFAULT_PROJECT_ID, NewProject, Project, ProjectCounter, may_take, run_of};
 
 use crate::projects::{
-    ContentKind, ProjectAdmin, ProjectStore, accepted_with, count_projects, default_project,
-    no_free_slug, prepare_project, project_exists,
+    ContentKind, ProjectAdmin, ProjectStore, accepted_with, archivable, backfill_required,
+    count_projects, default_project, no_free_slug, prepare_project, project_exists, project_limit,
+    project_not_found, repeated_creation, room_for_project,
 };
 use crate::repo::{
     POLL_TASK_LIMIT, Polled, Repository, apply_thread_update, claimable_at_of, filter_memories,
@@ -48,6 +53,31 @@ struct StoreState {
 }
 
 impl StoreState {
+    fn project_mut(&mut self, id: &str) -> Result<&mut Project, DomainError> {
+        self.projects
+            .get_mut(id)
+            .ok_or_else(|| project_not_found(id))
+    }
+
+    fn task_mut(&mut self, id: &str) -> Result<&mut Task, DomainError> {
+        self.tasks
+            .get_mut(id)
+            .ok_or_else(|| DomainError::NotFound(format!("task {id}")))
+    }
+
+    /// Read under the lock of the write that depends on it.
+    fn ensure_open(&self, project_id: &str) -> Result<(), DomainError> {
+        ensure_project_open(self.projects.get(project_id))
+    }
+
+    /// The task of a request of an agent: its project is compared first, then
+    /// the status of the project.
+    fn agent_task(&mut self, id: &str, agent: AgentScope<'_>) -> Result<&mut Task, DomainError> {
+        agent.ensure_task(self.task_mut(id)?)?;
+        self.ensure_open(agent.project_id)?;
+        self.task_mut(id)
+    }
+
     /// Writes the run record of a task, under the lock of the write of the task.
     fn index(&mut self, task: &Task) {
         let agents: Vec<AgentProfile> = self.agents.values().cloned().collect();
@@ -118,62 +148,137 @@ impl InMemoryRepository {
 
 #[async_trait]
 impl ProjectAdmin for InMemoryRepository {
-    async fn create_project_as(&self, _new: NewProject) -> Result<(Project, bool), DomainError> {
-        unimplemented!()
+    async fn create_project_as(&self, new: NewProject) -> Result<(Project, bool), DomainError> {
+        let (mut project, candidates) = prepare_project(new)?;
+        let mut state = self.state.write().await;
+        if let Some(stored) = state.projects.get(&project.id) {
+            return repeated_creation(stored, &project).map(|stored| (stored, false));
+        }
+        let counter = room_for_project(
+            state.projects.get(DEFAULT_PROJECT_ID),
+            state.project_counter,
+        )?;
+        let slug = candidates
+            .into_iter()
+            .find(|slug| !state.project_slugs.contains(slug))
+            .ok_or_else(no_free_slug)?;
+        project.slug.clone_from(&slug);
+        state.project_slugs.insert(slug);
+        state.projects.insert(project.id.clone(), project.clone());
+        state.project_counter = Some(counter);
+        Ok((project, true))
     }
 
     async fn list_projects(&self) -> Result<Vec<Project>, DomainError> {
-        unimplemented!()
+        Ok(self.state.read().await.projects.values().cloned().collect())
     }
 
     async fn rename_project(
         &self,
-        _id: &str,
-        _name: &str,
-        _now: DateTime<Utc>,
+        id: &str,
+        name: &str,
+        now: DateTime<Utc>,
     ) -> Result<Project, DomainError> {
-        unimplemented!()
+        let name = clean_name(name)?;
+        let mut state = self.state.write().await;
+        if id == DEFAULT_PROJECT_ID && !state.projects.contains_key(id) {
+            state.project_slugs.insert("general".into());
+            state.projects.insert(id.to_owned(), default_project(now));
+        }
+        let project = state.project_mut(id)?;
+        project.name = name;
+        project.updated_at = now;
+        Ok(project.clone())
     }
 
     async fn archive_project(
         &self,
-        _id: &str,
-        _expected: Option<u64>,
-        _by: &str,
-        _now: DateTime<Utc>,
+        id: &str,
+        expected: Option<u64>,
+        by: &str,
+        now: DateTime<Utc>,
     ) -> Result<Project, DomainError> {
-        unimplemented!()
+        let mut state = self.state.write().await;
+        let mut counter = archivable(id, state.project_counter)?;
+        let project = state.project_mut(id)?;
+        if start_archive(project, expected, by, now)? {
+            let project = project.clone();
+            counter.active = counter.active.saturating_sub(1);
+            state.project_counter = Some(counter);
+            return Ok(project);
+        }
+        Ok(project.clone())
     }
 
-    async fn open_task_ids_in(&self, _project_id: &str) -> Result<Vec<String>, DomainError> {
-        unimplemented!()
+    async fn open_task_ids_in(&self, project_id: &str) -> Result<Vec<String>, DomainError> {
+        let ids = self
+            .state
+            .read()
+            .await
+            .tasks
+            .values()
+            .filter(|task| {
+                same_project(&task.project_id, project_id)
+                    && OPEN_TASK_STATUSES.contains(&task.status)
+            })
+            .map(|task| task.id.clone())
+            .collect();
+        self.pause("open_task_ids").await;
+        Ok(ids)
     }
 
     async fn cancel_task_for_archive(
         &self,
-        _task_id: &str,
-        _project_id: &str,
-        _archive_seq: u64,
-        _now: DateTime<Utc>,
+        task_id: &str,
+        project_id: &str,
+        archive_seq: u64,
+        now: DateTime<Utc>,
     ) -> Result<bool, DomainError> {
-        unimplemented!()
+        if self.hooks.lock().await.uncancellable.contains(task_id) {
+            return Err(DomainError::Busy("this task cannot be cancelled".into()));
+        }
+        let mut state = self.state.write().await;
+        ensure_same_archive(state.project_mut(project_id)?, archive_seq)?;
+        let task = state.task_mut(task_id)?;
+        if !cancel_for_archive(task, now) {
+            return Ok(false);
+        }
+        let task = task.clone();
+        state.index(&task);
+        Ok(true)
     }
 
     async fn finish_archive(
         &self,
-        _id: &str,
-        _archive_seq: u64,
-        _now: DateTime<Utc>,
+        id: &str,
+        archive_seq: u64,
+        now: DateTime<Utc>,
     ) -> Result<Project, DomainError> {
-        unimplemented!()
+        let mut state = self.state.write().await;
+        let project = state.project_mut(id)?;
+        ensure_same_archive(project, archive_seq)?;
+        project.cleanup_pending = false;
+        project.updated_at = now;
+        Ok(project.clone())
     }
 
     async fn unarchive_project(
         &self,
-        _id: &str,
-        _now: DateTime<Utc>,
+        id: &str,
+        now: DateTime<Utc>,
     ) -> Result<Project, DomainError> {
-        unimplemented!()
+        let mut state = self.state.write().await;
+        let mut counter = state.project_counter.ok_or_else(backfill_required)?;
+        let mut project = state.project_mut(id)?.clone();
+        if unarchive(&mut project, now)? {
+            if counter.active >= MAX_ACTIVE_PROJECTS {
+                return Err(project_limit());
+            }
+            counter.active += 1;
+            state.project_counter = Some(counter);
+            state.projects.insert(id.to_owned(), project.clone());
+        }
+        Ok(project)
     }
 }
 
@@ -489,6 +594,7 @@ impl Repository for InMemoryRepository {
         if let Some(thread) = state.threads.get(&task.thread_id) {
             task.project_id.clone_from(&thread.project_id);
         }
+        state.ensure_open(&task.project_id)?;
         if let Some(key) = task.idempotency_key.as_deref()
             && let Some(existing) = state.tasks.values().find(|t| {
                 t.thread_id == task.thread_id && t.idempotency_key.as_deref() == Some(key)
@@ -593,11 +699,7 @@ impl Repository for InMemoryRepository {
         now: DateTime<Utc>,
     ) -> Result<Task, DomainError> {
         let mut state = self.state.write().await;
-        let task = state
-            .tasks
-            .get_mut(task_id)
-            .ok_or_else(|| DomainError::NotFound(format!("task {task_id}")))?;
-        agent.ensure_task(task)?;
+        let task = state.agent_task(task_id, agent)?;
         can_claim_task(task, agent.id, now)?;
         let clamped = clamp_lease_secs(Some(lease_secs));
         task.status = TaskStatus::Running;
@@ -617,11 +719,7 @@ impl Repository for InMemoryRepository {
         now: DateTime<Utc>,
     ) -> Result<Task, DomainError> {
         let mut state = self.state.write().await;
-        let task = state
-            .tasks
-            .get_mut(task_id)
-            .ok_or_else(|| DomainError::NotFound(format!("task {task_id}")))?;
-        agent.ensure_task(task)?;
+        let task = state.agent_task(task_id, agent)?;
         ensure_running_by(task, agent.id)?;
         let next_step = validate_next_step(task)?;
         task.step_count = next_step;
@@ -644,11 +742,7 @@ impl Repository for InMemoryRepository {
         now: DateTime<Utc>,
     ) -> Result<Task, DomainError> {
         let mut state = self.state.write().await;
-        let task = state
-            .tasks
-            .get_mut(task_id)
-            .ok_or_else(|| DomainError::NotFound(format!("task {task_id}")))?;
-        agent.ensure_task(task)?;
+        let task = state.agent_task(task_id, agent)?;
         ensure_running_by(task, agent.id)?;
         task.status = TaskStatus::WaitingApproval;
         task.lease_expires_at = None;
@@ -676,6 +770,11 @@ impl Repository for InMemoryRepository {
             .tasks
             .get_mut(task_id)
             .ok_or_else(|| DomainError::NotFound(format!("task {task_id}")))?;
+        if req.approved {
+            let project_id = task.project_id.clone();
+            state.ensure_open(&project_id)?;
+        }
+        let task = state.task_mut(task_id)?;
         if task.status != TaskStatus::WaitingApproval {
             return Err(DomainError::Conflict(format!(
                 "task {task_id} is in status {:?}, expected WaitingApproval",
@@ -713,11 +812,7 @@ impl Repository for InMemoryRepository {
         now: DateTime<Utc>,
     ) -> Result<Task, DomainError> {
         let mut state = self.state.write().await;
-        let task = state
-            .tasks
-            .get_mut(task_id)
-            .ok_or_else(|| DomainError::NotFound(format!("task {task_id}")))?;
-        agent.ensure_task(task)?;
+        let task = state.agent_task(task_id, agent)?;
         ensure_running_by(task, agent.id)?;
         task.status = TaskStatus::Completed;
         task.result_summary = Some(req.result_summary);
@@ -726,6 +821,8 @@ impl Repository for InMemoryRepository {
         task.updated_at = now;
         let task = task.clone();
         state.index(&task);
+        drop(state);
+        self.pause("task_completed").await;
         Ok(task)
     }
 
@@ -737,11 +834,7 @@ impl Repository for InMemoryRepository {
         now: DateTime<Utc>,
     ) -> Result<Task, DomainError> {
         let mut state = self.state.write().await;
-        let task = state
-            .tasks
-            .get_mut(task_id)
-            .ok_or_else(|| DomainError::NotFound(format!("task {task_id}")))?;
-        agent.ensure_task(task)?;
+        let task = state.agent_task(task_id, agent)?;
         ensure_running_by(task, agent.id)?;
         task.status = TaskStatus::Failed;
         task.error_msg = Some(req.error_msg);

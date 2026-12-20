@@ -7,6 +7,7 @@ pub mod handlers_human;
 pub mod handlers_shared;
 mod input;
 mod presence;
+mod projects;
 pub mod router;
 pub mod state;
 

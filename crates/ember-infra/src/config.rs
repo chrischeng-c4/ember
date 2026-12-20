@@ -238,7 +238,7 @@ impl EmberRuntimeConfig {
         let use_in_memory_repo = explicit_in_memory
             || (!explicit_firestore && !running_on_cloud_run && firestore_emulator_host.is_none());
 
-        let projects_enabled = false;
+        let projects_enabled = env_non_empty("EMBER_PROJECTS").is_some_and(|v| v == "on");
 
         Ok(Self {
             project_id,

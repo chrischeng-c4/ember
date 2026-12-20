@@ -828,12 +828,31 @@ async fn people_read_and_take_away_but_do_not_add() {
     }
     let memory = json!({"scope": "shared", "title": "m", "summary": "s", "project_id": ATLAS});
     let stored = hub.ok("/api/v1/memories", memory.clone()).await;
-    // Archived, with the tasks still waiting.
-    hub.repo
-        .archive_project(ATLAS, None, PERSON, Utc::now())
-        .await
-        .unwrap();
+    // Archived, with the tasks still waiting: the cleanup is held up.
+    let gate = hub.repo.pause_at("open_task_ids").await;
+    let (cleanup, ()) = tokio::join!(hub.archive(ATLAS, Value::Null), async {
+        gate.reached().await;
+        refusals(&hub, &thread, &tasks, &memory, &stored).await;
+        gate.resume();
+    });
+    assert_eq!(cleanup.0, 200);
 
+    let uri = format!("/api/v1/threads/{thread}");
+    let messages = format!("{uri}/messages");
+    assert_eq!(hub.get(&uri).await.0, 200);
+    assert_eq!(hub.get(&messages).await.1, json!([]));
+    assert_eq!(hub.post(&format!("{uri}/read"), Value::Null).await.0, 200);
+    let revoke = format!("/api/v1/agents/{}/revoke", agent.id);
+    assert_eq!(hub.post(&revoke, Value::Null).await.0, 200);
+    let memory = format!("/api/v1/memories/{}", stored["id"].as_str().unwrap());
+    let got = hub
+        .send(Method::DELETE, &memory, &hub.person, Value::Null)
+        .await;
+    assert_eq!(got.0, 204);
+}
+
+/// What a person can and cannot do while two tasks of the project still wait.
+async fn refusals(hub: &Hub, thread: &str, tasks: &[String], memory: &Value, stored: &Value) {
     let archived = is(409, "PROJECT_ARCHIVED");
     let approve = format!("/api/v1/tasks/{}/approve", tasks[0]);
     assert_eq!(hub.refused(&approve, Value::Null).await, archived);
@@ -854,6 +873,7 @@ async fn people_read_and_take_away_but_do_not_add() {
     let dispatch = json!({"content": "go", "dispatch_task": {}});
     let mut change = memory.clone();
     change["id"] = stored["id"].clone();
+    let memory = memory.clone();
     for (uri, body) in [
         (
             "/api/v1/threads".to_owned(),
@@ -885,17 +905,6 @@ async fn people_read_and_take_away_but_do_not_add() {
         )
         .await;
     assert_eq!(code(upload), archived);
-
-    assert_eq!(hub.get(&uri).await.0, 200);
-    assert_eq!(hub.get(&messages).await.1, json!([]));
-    assert_eq!(hub.post(&format!("{uri}/read"), Value::Null).await.0, 200);
-    let revoke = format!("/api/v1/agents/{}/revoke", agent.id);
-    assert_eq!(hub.post(&revoke, Value::Null).await.0, 200);
-    let memory = format!("/api/v1/memories/{}", stored["id"].as_str().unwrap());
-    let got = hub
-        .send(Method::DELETE, &memory, &hub.person, Value::Null)
-        .await;
-    assert_eq!(got.0, 204);
 }
 
 #[tokio::test]

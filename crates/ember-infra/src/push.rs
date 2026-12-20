@@ -119,11 +119,15 @@ pub(crate) fn build_fcm_payload(token: &str, event: &PushEvent) -> serde_json::V
         .saturating_sub(title.len())
         .saturating_sub(event.event_type.len())
         .saturating_sub(event.thread_id.as_deref().map_or(0, str::len))
-        .saturating_sub(event.task_id.as_deref().map_or(0, str::len));
+        .saturating_sub(event.task_id.as_deref().map_or(0, str::len))
+        .saturating_sub(event.project_id.as_deref().map_or(0, str::len));
     let body = truncate_fcm_text(&event.body, body_budget);
 
     let mut data = BTreeMap::new();
     data.insert("event_type", event.event_type.as_str());
+    if let Some(project_id) = event.project_id.as_deref() {
+        data.insert("project_id", project_id);
+    }
     if let Some(thread_id) = event.thread_id.as_deref() {
         data.insert("thread_id", thread_id);
     }

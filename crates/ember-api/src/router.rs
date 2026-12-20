@@ -9,6 +9,7 @@ use weave_firebase::AppCheck;
 use crate::handlers_agent;
 use crate::handlers_human;
 use crate::handlers_shared;
+use crate::projects;
 use crate::state::AppState;
 
 const MAX_ARTIFACT_BODY_BYTES: usize = 25 * 1024 * 1024;
@@ -25,6 +26,19 @@ pub fn router(state: Arc<AppState>, app_check: Option<AppCheck>) -> Router {
 
     let human_routes = Router::new()
         .route("/me", get(handlers_human::get_me))
+        .route(
+            "/projects",
+            get(projects::list_projects).post(projects::create_project),
+        )
+        .route(
+            "/projects/{id}",
+            get(projects::get_project).patch(projects::rename_project),
+        )
+        .route("/projects/{id}/archive", post(projects::archive_project))
+        .route(
+            "/projects/{id}/unarchive",
+            post(projects::unarchive_project),
+        )
         .route(
             "/agents",
             get(handlers_human::list_agents).post(handlers_human::create_agent),

@@ -40,6 +40,13 @@ rules_version = '2';
 //   - Which agents a poll offers each task to (server only).
 //   - Access: Backend Service Account ONLY (`allow read, write: if false;`).
 //
+// Collection: projects/{projectId}
+//   - Projects, for the switcher and the screens.
+//   - Access: Allowlisted humans read-only; all client writes denied.
+//
+// Collections: project_slugs/{slug}, project_counters/{counterId}
+//   - Access: Backend Service Account ONLY (`allow read, write: if false;`).
+//
 // Collection: threads/{threadId}
 //   - Conversation threads shared between the two allowlisted humans & agents.
 //   - Access: Allowlisted humans read-only; all client writes denied.
@@ -117,6 +124,20 @@ service cloud.firestore {
 
     // The index of the tasks for the poll of the agents.
     match /task_runs/{taskId} {
+      allow read, write: if false;
+    }
+
+    match /projects/{projectId} {
+      allow read: if isAllowedHuman();
+      allow write: if false;
+    }
+
+    // Reserved slugs and the numbers of projects (server only).
+    match /project_slugs/{slug} {
+      allow read, write: if false;
+    }
+
+    match /project_counters/{counterId} {
       allow read, write: if false;
     }
 

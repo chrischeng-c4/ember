@@ -176,8 +176,12 @@ pub const OPEN_TASK_STATUSES: [TaskStatus; 3] = [
 
 /// Refuses work in an archived project. A project without a document is active.
 pub fn ensure_project_open(project: Option<&Project>) -> Result<(), DomainError> {
-    let _ = project;
-    unimplemented!()
+    match project {
+        Some(project) if project.status == ProjectStatus::Archived => Err(
+            DomainError::ProjectArchived("this project is archived".into()),
+        ),
+        _ => Ok(()),
+    }
 }
 
 /// The project of new content of a person: the one named, else General while
@@ -186,14 +190,24 @@ pub fn choose_project(
     named: Option<&str>,
     counter: Option<ProjectCounter>,
 ) -> Result<String, DomainError> {
-    let _ = (named, counter);
-    unimplemented!()
+    if let Some(named) = named.filter(|id| !id.is_empty()) {
+        return Ok(named.to_owned());
+    }
+    if counter.is_some_and(|counter| counter.active > 1) {
+        return Err(DomainError::ProjectNotChosen(
+            "Reload this page to choose a project.".into(),
+        ));
+    }
+    Ok(DEFAULT_PROJECT_ID.to_owned())
 }
 
 /// Whether a client may give a new project this id.
 pub fn is_new_project_id(id: &str) -> bool {
-    let _ = id;
-    unimplemented!()
+    id.len() == 36
+        && id.char_indices().all(|(at, c)| match at {
+            8 | 13 | 18 | 23 => c == '-',
+            _ => matches!(c, '0'..='9' | 'a'..='f'),
+        })
 }
 
 /// The first step of an archive request. `expected` is the `archive_seq` of the
@@ -205,26 +219,63 @@ pub fn start_archive(
     by: &str,
     now: DateTime<Utc>,
 ) -> Result<bool, DomainError> {
-    let _ = (project, expected, by, now);
-    unimplemented!()
+    let over = || DomainError::Conflict("this archive is over".into());
+    if project.status == ProjectStatus::Archived {
+        return match expected {
+            Some(seq) if seq != project.archive_seq => Err(over()),
+            _ => Ok(false),
+        };
+    }
+    if expected.is_some() {
+        return Err(over());
+    }
+    project.status = ProjectStatus::Archived;
+    project.cleanup_pending = true;
+    project.archive_seq += 1;
+    project.archived_at = Some(now);
+    project.archived_by = Some(by.to_owned());
+    project.updated_at = now;
+    Ok(true)
 }
 
 /// Every later transaction of an archive goes on only if it is still that one.
 pub fn ensure_same_archive(project: &Project, archive_seq: u64) -> Result<(), DomainError> {
-    let _ = (project, archive_seq);
-    unimplemented!()
+    if project.status == ProjectStatus::Archived && project.archive_seq == archive_seq {
+        Ok(())
+    } else {
+        Err(DomainError::Conflict("this archive is over".into()))
+    }
 }
 
 /// `true` if the project was changed.
 pub fn unarchive(project: &mut Project, now: DateTime<Utc>) -> Result<bool, DomainError> {
-    let _ = (project, now);
-    unimplemented!()
+    if project.status == ProjectStatus::Active {
+        return Ok(false);
+    }
+    if project.cleanup_pending {
+        return Err(DomainError::ProjectCleanupPending(
+            "tasks of this project are still being cancelled".into(),
+        ));
+    }
+    project.status = ProjectStatus::Active;
+    project.archived_at = None;
+    project.archived_by = None;
+    project.updated_at = now;
+    Ok(true)
 }
 
 /// Cancels a task of an archived project. `false` if it has ended already.
 pub fn cancel_for_archive(task: &mut Task, now: DateTime<Utc>) -> bool {
-    let _ = (task, now);
-    unimplemented!()
+    if task.status.is_terminal() {
+        return false;
+    }
+    task.cancelled_while_running = task.status == TaskStatus::Running;
+    task.cancel_reason = Some(CANCEL_REASON_PROJECT_ARCHIVED.to_owned());
+    task.status = TaskStatus::Cancelled;
+    task.claimed_by_agent_id = None;
+    task.lease_expires_at = None;
+    task.updated_at = now;
+    true
 }
 
 /// The `candidates` that name an agent of `project_id`, in their order, each
