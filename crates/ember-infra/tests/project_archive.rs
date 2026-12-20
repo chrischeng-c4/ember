@@ -25,6 +25,8 @@ enum Op {
     Checkpoint,
     Ask,
     Approve,
+    /// Not in [`OPS`] of the first scenario: it ends the task, so a person may.
+    Reject,
     Complete,
     Fail,
 }
@@ -121,7 +123,7 @@ async fn prepared(repo: &dyn Repository, op: Op) -> Task {
         .claim_task(&task.id, scope(), 600, Utc::now())
         .await
         .unwrap();
-    if op != Op::Approve {
+    if !matches!(op, Op::Approve | Op::Reject) {
         return task;
     }
     repo.request_task_approval(&task.id, scope(), ask(), Utc::now())
@@ -140,9 +142,9 @@ async fn run(repo: &dyn Repository, op: Op, task: &Task) -> Result<Task, DomainE
             repo.checkpoint_task(id, scope(), req, now).await
         }
         Op::Ask => repo.request_task_approval(id, scope(), ask(), now).await,
-        Op::Approve => {
+        Op::Approve | Op::Reject => {
             let req = DecideApprovalRequest {
-                approved: true,
+                approved: op == Op::Approve,
                 comment: None,
             };
             repo.decide_task_approval(id, "u", req, now).await
@@ -427,6 +429,21 @@ async fn an_unarchive_waits_for_the_cleanup(new: impl AsyncFn() -> Store) {
     assert_eq!((stored.archived_at, stored.archived_by), (None, None));
 }
 
+async fn a_person_can_still_reject_in_an_archived_project(new: impl AsyncFn() -> Store) {
+    let repo = seeded(new().await).await;
+    let task = prepared(&*repo, Op::Reject).await;
+    repo.archive_project(PROJECT, None, "u", Utc::now())
+        .await
+        .unwrap();
+    let rejected = run(&*repo, Op::Reject, &task).await.expect("reject");
+    assert_eq!(rejected.status, TaskStatus::Cancelled);
+    assert_eq!(rejected.cancel_reason, None, "the person ended it");
+    assert_eq!(repo.get_task(&task.id).await.unwrap(), rejected);
+    let record = repo.get_task_run(&task.id).await.unwrap().unwrap();
+    assert_eq!(record.status, TaskStatus::Cancelled);
+    assert!(record.poll_keys.is_empty() && record.claimable_at.is_none());
+}
+
 macro_rules! on_both {
     ($($name:ident),+ $(,)?) => {
         mod in_memory {
@@ -458,4 +475,5 @@ on_both!(
     an_archived_project_takes_no_new_agent,
     a_project_is_created_once_and_renamed,
     an_unarchive_waits_for_the_cleanup,
+    a_person_can_still_reject_in_an_archived_project,
 );

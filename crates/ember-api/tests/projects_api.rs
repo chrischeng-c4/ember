@@ -695,6 +695,25 @@ async fn a_task_that_ends_during_the_cleanup_counts_as_done() {
     assert_eq!(hub.task_of(&tasks[0]).await.get("cancel_reason"), None);
 }
 
+/// The project is archived and its tasks are not cancelled yet.
+#[tokio::test]
+async fn a_poll_before_the_cleanup_gives_no_task() {
+    let (hub, agent, _, tasks) = atlas(2).await;
+    let poll = async || {
+        let uri = "/api/v1/agent/poll";
+        hub.send(Method::GET, uri, &agent.key, Value::Null).await.1
+    };
+    assert_eq!(poll().await["tasks"].as_array().map(Vec::len), Some(2));
+    let gate = hub.repo.pause_at("open_task_ids").await;
+    let (archived, ()) = tokio::join!(hub.archive(ATLAS, Value::Null), async {
+        gate.reached().await;
+        assert_eq!(hub.task_of(&tasks[0]).await["status"], "queued");
+        assert_eq!(poll().await["tasks"], json!([]));
+        gate.resume();
+    });
+    assert_eq!(archived.0, 200);
+}
+
 /// A's request is in the middle of its cleanup while B unarchives, a task
 /// starts and C archives.
 #[tokio::test]

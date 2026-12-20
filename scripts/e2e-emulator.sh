@@ -654,6 +654,8 @@ assert_cli_fails_with_status "409" "reply in an archived project" \
   atlas reply "${ATLAS_THREAD}" "hello"
 assert_rules 200 "allowed UID reads projects" -H "${BROWSER_AUTH}" "${FS_DOCS_URL}/projects"
 assert_rules 403 "signed out cannot read projects" "${FS_DOCS_URL}/projects"
+assert_rules 403 "other UID cannot read projects" \
+  -H "Authorization: Bearer $(rules_token intruder)" "${FS_DOCS_URL}/projects"
 assert_rules 403 "allowed UID cannot write a project" -X PATCH -H "${BROWSER_AUTH}" \
   -H "Content-Type: application/json" -d '{"fields":{}}' "${FS_DOCS_URL}/projects/${ATLAS_PROJECT}"
 assert_rules 403 "allowed UID cannot read project counters" -H "${BROWSER_AUTH}" \
