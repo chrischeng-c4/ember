@@ -1,12 +1,13 @@
 use async_trait::async_trait;
 use chrono::{DateTime, Duration, Utc};
 use ember_domain::{
-    AgentProfile, AgentScope, AgentSecret, AgentStatus, ApprovalDecision, ApprovalRequest,
-    AskApprovalRequest, CheckpointTaskRequest, CompleteTaskRequest, DecideApprovalRequest,
-    DeviceRegistration, DomainError, FailTaskRequest, MemoryActor, MemoryEntry, MemoryQuery,
-    Message, Task, TaskStatus, Thread, UpdateThreadRequest, authorize_memory_delete,
-    authorize_memory_put, authorize_memory_update, can_claim_task, clamp_lease_secs,
-    device_id_for_token, ensure_running_by, truncate_fcm_text, validate_next_step, verify_hash_ct,
+    AgentPresence, AgentProfile, AgentScope, AgentSecret, AgentStatus, ApprovalDecision,
+    ApprovalRequest, AskApprovalRequest, CheckpointTaskRequest, CompleteTaskRequest,
+    DecideApprovalRequest, DeviceRegistration, DomainError, FailTaskRequest, MemoryActor,
+    MemoryEntry, MemoryQuery, Message, Task, TaskRun, TaskStatus, Thread, UpdateThreadRequest,
+    authorize_memory_delete, authorize_memory_put, authorize_memory_update, can_claim_task,
+    clamp_lease_secs, device_id_for_token, ensure_running_by, truncate_fcm_text,
+    validate_next_step, verify_hash_ct,
 };
 use firestore::errors::FirestoreError;
 use firestore::{
@@ -16,7 +17,7 @@ use firestore::{
 use gcloud_sdk::{ExternalJwtFunctionSource, SecretValue, Token, TokenSourceType};
 use uuid::Uuid;
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::hash::{DefaultHasher, Hash, Hasher};
 use std::sync::Arc;
 
@@ -31,7 +32,7 @@ use crate::projects::{
     ContentKind, ProjectStore, accepted_with, count_projects, default_project, no_free_slug,
     prepare_project, project_exists,
 };
-use crate::repo::{Repository, apply_thread_update, filter_memories, is_poll_claimable};
+use crate::repo::{Polled, Repository, apply_thread_update, filter_memories};
 
 const COL_AGENTS: &str = "agents";
 const COL_AGENT_SECRETS: &str = "agent_secrets";
@@ -1161,26 +1162,32 @@ impl Repository for FirestoreRepository {
         retry_contention(|| self.try_revoke_agent(agent_id, now)).await?
     }
 
-    async fn touch_agent_poll(
+    async fn mark_mentions_read(
         &self,
-        agent_id: &str,
-        now: DateTime<Utc>,
-    ) -> Result<AgentProfile, DomainError> {
-        let mut profile = self.get_agent(agent_id).await?;
-        profile.last_polled_at = Some(now);
-        profile.updated_at = now;
-        // Only these two fields: the rest of what was read may be stale by now.
-        self.db
-            .fluent()
-            .update()
-            .fields(["last_polled_at", "updated_at"])
-            .in_col(COL_AGENTS)
-            .precondition(FirestoreWritePrecondition::Exists(true))
-            .document_id(agent_id)
-            .object(&profile)
-            .execute::<AgentProfile>()
-            .await
-            .map_err(map_fs_err)
+        _agent_id: &str,
+        _read_up_to: DateTime<Utc>,
+    ) -> Result<(), DomainError> {
+        Ok(())
+    }
+
+    async fn put_presence(
+        &self,
+        _agent_id: &str,
+        _presence: AgentPresence,
+    ) -> Result<(), DomainError> {
+        Ok(())
+    }
+
+    async fn get_presence(&self, _agent_id: &str) -> Result<Option<AgentPresence>, DomainError> {
+        Ok(None)
+    }
+
+    async fn list_presence(&self) -> Result<HashMap<String, AgentPresence>, DomainError> {
+        Ok(HashMap::new())
+    }
+
+    async fn get_task_run(&self, _task_id: &str) -> Result<Option<TaskRun>, DomainError> {
+        Ok(None)
     }
 
     // -------------------------------------------------------------------------
@@ -1369,24 +1376,10 @@ impl Repository for FirestoreRepository {
 
     async fn poll_claimable_tasks(
         &self,
-        agent: AgentScope<'_>,
-        now: DateTime<Utc>,
-    ) -> Result<Vec<Task>, DomainError> {
-        let tasks: Vec<Task> = self
-            .db
-            .fluent()
-            .select()
-            .from(COL_TASKS)
-            .obj()
-            .query()
-            .await
-            .map_err(map_fs_err)?;
-        let mut claimable: Vec<Task> = tasks
-            .into_iter()
-            .filter(|t| is_poll_claimable(t, agent, now))
-            .collect();
-        claimable.sort_by_key(|a| a.created_at);
-        Ok(claimable)
+        _agent: &AgentProfile,
+        _now: DateTime<Utc>,
+    ) -> Result<Polled, DomainError> {
+        Ok(Polled::default())
     }
 
     async fn claim_task(
@@ -2357,3 +2350,21 @@ mod tests {
         assert_eq!((first, second), (Ok(()), Ok(())));
     }
 }
+
+impl FirestoreRepository {
+    /// Brings the run record of one task in step with it, in one transaction.
+    /// `between` runs after the reads and before the write.
+    pub(crate) async fn try_backfill_run(
+        &self,
+        _task_id: &str,
+        _now: DateTime<Utc>,
+        between: impl Future<Output = ()>,
+    ) -> Result<(), DomainError> {
+        between.await;
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+#[path = "firestore_repo/run_write_tests.rs"]
+mod run_write_tests;

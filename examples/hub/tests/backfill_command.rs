@@ -43,6 +43,10 @@ fn wrong_arguments_end_with_2_and_start_no_server() {
         &["projects", "backfill", "--check", "--dry-run"],
         &["projects", "backfill", "--accept-files"],
         &["projects", "backfill", "--check", "--accept-files", "f"],
+        &["tasks"],
+        &["tasks", "backfill-run"],
+        &["tasks", "backfill-runs", "--check"],
+        &["tasks", "backfill-runs", "--dry-run", "extra"],
     ] {
         let output = hub(args, &[]);
         assert_eq!(output.status.code(), Some(2), "{args:?}");
@@ -55,6 +59,22 @@ fn without_a_database_it_refuses_to_run() {
     for args in [
         &["projects", "backfill"][..],
         &["projects", "backfill", "--check"],
+    ] {
+        let output = hub(args, &[]);
+        assert_eq!(output.status.code(), Some(1), "{args:?}");
+        assert!(
+            stderr(&output).contains("EMBER_USE_FIRESTORE"),
+            "{}",
+            stderr(&output)
+        );
+    }
+}
+
+#[test]
+fn backfill_runs_without_a_database_refuses_to_run() {
+    for args in [
+        &["tasks", "backfill-runs"][..],
+        &["tasks", "backfill-runs", "--dry-run"],
     ] {
         let output = hub(args, &[]);
         assert_eq!(output.status.code(), Some(1), "{args:?}");

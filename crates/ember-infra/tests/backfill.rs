@@ -150,6 +150,8 @@ fn agent(id: &str, slug: &str, project_id: &str) -> (AgentProfile, AgentSecret) 
         created_at: at(),
         updated_at: at(),
         revoked_at: None,
+        mentions_read_at: None,
+        machine_id: None,
     };
     let secret = AgentSecret {
         agent_id: id.into(),
@@ -922,9 +924,9 @@ async fn a_run_during_writes_loses_no_change_on_firestore() {
             repo.claim_task("task", agent, 60, Utc::now())
                 .await
                 .expect("claim");
-            repo.touch_agent_poll("agent", Utc::now())
+            repo.mark_mentions_read("agent", Utc::now())
                 .await
-                .expect("poll");
+                .expect("cursor");
         };
         let files = Files::default();
         let (report, ()) = tokio::join!(run(&hub, &files, Mode::Run), writes);
@@ -941,7 +943,7 @@ async fn a_run_during_writes_loses_no_change_on_firestore() {
         let task = repo.get_task("task").await.expect("task");
         assert_eq!(task.status, TaskStatus::Running);
         let agent = repo.get_agent("agent").await.expect("agent");
-        assert!(agent.last_polled_at.is_some());
+        assert!(agent.mentions_read_at.is_some());
         assert!(hub.missing().await.iter().all(|(_, ids)| ids.is_empty()));
     }
 }

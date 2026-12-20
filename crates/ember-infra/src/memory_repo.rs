@@ -4,13 +4,13 @@ use std::sync::Arc;
 use async_trait::async_trait;
 use chrono::{DateTime, Duration, Utc};
 use ember_domain::{
-    AgentProfile, AgentScope, AgentSecret, AgentStatus, ApprovalDecision, ApprovalRequest,
-    AskApprovalRequest, CheckpointTaskRequest, CompleteTaskRequest, DecideApprovalRequest,
-    DeviceRegistration, DomainError, FailTaskRequest, MemoryActor, MemoryEntry, MemoryQuery,
-    Message, Task, TaskStatus, Thread, UpdateThreadRequest, authorize_memory_delete,
-    authorize_memory_put, authorize_memory_update, can_claim_task, clamp_lease_secs,
-    ensure_assignable, ensure_running_by, same_project, truncate_fcm_text, validate_next_step,
-    verify_hash_ct,
+    AgentPresence, AgentProfile, AgentScope, AgentSecret, AgentStatus, ApprovalDecision,
+    ApprovalRequest, AskApprovalRequest, CheckpointTaskRequest, CompleteTaskRequest,
+    DecideApprovalRequest, DeviceRegistration, DomainError, FailTaskRequest, MemoryActor,
+    MemoryEntry, MemoryQuery, Message, Task, TaskRun, TaskStatus, Thread, UpdateThreadRequest,
+    authorize_memory_delete, authorize_memory_put, authorize_memory_update, can_claim_task,
+    clamp_lease_secs, ensure_assignable, ensure_running_by, same_project, truncate_fcm_text,
+    validate_next_step, verify_hash_ct,
 };
 use tokio::sync::RwLock;
 
@@ -22,7 +22,7 @@ use crate::projects::{
     ContentKind, ProjectStore, accepted_with, count_projects, default_project, no_free_slug,
     prepare_project, project_exists,
 };
-use crate::repo::{Repository, apply_thread_update, filter_memories, is_poll_claimable};
+use crate::repo::{Polled, Repository, apply_thread_update, filter_memories};
 
 const PREVIEW_MAX_BYTES: usize = 160;
 
@@ -174,19 +174,32 @@ impl Repository for InMemoryRepository {
         Ok(updated)
     }
 
-    async fn touch_agent_poll(
+    async fn mark_mentions_read(
         &self,
-        agent_id: &str,
-        now: DateTime<Utc>,
-    ) -> Result<AgentProfile, DomainError> {
-        let mut state = self.state.write().await;
-        let profile = state
-            .agents
-            .get_mut(agent_id)
-            .ok_or_else(|| DomainError::NotFound(format!("agent {agent_id}")))?;
-        profile.last_polled_at = Some(now);
-        profile.updated_at = now;
-        Ok(profile.clone())
+        _agent_id: &str,
+        _read_up_to: DateTime<Utc>,
+    ) -> Result<(), DomainError> {
+        Ok(())
+    }
+
+    async fn put_presence(
+        &self,
+        _agent_id: &str,
+        _presence: AgentPresence,
+    ) -> Result<(), DomainError> {
+        Ok(())
+    }
+
+    async fn get_presence(&self, _agent_id: &str) -> Result<Option<AgentPresence>, DomainError> {
+        Ok(None)
+    }
+
+    async fn list_presence(&self) -> Result<HashMap<String, AgentPresence>, DomainError> {
+        Ok(HashMap::new())
+    }
+
+    async fn get_task_run(&self, _task_id: &str) -> Result<Option<TaskRun>, DomainError> {
+        Ok(None)
     }
 
     async fn create_thread(&self, thread: Thread) -> Result<Thread, DomainError> {
@@ -399,18 +412,10 @@ impl Repository for InMemoryRepository {
 
     async fn poll_claimable_tasks(
         &self,
-        agent: AgentScope<'_>,
-        now: DateTime<Utc>,
-    ) -> Result<Vec<Task>, DomainError> {
-        let state = self.state.read().await;
-        let mut tasks: Vec<Task> = state
-            .tasks
-            .values()
-            .filter(|t| is_poll_claimable(t, agent, now))
-            .cloned()
-            .collect();
-        tasks.sort_by_key(|a| a.created_at);
-        Ok(tasks)
+        _agent: &AgentProfile,
+        _now: DateTime<Utc>,
+    ) -> Result<Polled, DomainError> {
+        Ok(Polled::default())
     }
 
     async fn claim_task(
@@ -847,6 +852,14 @@ mod tests {
         }
     }
 
+    fn sample_agent(id: &str) -> AgentProfile {
+        serde_json::from_value(json!({
+            "id": id, "name": id, "slug": id, "status": "active", "key_prefix": "emb_",
+            "created_at": Utc::now(), "updated_at": Utc::now(),
+        }))
+        .expect("agent")
+    }
+
     fn general(id: &str) -> AgentScope<'_> {
         AgentScope {
             id,
@@ -935,6 +948,17 @@ mod tests {
     async fn approval_resume_and_rejection_flows() {
         let repo = InMemoryRepository::new();
         let now = Utc::now();
+        for id in ["agent-a", "agent-b"] {
+            let (_, key_prefix, key_hash) = generate_api_key();
+            let secret = AgentSecret {
+                agent_id: id.into(),
+                key_hash,
+                key_prefix,
+                created_at: now,
+                revoked_at: None,
+            };
+            repo.create_agent(sample_agent(id), secret).await.unwrap();
+        }
         repo.create_task(sample_task("task-approve", "thread-1", 5, None))
             .await
             .unwrap();
@@ -977,15 +1001,15 @@ mod tests {
 
         // agent-a sees it in poll_claimable_tasks; agent-b does not.
         let for_a = repo
-            .poll_claimable_tasks(general("agent-a"), now + Duration::seconds(3))
+            .poll_claimable_tasks(&sample_agent("agent-a"), now + Duration::seconds(3))
             .await
             .unwrap();
-        assert_eq!(for_a.len(), 1);
+        assert_eq!(for_a.tasks.len(), 1);
         let for_b = repo
-            .poll_claimable_tasks(general("agent-b"), now + Duration::seconds(3))
+            .poll_claimable_tasks(&sample_agent("agent-b"), now + Duration::seconds(3))
             .await
             .unwrap();
-        assert!(for_b.is_empty());
+        assert!(for_b.tasks.is_empty());
 
         // Rejection path transitions to Cancelled.
         repo.create_task(sample_task("task-reject", "thread-1", 5, None))
@@ -1061,6 +1085,8 @@ mod tests {
             created_at: now,
             updated_at: now,
             revoked_at: None,
+            mentions_read_at: None,
+            machine_id: None,
         };
         let secret = AgentSecret {
             agent_id: "agent-1".into(),

@@ -1441,6 +1441,8 @@ fn stored_agent(id: &str, revoked: bool) -> (AgentProfile, AgentSecret) {
         created_at: now,
         updated_at: now,
         revoked_at: None,
+        mentions_read_at: None,
+        machine_id: None,
     };
     let secret = AgentSecret {
         agent_id: id.to_owned(),
@@ -1491,7 +1493,7 @@ async fn poll_keeps_a_concurrent_revoke(_h: TestHarness, repo: Arc<dyn Repositor
                 tokio::spawn(async move {
                     for _ in 0..8 {
                         // A poll may lose to the revoke; only the stored state matters.
-                        let _ = repo.touch_agent_poll(&id, Utc::now()).await;
+                        let _ = repo.mark_mentions_read(&id, Utc::now()).await;
                     }
                 })
             })
@@ -1688,7 +1690,7 @@ async fn firestore_poll_does_not_recreate_a_deleted_agent() {
         .await
         .expect("delete");
 
-    let result = repo.touch_agent_poll("gone", Utc::now()).await;
+    let result = repo.mark_mentions_read("gone", Utc::now()).await;
     assert!(
         matches!(result, Err(DomainError::NotFound(_))),
         "{result:?}"

@@ -59,6 +59,9 @@ fn apply_agents(state: WorkspaceState, seq: u64, reply: Result<Vec<AgentProfile>
     }
 }
 
+/// Takes the times of changed `agent_presence` documents. No list is loaded.
+pub(super) fn apply_presence(_state: WorkspaceState, _changed: Vec<(String, serde_json::Value)>) {}
+
 /// Forgets what belongs to the user who signs out.
 pub(super) fn reset_agents(state: WorkspaceState) {
     state.session.1.update(|n| *n += 1);
@@ -531,6 +534,8 @@ mod tests {
             created_at: Utc::now(),
             updated_at: Utc::now(),
             revoked_at: None,
+            mentions_read_at: None,
+            machine_id: None,
         }
     }
 
@@ -740,5 +745,56 @@ mod tests {
         assert!(out.contains("Last polled: <time "), "{out}");
         assert_eq!(out.matches("<time ").count(), 2, "{out}");
         assert!(!out.contains("UTC"), "{out}");
+    }
+
+    fn seen(id: &str, time: &str) -> (String, serde_json::Value) {
+        (id.to_owned(), serde_json::json!({ "last_seen_at": time }))
+    }
+
+    #[test]
+    fn presence_moves_last_polled_without_a_load_of_the_list() {
+        let mut stored = agent("a1", "Bot", AgentStatus::Active);
+        stored.last_polled_at = Some("2020-01-01T00:00:00Z".parse().unwrap());
+        let state = loaded(vec![stored, agent("a2", "Other", AgentStatus::Active)]);
+        let requested = state.agents_requested.0.get_untracked();
+        let before = list(state);
+        assert!(before.contains("2020-01-01"), "{before}");
+        assert!(before.contains("Never polled"), "{before}");
+
+        apply_presence(state, vec![seen("a1", "2026-05-06T07:08:09Z")]);
+        let after = list(state);
+        assert!(after.contains("2026-05-06"), "{after}");
+        assert!(!after.contains("2020-01-01"), "{after}");
+        assert!(after.contains("Never polled"), "the other one: {after}");
+
+        // An older or unreadable document changes nothing.
+        apply_presence(
+            state,
+            vec![
+                seen("a1", "2021-01-01T00:00:00Z"),
+                seen("a2", "not a time"),
+                ("a2".into(), serde_json::json!({})),
+            ],
+        );
+        assert_eq!(list(state), after);
+        assert_eq!(state.agents_requested.0.get_untracked(), requested);
+    }
+
+    #[test]
+    fn a_list_that_is_newer_than_presence_wins() {
+        let mut stored = agent("a1", "Bot", AgentStatus::Active);
+        stored.last_polled_at = Some("2026-05-06T07:08:09Z".parse().unwrap());
+        let state = loaded(vec![stored]);
+        apply_presence(state, vec![seen("a1", "2021-01-01T00:00:00Z")]);
+        assert!(list(state).contains("2026-05-06"));
+    }
+
+    #[test]
+    fn signing_out_forgets_presence() {
+        let state = loaded(Vec::new());
+        apply_presence(state, vec![seen("a1", "2026-05-06T07:08:09Z")]);
+        assert_eq!(state.agent_presence.0.get_untracked().len(), 1);
+        reset_agents(state);
+        assert!(state.agent_presence.0.get_untracked().is_empty());
     }
 }

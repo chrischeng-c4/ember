@@ -38,6 +38,9 @@ const READS: &[&str] = &[
     "get_task",
     "list_tasks",
     "poll_claimable_tasks",
+    "get_presence",
+    "list_presence",
+    "get_task_run",
     "query_memories",
     "get_memory",
     "list_devices_for_users",
@@ -45,6 +48,9 @@ const READS: &[&str] = &[
 
 /// Devices belong to a person, not to a project.
 const DEVICE_WRITES: &[&str] = &["upsert_device", "delete_device", "delete_device_by_token"];
+
+/// Presence belongs to an agent, which has the project.
+const PRESENCE_WRITES: &[&str] = &["put_presence"];
 
 /// Calls a method and records its name, so that the list of covered writes
 /// cannot differ from what was called.
@@ -69,6 +75,8 @@ fn agent(id: &str, now: DateTime<Utc>) -> (AgentProfile, AgentSecret) {
         created_at: now,
         updated_at: now,
         revoked_at: None,
+        mentions_read_at: None,
+        machine_id: None,
     };
     (profile, secret(id, "first", now))
 }
@@ -188,7 +196,8 @@ async fn keep_the_project(repo: &dyn Repository) -> BTreeSet<&'static str> {
         covered,
         repo.rotate_agent_key("bot", secret("bot", "second", now))
     ));
-    agent_kept!(call!(covered, repo.touch_agent_poll("bot", now)));
+    call!(covered, repo.mark_mentions_read("bot", now));
+    agent_kept!(repo.get_agent("bot").await.expect("agent"));
     agent_kept!(call!(covered, repo.revoke_agent("bot", now)));
 
     thread_kept!(call!(covered, repo.create_thread(thread(now))));
@@ -318,6 +327,7 @@ async fn every_write_keeps_the_project_in_memory() {
     let mut known = covered;
     known.extend(READS);
     known.extend(DEVICE_WRITES);
+    known.extend(PRESENCE_WRITES);
     assert_eq!(
         trait_methods(),
         known,
@@ -423,8 +433,9 @@ async fn documents_without_a_project_are_read_and_written_in_firestore() {
         )
         .await;
 
-        let polled = repo.touch_agent_poll("bot", now).await.expect("touch");
-        assert_eq!(polled.project_id, "default", "{database}");
+        repo.mark_mentions_read("bot", now).await.expect("cursor");
+        let marked = repo.get_agent("bot").await.expect("agent");
+        assert_eq!(marked.project_id, "default", "{database}");
         let thread = repo.mark_thread_read("thread", "uid").await.expect("read");
         assert_eq!(thread.project_id, "default", "{database}");
         let task = repo

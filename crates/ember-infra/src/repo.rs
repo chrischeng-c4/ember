@@ -1,13 +1,26 @@
+use std::collections::HashMap;
+
 use async_trait::async_trait;
 use chrono::{DateTime, Utc};
 use ember_domain::{
-    AgentProfile, AgentScope, AgentSecret, AskApprovalRequest, CheckpointTaskRequest,
-    CompleteTaskRequest, DecideApprovalRequest, DeviceRegistration, DomainError, FailTaskRequest,
-    MemoryActor, MemoryEntry, MemoryQuery, Message, Task, TaskStatus, Thread, UpdateThreadRequest,
-    same_project,
+    AgentPresence, AgentProfile, AgentScope, AgentSecret, AskApprovalRequest,
+    CheckpointTaskRequest, CompleteTaskRequest, DecideApprovalRequest, DeviceRegistration,
+    DomainError, FailTaskRequest, MemoryActor, MemoryEntry, MemoryQuery, Message, Task, TaskRun,
+    TaskStatus, Thread, UpdateThreadRequest, same_project,
 };
 
 use crate::projects::ProjectStore;
+
+/// The most tasks that one poll returns.
+pub const POLL_TASK_LIMIT: usize = 10;
+
+/// What a poll found.
+#[derive(Debug, Default)]
+pub struct Polled {
+    pub tasks: Vec<Task>,
+    /// The documents that the store read for it.
+    pub documents_read: usize,
+}
 
 /// Persistence boundary for all Ember entities.
 ///
@@ -54,11 +67,25 @@ pub trait Repository: ProjectStore {
         now: DateTime<Utc>,
     ) -> Result<AgentProfile, DomainError>;
 
-    async fn touch_agent_poll(
+    /// Moves the mention cursor of an agent, and writes nothing else of it.
+    async fn mark_mentions_read(
         &self,
         agent_id: &str,
-        now: DateTime<Utc>,
-    ) -> Result<AgentProfile, DomainError>;
+        read_up_to: DateTime<Utc>,
+    ) -> Result<(), DomainError>;
+
+    async fn put_presence(
+        &self,
+        agent_id: &str,
+        presence: AgentPresence,
+    ) -> Result<(), DomainError>;
+
+    async fn get_presence(&self, agent_id: &str) -> Result<Option<AgentPresence>, DomainError>;
+
+    /// Keyed by agent id.
+    async fn list_presence(&self) -> Result<HashMap<String, AgentPresence>, DomainError>;
+
+    async fn get_task_run(&self, task_id: &str) -> Result<Option<TaskRun>, DomainError>;
 
     // -------------------------------------------------------------------------
     // Threads & Messages
@@ -125,11 +152,12 @@ pub trait Repository: ProjectStore {
         thread_id: Option<&str>,
     ) -> Result<Vec<Task>, DomainError>;
 
+    /// The tasks that `agent` can claim, found through the run records.
     async fn poll_claimable_tasks(
         &self,
-        agent: AgentScope<'_>,
+        agent: &AgentProfile,
         now: DateTime<Utc>,
-    ) -> Result<Vec<Task>, DomainError>;
+    ) -> Result<Polled, DomainError>;
 
     async fn claim_task(
         &self,

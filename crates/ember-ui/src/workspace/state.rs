@@ -1,5 +1,6 @@
 //! State shared by every workspace screen.
 
+use chrono::{DateTime, Utc};
 use std::collections::{BTreeMap, BTreeSet};
 
 use ember_domain::{AgentProfile, ClientConfig, MemoryEntry, Message, Task, TaskStatus, Thread};
@@ -209,6 +210,9 @@ pub(super) struct WorkspaceState {
     pub(super) agents_failed: SignalPair<bool>,
     pub(super) agents_requested: SignalPair<u64>,
     pub(super) agents_applied: SignalPair<u64>,
+    /// When each agent was last seen, from the changed documents of
+    /// `agent_presence`. It changes the cards without a load of the list.
+    pub(super) agent_presence: SignalPair<BTreeMap<String, DateTime<Utc>>>,
     pub(super) agent_errors: SignalPair<AgentErrors>,
     pub(super) agent_creating: SignalPair<bool>,
     /// Whether the last copy of the key worked.
@@ -306,6 +310,7 @@ impl WorkspaceState {
             agents_failed: signal(false),
             agents_requested: signal(0),
             agents_applied: signal(0),
+            agent_presence: signal(BTreeMap::new()),
             agent_errors: signal(AgentErrors::default()),
             agent_creating: signal(false),
             copy_result: signal(None),

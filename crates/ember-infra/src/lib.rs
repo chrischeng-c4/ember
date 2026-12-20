@@ -9,6 +9,7 @@ pub mod memory_repo;
 pub mod projects;
 pub mod push;
 pub mod repo;
+pub mod run_backfill;
 
 pub use artifacts::{
     ArtifactStore, FileBackfill, FileList, FileState, GcsArtifactStore, LocalArtifactStore,
@@ -19,7 +20,7 @@ pub use firestore_repo::FirestoreRepository;
 pub use memory_repo::InMemoryRepository;
 pub use projects::{ContentKind, ProjectStore};
 pub use push::{FcmNotifier, PushEvent, PushNotifier, RecordingNotifier};
-pub use repo::Repository;
+pub use repo::{POLL_TASK_LIMIT, Polled, Repository};
 pub use weave_firebase::{AuthError, FirebaseAuth, FirebaseAuthClaims};
 
 /// Installs the default rustls `aws-lc-rs` crypto provider once per process.

@@ -77,8 +77,8 @@ pub async fn agent_poll(
     // Before the poll time moves, so that a failure loses no mention.
     let project = state.project_summary(&agent.project_id).await?;
 
-    let updated_agent = state.repo.touch_agent_poll(&agent.id, now).await?;
-    let tasks = state.repo.poll_claimable_tasks(scope, now).await?;
+    let updated_agent = agent.clone();
+    let tasks = state.repo.poll_claimable_tasks(&agent, now).await?.tasks;
     let unread_mentions = unread_mentions(&state, scope, &agent.slug, prev_last_polled_at).await?;
 
     Ok(Json(PollResponse {

@@ -344,6 +344,8 @@ mod tests {
             created_at: now,
             updated_at: now,
             revoked_at: None,
+            mentions_read_at: None,
+            machine_id: None,
         };
         let secret = AgentSecret {
             agent_id: "agent-1".into(),
