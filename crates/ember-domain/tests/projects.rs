@@ -229,3 +229,38 @@ fn the_reserved_words_for_agents() {
         ["all", "everyone", "here", "system", "ember"]
     );
 }
+
+/// Old production data may have `null` or an empty text in place of the field.
+#[test]
+fn a_null_or_empty_project_reads_as_general() {
+    let at = "2026-01-02T03:04:05Z";
+    let documents = [
+        json!({"id": "a", "name": "n", "slug": "s", "status": "active", "key_prefix": "k",
+            "created_at": at, "updated_at": at}),
+        json!({"id": "t", "title": "T", "status": "open", "created_by": "u",
+            "created_at": at, "updated_at": at}),
+        json!({"id": "k", "thread_id": "t", "title": "T", "status": "queued", "max_steps": 1,
+            "created_by": "u", "created_at": at, "updated_at": at}),
+        json!({"id": "m", "scope": "shared", "title": "T", "summary": "s", "created_by": "u",
+            "created_at": at, "updated_at": at}),
+        json!({"id": "f", "filename": "f", "content_type": "t", "size_bytes": 1,
+            "created_by": "u", "created_at": at}),
+    ];
+    let read = |kind: usize, value: Value| -> Result<String, serde_json::Error> {
+        Ok(match kind {
+            0 => serde_json::from_value::<AgentProfile>(value)?.project_id,
+            1 => serde_json::from_value::<Thread>(value)?.project_id,
+            2 => serde_json::from_value::<Task>(value)?.project_id,
+            3 => serde_json::from_value::<MemoryEntry>(value)?.project_id,
+            _ => serde_json::from_value::<ArtifactMeta>(value)?.project_id,
+        })
+    };
+    for (kind, document) in documents.into_iter().enumerate() {
+        for stored in [json!(null), json!("")] {
+            let mut document = document.clone();
+            document["project_id"] = stored.clone();
+            let project = read(kind, document).unwrap_or_else(|err| panic!("{kind}: {err}"));
+            assert_eq!(project, DEFAULT_PROJECT_ID, "{kind} {stored}");
+        }
+    }
+}

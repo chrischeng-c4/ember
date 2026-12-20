@@ -545,6 +545,7 @@ dependencies = [
  "chrono",
  "ember-domain",
  "ember-infra",
+ "firestore",
  "serde",
  "serde_json",
  "tokio",
