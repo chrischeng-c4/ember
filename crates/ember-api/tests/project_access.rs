@@ -1423,7 +1423,7 @@ async fn firestore_checks_the_assignee_inside_the_transaction() {
         updated_at: now,
     };
 
-    let mut holding = db.begin_transaction().await.expect("tx");
+    let holding = db.begin_transaction().await.expect("tx");
     let held: Option<Task> = db
         .clone_with_consistency_selector(FirestoreConsistencySelector::Transaction(
             holding.transaction_id().clone(),
