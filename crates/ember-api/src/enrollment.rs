@@ -20,7 +20,7 @@ use ember_domain::enrollment::{
     check_credential, limit_window, machine_projects,
 };
 use ember_domain::{
-    AgentStatus, ClientIpFromRight, DEFAULT_PROJECT_ID, DomainError, Enrollment, EnrollmentError,
+    ClientIpFromRight, DEFAULT_PROJECT_ID, DomainError, Enrollment, EnrollmentError,
     ProjectSummary, can_be_document_id, clean_name, hash_api_key, machine_credential_id,
     normalize_user_code, show_user_code,
 };
@@ -38,7 +38,8 @@ use crate::state::AppState;
 const REMEMBERED: usize = 10_000;
 
 /// What this instance remembers of the public endpoints. It saves reads; the
-/// limits themselves are counted in the store, but for the two of the status.
+/// limits themselves are counted in the store, but for those of the status and
+/// of refused credentials.
 #[derive(Default)]
 pub(crate) struct Memory(Mutex<Remembered>);
 
@@ -46,11 +47,94 @@ pub(crate) struct Memory(Mutex<Remembered>);
 struct Remembered {
     /// Limits that the store said are full, until their window ends.
     full: HashMap<(Limit, String), DateTime<Utc>>,
-    /// When a credential hash last got a status.
-    answered: HashMap<String, DateTime<Utc>>,
+    /// Credential hashes that got a status less than 5 seconds ago.
+    answered: Table<()>,
     /// Status requests of a source in one minute.
-    sources: HashMap<String, (i64, u32)>,
+    sources: Table<u32>,
+    /// Credentials refused less than 5 seconds ago, for a renewal and for
+    /// `GET /machine` apart.
+    refused: Table<()>,
+    /// Refused credentials of a source in one minute.
+    refusals: Table<u32>,
     warned: Option<DateTime<Utc>>,
+}
+
+/// Entries that end at a time. It never holds more than [`REMEMBERED`]. While
+/// it is full of live entries it takes no new key, and the caller refuses that
+/// request: the entries it has, and so their limits, stay. Ended entries are
+/// looked for at most once a second.
+struct Table<V> {
+    entries: HashMap<String, (DateTime<Utc>, V)>,
+    swept: Option<DateTime<Utc>>,
+}
+
+impl<V> Default for Table<V> {
+    fn default() -> Self {
+        Self {
+            entries: HashMap::new(),
+            swept: None,
+        }
+    }
+}
+
+impl<V: Default> Table<V> {
+    #[cfg(test)]
+    fn len(&self) -> usize {
+        self.entries.len()
+    }
+
+    /// The end of the entry of `key`, if it has not ended.
+    fn until(&self, key: &str, now: DateTime<Utc>) -> Option<DateTime<Utc>> {
+        let until = self.entries.get(key).map(|(until, _)| *until);
+        until.filter(|until| now < *until)
+    }
+
+    /// The value of `key`, a new one that ends at `until` if it has none. None
+    /// if there is no room for it.
+    fn entry(&mut self, key: &str, now: DateTime<Utc>, until: DateTime<Utc>) -> Option<&mut V> {
+        if !self.entries.contains_key(key) && self.entries.len() >= REMEMBERED {
+            if self.swept.is_none_or(|at| now >= at + Duration::seconds(1)) {
+                self.entries.retain(|_, (until, _)| now < *until);
+                self.swept = Some(now);
+            }
+            if self.entries.len() >= REMEMBERED {
+                return None;
+            }
+        }
+        let entry = self
+            .entries
+            .entry(key.to_owned())
+            .or_insert_with(|| (until, V::default()));
+        if entry.0 <= now {
+            *entry = (until, V::default());
+        }
+        Some(&mut entry.1)
+    }
+}
+
+/// The end of the minute of `now`.
+fn minute_end(now: DateTime<Utc>) -> DateTime<Utc> {
+    now + Duration::seconds(60 - now.timestamp().rem_euclid(60))
+}
+
+fn poll_interval() -> Duration {
+    Duration::seconds(i64::try_from(POLL_INTERVAL_SECS).unwrap_or(5))
+}
+
+/// Counts one more request of `source` in this minute, up to 120.
+fn count_source(
+    sources: &mut Table<u32>,
+    source: &str,
+    now: DateTime<Utc>,
+) -> Result<(), DomainError> {
+    let end = minute_end(now);
+    match sources.entry(source, now, end) {
+        Some(count) if *count < STATUS_PER_SOURCE_MINUTE => {
+            *count += 1;
+            Ok(())
+        }
+        _ => Err(limited(Limit::Status, end - now)),
+    }
 }
 
 impl Memory {
@@ -66,51 +150,86 @@ impl Memory {
         }
     }
 
+    /// Only saves reads: without room, the store goes on to refuse.
     fn remember_full(&self, limit: Limit, key: &str, now: DateTime<Utc>) {
         let (_, left) = limit_window(now);
         let until = now + Duration::seconds(i64::try_from(left).unwrap_or(LIMIT_WINDOW_SECS));
         let mut memory = self.lock();
         if memory.full.len() >= REMEMBERED {
-            memory.full.clear();
+            memory.full.retain(|_, until| now < *until);
         }
-        memory.full.insert((limit, key.to_owned()), until);
+        if memory.full.len() < REMEMBERED {
+            memory.full.insert((limit, key.to_owned()), until);
+        }
     }
 
     /// One status for each credential in 5 seconds, and 120 in a minute for a
-    /// known source (section 3.3). Best effort.
+    /// known source (section 3.3). For each instance.
     fn ask_status(
         &self,
         credential_hash: &str,
         source: Option<&str>,
         now: DateTime<Utc>,
     ) -> Result<(), DomainError> {
-        let interval = Duration::seconds(i64::try_from(POLL_INTERVAL_SECS).unwrap_or(5));
         let mut memory = self.lock();
-        if let Some(last) = memory.answered.get(credential_hash)
-            && now < *last + interval
-        {
-            return Err(limited(Limit::Status, *last + interval - now));
+        if let Some(until) = memory.answered.until(credential_hash, now) {
+            return Err(limited(Limit::Status, until - now));
         }
         if let Some(source) = source {
-            let minute = now.timestamp().div_euclid(60);
-            if memory.sources.len() >= REMEMBERED {
-                memory.sources.retain(|_, (at, _)| *at == minute);
-            }
-            let (at, count) = memory.sources.entry(source.to_owned()).or_default();
-            if *at != minute {
-                (*at, *count) = (minute, 0);
-            }
-            if *count >= STATUS_PER_SOURCE_MINUTE {
-                let left = 60 - now.timestamp().rem_euclid(60);
-                return Err(limited(Limit::Status, Duration::seconds(left)));
-            }
-            *count += 1;
+            count_source(&mut memory.sources, source, now)?;
         }
-        if memory.answered.len() >= REMEMBERED {
-            memory.answered.retain(|_, last| now < *last + interval);
+        let until = now + poll_interval();
+        match memory.answered.entry(credential_hash, now, until) {
+            Some(()) => Ok(()),
+            None => Err(limited(Limit::Status, poll_interval())),
         }
-        memory.answered.insert(credential_hash.to_owned(), now);
-        Ok(())
+    }
+
+    /// Before a credential is read on `GET /machine` or for a renewal. The same
+    /// two limits as the status, but only refused credentials count, so a
+    /// client that is accepted has none. It takes a place of its source;
+    /// [`Self::answer_credential`] gives it back.
+    fn admit_credential(
+        &self,
+        credential_hash: &str,
+        source: Option<&str>,
+        now: DateTime<Utc>,
+    ) -> Result<(), DomainError> {
+        let mut memory = self.lock();
+        if let Some(until) = memory.refused.until(credential_hash, now) {
+            return Err(limited(Limit::Status, until - now));
+        }
+        match source {
+            Some(source) => count_source(&mut memory.refusals, source, now),
+            None => Ok(()),
+        }
+    }
+
+    fn answer_credential<T>(
+        &self,
+        credential_hash: &str,
+        source: Option<&str>,
+        outcome: &Result<T, DomainError>,
+        now: DateTime<Utc>,
+    ) {
+        let mut memory = self.lock();
+        match outcome {
+            // Without room, the count of the source still holds.
+            Err(refused) if refused.status_code() < 500 => {
+                let until = now + poll_interval();
+                memory.refused.entry(credential_hash, now, until);
+            }
+            _ => {
+                let Some(source) = source else { return };
+                let entries = &mut memory.refusals.entries;
+                if let Some((_, count)) = entries.get_mut(source) {
+                    *count = count.saturating_sub(1);
+                    if *count == 0 {
+                        entries.remove(source);
+                    }
+                }
+            }
+        }
     }
 
     /// At most one warning a minute.
@@ -161,7 +280,7 @@ fn source_of(headers: &HeaderMap, position: u32) -> Option<String> {
     })
 }
 
-fn source(state: &AppState, headers: &HeaderMap, now: DateTime<Utc>) -> Option<String> {
+fn caller_source(state: &AppState, headers: &HeaderMap, now: DateTime<Utc>) -> Option<String> {
     let Some(ClientIpFromRight::Position(position)) = state.config.client_ip_from_right else {
         return None;
     };
@@ -277,7 +396,7 @@ pub async fn create_request(
     let new = new_request(&body, old.as_ref())?;
     let source = match old {
         Some(_) => None,
-        None => source(&state, &headers, now),
+        None => caller_source(&state, &headers, now),
     };
     // What each limit of this request is remembered by.
     let limits: Vec<(Limit, &str)> = match (&new.old_hash, &source) {
@@ -291,10 +410,31 @@ pub async fn create_request(
     for &(limit, key) in &limits {
         state.machines.check_full(limit, key, now)?;
     }
+    // A renewal with a credential that was just refused is not read again.
+    let renewal = match &old {
+        Some(old) => {
+            let caller = caller_source(&state, &headers, now);
+            state.machines.admit_credential(
+                &format!("renew:{}", old.hash),
+                caller.as_deref(),
+                now,
+            )?;
+            Some((old, caller))
+        }
+        None => None,
+    };
     let stored = state
         .repo
         .create_machine_request(&new, source.as_deref(), &allowlist(&state), now)
         .await;
+    if let Some((old, caller)) = renewal {
+        state.machines.answer_credential(
+            &format!("renew:{}", old.hash),
+            caller.as_deref(),
+            &stored,
+            now,
+        );
+    }
     if let Err(DomainError::Enrollment(EnrollmentError::RateLimited { scope, .. })) = &stored {
         for &(limit, key) in limits.iter().filter(|(limit, _)| limit == scope) {
             state.machines.remember_full(limit, key, now);
@@ -367,7 +507,7 @@ pub async fn request_status(
 ) -> Result<Json<StatusView>, ApiError> {
     let credential = credential(&headers)?;
     let now = (state.clock)();
-    let source = source(&state, &headers, now);
+    let source = caller_source(&state, &headers, now);
     state
         .machines
         .ask_status(&credential.hash, source.as_deref(), now)?;
@@ -407,12 +547,12 @@ pub async fn request_status(
     Ok(Json(view))
 }
 
-/// `GET /machine`: the own state of a machine, also an expired one.
-pub async fn get_own_machine(
-    State(state): State<Arc<AppState>>,
-    headers: HeaderMap,
-) -> Result<Json<OwnMachine>, ApiError> {
-    let credential = credential(&headers)?;
+/// The machine of `credential`, if that may read it.
+async fn read_own(
+    state: &AppState,
+    credential: &Credential,
+    now: DateTime<Utc>,
+) -> Result<Machine, DomainError> {
     let machine = state
         .repo
         .machine(&credential.machine_id)
@@ -422,9 +562,33 @@ pub async fn get_own_machine(
         &machine,
         &credential.hash,
         Access::Read,
-        (state.clock)(),
-        &allowlist(&state),
+        now,
+        &allowlist(state),
     )?;
+    Ok(machine)
+}
+
+/// `GET /machine`: the own state of a machine, also an expired one.
+pub async fn get_own_machine(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+) -> Result<Json<OwnMachine>, ApiError> {
+    let credential = credential(&headers)?;
+    let now = (state.clock)();
+    let source = caller_source(&state, &headers, now);
+    state.machines.admit_credential(
+        &format!("read:{}", credential.hash),
+        source.as_deref(),
+        now,
+    )?;
+    let read = read_own(&state, &credential, now).await;
+    state.machines.answer_credential(
+        &format!("read:{}", credential.hash),
+        source.as_deref(),
+        &read,
+        now,
+    );
+    let machine = read?;
     Ok(Json(own_machine(&state, machine).await?))
 }
 
@@ -531,20 +695,14 @@ pub async fn lookup_request(
         .repo
         .open_request_of_code(&code(&body.user_code)?, user.uid(), (state.clock)())
         .await?;
-    let agents = state.repo.list_agents().await?;
+    let owner_agents = state.repo.active_agents_of(user.uid()).await?;
     let machines = state.repo.list_machines().await?;
     Ok(Json(LookupView {
         renewal: renewal_of(&state, &request).await?,
         machine_name: request.machine_name,
         requested_at: request.created_at,
         expires_at: request.expires_at,
-        owner_agents: agents
-            .iter()
-            .filter(|agent| {
-                agent.status == AgentStatus::Active
-                    && agent.created_by.as_deref() == Some(user.uid())
-            })
-            .count(),
+        owner_agents,
         owner_machines: machines
             .iter()
             .filter(|machine| machine.revoked_at.is_none() && machine.owner_uid == user.uid())
@@ -602,9 +760,21 @@ pub async fn decide_request(
         } else {
             ("Machine connected", "machine_approved")
         };
+        // A renewal keeps the name of the machine, whatever the request says.
+        let name = match request.renews {
+            None => request.machine_name.clone(),
+            Some(_) => state
+                .repo
+                .machine(&request.machine_id)
+                .await
+                .ok()
+                .flatten()
+                .map(|machine| machine.name)
+                .unwrap_or_default(),
+        };
         let event = PushEvent {
             title: title.to_owned(),
-            body: request.machine_name.clone(),
+            body: name,
             thread_id: None,
             task_id: None,
             project_id: None,

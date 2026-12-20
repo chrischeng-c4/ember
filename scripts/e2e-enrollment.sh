@@ -46,7 +46,8 @@ for collection in machine_requests machine_codes machines enrollment_limits audi
     -H "Content-Type: application/json" -d '{"fields":{}}' "${FS_DOCS_URL}/${collection}/any"
 done
 
-# Also the hub at its most talkative wrote no secret into its log.
+# The hub wrote no secret into its log, at the log level of this run. A more
+# talkative level, such as trace, is not tried here.
 for secret in "${CREDENTIAL}" "${CREDENTIAL_HASH}" "${CODE}" "${CODE/-/}"; do
   if grep -qF -- "${secret}" "${TMP_DIR}/hub.log"; then
     echo "FAIL [enrollment]: the hub log has a secret of the machine" >&2

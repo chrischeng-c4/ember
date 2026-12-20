@@ -546,13 +546,13 @@ async fn an_approval_has_bounds_and_needs_a_project() {
     body["days"] = json!(90);
     body["max_agents"] = json!(100);
     hub.decide(ALEX, body).await.ok(200);
+    let approved_at = world.clock.now();
+    // Its refusal above is remembered for 5 seconds.
+    world.clock.pass(Duration::seconds(5));
     let own = hub.machine(&machine.secret).await.ok(200);
     assert_eq!(own["max_agents"], 100);
     assert_eq!(ids(&own["projects"]), [ATLAS, "default"]);
-    assert_eq!(
-        time(&own["expires_at"]),
-        world.clock.now() + Duration::days(90)
-    );
+    assert_eq!(time(&own["expires_at"]), approved_at + Duration::days(90));
 }
 
 #[tokio::test]
@@ -992,6 +992,8 @@ async fn a_renewal_replaces_credential_expiry_and_limit_of_the_same_machine() {
     hub.decide(ALEX, body).await.ok(200);
 
     let renewed_at = world.clock.now();
+    // Its refusal above is remembered for 5 seconds.
+    world.clock.pass(Duration::seconds(5));
     let own = hub.machine(&new.secret).await.ok(200);
     assert_eq!(own["id"], old.id.as_str());
     assert_eq!(own["max_agents"], 1);
@@ -1020,8 +1022,8 @@ async fn a_renewal_replaces_credential_expiry_and_limit_of_the_same_machine() {
         );
     }
     // Its own request, sent again after a lost response, still finds its code.
-    assert_eq!(code_of(&hub.renew(&new, &old).await.ok(200)), code);
     world.clock.pass(Duration::seconds(5));
+    assert_eq!(code_of(&hub.renew(&new, &old).await.ok(200)), code);
     assert_eq!(hub.status(&new.secret).await.ok(200)["state"], "approved");
 }
 
@@ -1521,6 +1523,9 @@ impl std::io::Write for Log {
 
 #[tokio::test]
 async fn too_few_entries_are_warned_about_once_a_minute() {
+    // With only one subscriber, another test's thread can decide that nobody
+    // wants the warning. A second one prevents that.
+    let _second = tracing::Dispatch::new(tracing_subscriber::fmt().finish());
     let log = Log::default();
     let written = log.clone();
     let _guard = tracing::subscriber::set_default(

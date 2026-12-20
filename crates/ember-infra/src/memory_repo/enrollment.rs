@@ -14,8 +14,8 @@ use ember_domain::{DomainError, Project};
 
 use super::InMemoryRepository;
 use crate::enrollment::{
-    Counter, Decided, EnrollmentStore, TimeSource, code_not_found, no_free_code, open_request,
-    rate_limited, request_conflict, request_counters, wrong_codes,
+    Counter, Decided, EnrollmentStore, TimeSource, active_of, code_not_found, no_free_code,
+    open_request, rate_limited, request_conflict, request_counters, wrong_codes,
 };
 
 #[derive(Default)]
@@ -58,7 +58,8 @@ impl Records {
             .codes
             .get(code)
             .and_then(|hash| self.requests.get(hash))
-            .filter(|request| !request.deleted(now));
+            // The code document of a deleted request can point at a later one.
+            .filter(|request| request.user_code == code && !request.deleted(now));
         match found {
             Some(request) => Ok(request.clone()),
             None => {
@@ -201,6 +202,11 @@ impl EnrollmentStore for InMemoryRepository {
 
     async fn machine(&self, id: &str) -> Result<Option<Machine>, DomainError> {
         Ok(self.state.read().await.enrollment.machines.get(id).cloned())
+    }
+
+    async fn active_agents_of(&self, uid: &str) -> Result<usize, DomainError> {
+        let state = self.state.read().await;
+        Ok(active_of(state.agents.values(), uid))
     }
 
     async fn list_machines(&self) -> Result<Vec<Machine>, DomainError> {

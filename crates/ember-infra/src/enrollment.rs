@@ -10,7 +10,7 @@ use ember_domain::enrollment::{
     Allowlist, AuditEvent, Limit, Machine, MachineRequest, NewMachineRequest, RENEWALS_PER_MACHINE,
     REQUESTS_PER_HUB, REQUESTS_PER_SOURCE, RequestState, Verdict, limit_window,
 };
-use ember_domain::{DomainError, EnrollmentError, hash_api_key};
+use ember_domain::{AgentProfile, AgentStatus, DomainError, EnrollmentError, hash_api_key};
 
 /// Where a transaction takes the time from, after it has read.
 pub type TimeSource = dyn Fn() -> DateTime<Utc> + Send + Sync;
@@ -21,6 +21,19 @@ pub struct Decided {
     pub request: MachineRequest,
     /// `false` for a repeat of the same decision.
     pub newly: bool,
+}
+
+/// The active agents that `uid` created.
+pub(crate) fn active_of<'a>(
+    agents: impl IntoIterator<Item = &'a AgentProfile>,
+    uid: &str,
+) -> usize {
+    agents
+        .into_iter()
+        .filter(|agent| {
+            agent.status == AgentStatus::Active && agent.created_by.as_deref() == Some(uid)
+        })
+        .count()
 }
 
 /// One counted limit of a request.
@@ -144,9 +157,7 @@ pub trait EnrollmentStore: Send + Sync {
     async fn machine(&self, id: &str) -> Result<Option<Machine>, DomainError>;
 
     /// The active agents that `uid` created.
-    async fn active_agents_of(&self, _uid: &str) -> Result<usize, DomainError> {
-        Ok(usize::MAX)
-    }
+    async fn active_agents_of(&self, uid: &str) -> Result<usize, DomainError>;
 
     async fn list_machines(&self) -> Result<Vec<Machine>, DomainError>;
 

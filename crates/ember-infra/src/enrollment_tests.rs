@@ -175,7 +175,11 @@ pub(crate) async fn a_new_project_joins_its_machines(repo: &dyn Repository) {
     seed(repo).await;
     let (id, _) = connected(repo, &[ATLAS]).await;
     let project = Uuid::new_v4().to_string();
-    let new = || new_project(&project, "Comet");
+    // Later than the approval, so that its event is the newest.
+    let new = || NewProject {
+        created_at: start() + Duration::seconds(1),
+        ..new_project(&project, "Comet")
+    };
     let both = [id.clone(), machine_id()];
     let refused = repo.create_project_with_machines(new(), &both).await;
     assert_eq!(code_of(refused), "NOT_MACHINE_OWNER");

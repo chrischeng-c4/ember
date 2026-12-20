@@ -4,22 +4,23 @@
 
 use async_trait::async_trait;
 use chrono::{DateTime, Duration, Utc};
-use ember_domain::DomainError;
 use ember_domain::enrollment::{
     Actor, Allowlist, AuditAction, AuditEvent, EVENT_KEPT_DAYS, MAX_LISTED_EVENTS, Machine,
     MachineRequest, MachineWrite, NewMachineRequest, PROJECT_FIELDS, RENEWAL_FIELDS,
     REQUEST_KEPT_SECS, Verdict, add_project, added_projects, change_projects, check_open, decide,
     ensure_may_change, ensure_selectable, new_user_code,
 };
-use firestore::{FirestoreDb, FirestoreQueryDirection, FirestoreTransaction};
+use ember_domain::{AgentProfile, DomainError};
+use firestore::{FirestoreDb, FirestoreDocument, FirestoreQueryDirection, FirestoreTransaction};
 use serde::{Deserialize, Serialize};
 
 use super::{
-    COL_PROJECTS, End, FirestoreRepository, end_tx, map_fs_err, read_in, retry_contention,
+    COL_AGENTS, COL_PROJECTS, End, FirestoreRepository, end_tx, map_fs_err, read_in,
+    retry_contention,
 };
 use crate::enrollment::{
-    Counter, Decided, EnrollmentStore, TimeSource, code_not_found, no_free_code, open_request,
-    rate_limited, request_conflict, request_counters, wrong_codes,
+    Counter, Decided, EnrollmentStore, TimeSource, active_of, code_not_found, no_free_code,
+    open_request, rate_limited, request_conflict, request_counters, wrong_codes,
 };
 
 const COL_REQUESTS: &str = "machine_requests";
@@ -130,6 +131,24 @@ macro_rules! transaction {
 }
 
 impl FirestoreRepository {
+    /// The documents that this version can read. One that it cannot does not
+    /// hide the others; the warning says nothing of its content.
+    fn readable<T>(collection: &str, documents: Vec<FirestoreDocument>) -> Vec<T>
+    where
+        for<'de> T: Deserialize<'de>,
+    {
+        documents
+            .iter()
+            .filter_map(|document| {
+                let read = FirestoreDb::deserialize_doc_to::<T>(document).ok();
+                if read.is_none() {
+                    tracing::warn!(collection, "passed over a document that cannot be read");
+                }
+                read
+            })
+            .collect()
+    }
+
     fn stage_counter(
         &self,
         tx: &mut FirestoreTransaction<'_>,
@@ -280,7 +299,9 @@ impl FirestoreRepository {
             Some(owner) => read_in(tx_db, COL_REQUESTS, &owner.credential_hash).await?,
             None => None,
         };
-        match request.filter(|request| !request.deleted(now)) {
+        // The code document of a deleted request, which is still there, can
+        // point at a later one of the same credential.
+        match request.filter(|request| request.user_code == code && !request.deleted(now)) {
             Some(request) => Ok(Ok(request)),
             None => {
                 self.stage_counter(tx, &wrong.key, count + 1, now)?;
@@ -462,14 +483,28 @@ impl EnrollmentStore for FirestoreRepository {
     }
 
     async fn list_machines(&self) -> Result<Vec<Machine>, DomainError> {
-        self.db
+        let documents = self
+            .db
             .fluent()
             .select()
             .from(COL_MACHINES)
-            .obj()
             .query()
             .await
-            .map_err(map_fs_err)
+            .map_err(map_fs_err)?;
+        Ok(Self::readable(COL_MACHINES, documents))
+    }
+
+    async fn active_agents_of(&self, uid: &str) -> Result<usize, DomainError> {
+        let documents = self
+            .db
+            .fluent()
+            .select()
+            .from(COL_AGENTS)
+            .query()
+            .await
+            .map_err(map_fs_err)?;
+        let agents: Vec<AgentProfile> = Self::readable(COL_AGENTS, documents);
+        Ok(active_of(&agents, uid))
     }
 
     async fn change_machine_projects(
@@ -486,7 +521,7 @@ impl EnrollmentStore for FirestoreRepository {
 
     async fn machine_events(&self, machine_id: &str) -> Result<Vec<AuditEvent>, DomainError> {
         // The composite index `machine_id` ascending, `at` descending.
-        let stored: Vec<StoredEvent> = self
+        let documents = self
             .db
             .fluent()
             .select()
@@ -494,10 +529,10 @@ impl EnrollmentStore for FirestoreRepository {
             .filter(|q| q.for_all([q.field("machine_id").eq(machine_id)]))
             .order_by([("at", FirestoreQueryDirection::Descending)])
             .limit(u32::try_from(MAX_LISTED_EVENTS).unwrap_or(u32::MAX))
-            .obj()
             .query()
             .await
             .map_err(map_fs_err)?;
+        let stored: Vec<StoredEvent> = Self::readable(COL_EVENTS, documents);
         Ok(stored.into_iter().map(AuditEvent::from).collect())
     }
 }

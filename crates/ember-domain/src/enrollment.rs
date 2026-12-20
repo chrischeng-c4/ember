@@ -344,6 +344,17 @@ pub fn check_credential(
     Ok(())
 }
 
+/// A renewal does not bring back the credential that the last one replaced.
+fn ensure_new_hash(machine: &Machine, hash: &str) -> Result<(), DomainError> {
+    let replaced = machine.previous_credential_hash.as_deref();
+    if replaced.is_some_and(|previous| verify_hash_ct(previous, hash)) {
+        return Err(DomainError::InvalidInput(
+            "a renewal needs a new credential".into(),
+        ));
+    }
+    Ok(())
+}
+
 fn ensure_renewable(machine: &Machine, now: DateTime<Utc>) -> Result<(), DomainError> {
     if now > machine.expires_at + Duration::days(RENEWAL_GRACE_DAYS) {
         return Err(refuse(EnrollmentError::RenewalTooLate));
@@ -382,6 +393,7 @@ impl NewMachineRequest {
             )),
             (Some(_), None) => Err(refuse(EnrollmentError::MachineExists)),
             (Some(machine), Some(old)) => {
+                ensure_new_hash(machine, &self.credential_hash)?;
                 match check_credential(machine, old, Access::Renew, now, allowed) {
                     Err(DomainError::Unauthorized(_)) => {
                         Err(refuse(EnrollmentError::MachineExists))
@@ -604,6 +616,7 @@ pub fn decide(
                 return Err(refuse(EnrollmentError::MachineExists));
             }
             ensure_renewable(machine, now)?;
+            ensure_new_hash(machine, &request.credential_hash)?;
             let version = verdict.projects_version.ok_or_else(|| {
                 DomainError::InvalidInput("a renewal needs projects_version".into())
             })?;
@@ -614,10 +627,10 @@ pub fn decide(
             renewed.renewed_at = Some(now);
             renewed.expires_at = expires_at;
             renewed.max_agents = decision.max_agents;
-            (
-                MachineWrite::Renewed(renewed),
-                event(AuditAction::MachineRenewed),
-            )
+            let mut renewal = event(AuditAction::MachineRenewed);
+            renewal.added = added_projects(&machine.project_ids, &renewed.project_ids);
+            renewal.removed = added_projects(&renewed.project_ids, &machine.project_ids);
+            (MachineWrite::Renewed(renewed), renewal)
         }
         (None, Some(_)) => return Err(refuse(EnrollmentError::MachineExists)),
         // Machines are never deleted.
