@@ -1,7 +1,7 @@
 //! Workspace frame: header, banners and navigation around the four screens.
 
 use ember_domain::{DevicePlatform, RegisterDeviceRequest, Task, TaskStatus, Thread};
-use weave::{View, view};
+use weave::{View, el, view};
 use weave_surface::{
     BannerOptions, BannerSeverity, ButtonAction, ButtonAppearance, ButtonOptions,
     IconButtonOptions, MaterialSymbol, MenuOptions, MenuPlacement, ProgressIndicatorOptions,
@@ -13,7 +13,7 @@ use weave_surface::{
 use super::agents::render_agents_tab;
 use super::icons::{self, logo, outline};
 use super::memories::render_memories_tab;
-use super::state::{Access, Tab, WorkspaceState};
+use super::state::{Access, Hold, Tab, WorkspaceState};
 use super::tasks::render_tasks_tab;
 use super::threads::render_threads_tab;
 use crate::bridge::{self, AuthUser};
@@ -194,46 +194,146 @@ fn trigger_enable_push(state: WorkspaceState) {
     });
 }
 
+#[cfg(test)]
 pub(super) fn render_banners(state: WorkspaceState) -> View {
-    let mut nodes: Vec<View> = Vec::new();
-    if let Some(err) = state.error_banner.0.get() {
-        nodes.extend(dismissible(
-            "ember-error",
-            &err,
-            BannerSeverity::Error,
-            move || state.clear_error(),
-        ));
+    banners(state, "ember")
+}
+
+/// The place for messages outside a conversation.
+pub(super) fn render_banner_place(state: WorkspaceState) -> View {
+    place(state, "ember-banners", "ember")
+}
+
+/// Errors and success messages have a place of their own each, on the page
+/// before any message. An error is an alert, which screen readers read by
+/// itself; a success message needs a region that they already watch.
+fn place(state: WorkspaceState, class: &'static str, prefix: &'static str) -> View {
+    let errors = reactive_slot("div", "ember-banner-errors", move || {
+        error_message(state, prefix)
+    });
+    let notices = reactive_slot("div", "ember-banner-notices", move || {
+        notice_message(state, prefix)
+    });
+    el("div")
+        .attr("class", class)
+        .child(errors)
+        .child(live(notices))
+        .into()
+}
+
+fn live(place: View) -> View {
+    match place {
+        View::Element(element) => element.attr("aria-live", "polite").into(),
+        other => other,
     }
-    if let Some(msg) = state.notice_banner.0.get() {
-        nodes.extend(dismissible(
-            "ember-notice",
-            &msg,
-            BannerSeverity::Success,
-            move || state.notice_banner.1.set(None),
-        ));
+}
+
+/// The same messages between the conversation and its composer, where phones
+/// show them. The styles show one of the two places.
+pub(super) fn render_inline_banners(state: WorkspaceState) -> View {
+    place(state, "ember-banners ember-banners-inline", "ember-inline")
+}
+
+#[cfg(test)]
+fn banners(state: WorkspaceState, prefix: &str) -> View {
+    View::Fragment(vec![
+        error_message(state, prefix),
+        notice_message(state, prefix),
+    ])
+}
+
+fn error_message(state: WorkspaceState, prefix: &str) -> View {
+    let Some(err) = state.error_banner.0.get() else {
+        return View::Empty;
+    };
+    dismissible(
+        state,
+        &format!("{prefix}-error"),
+        &err,
+        BannerSeverity::Error,
+        move || state.clear_error(),
+    )
+    .unwrap_or(View::Empty)
+}
+
+fn notice_message(state: WorkspaceState, prefix: &str) -> View {
+    let Some(msg) = state.notice_banner.0.get() else {
+        return View::Empty;
+    };
+    dismissible(
+        state,
+        &format!("{prefix}-notice"),
+        &msg,
+        BannerSeverity::Success,
+        move || state.clear_notice(),
+    )
+    .map_or(View::Empty, |banner| held_open(state, banner))
+}
+
+/// Keeps the success message while the pointer or the focus is on it.
+fn held_open(state: WorkspaceState, banner: View) -> View {
+    let hold = move |what, on| move |_| state.hold_notice(what, on);
+    el("div")
+        .attr("class", "ember-banner-hold")
+        .on("pointerenter", hold(Hold::Pointer, true))
+        .on("pointerleave", hold(Hold::Pointer, false))
+        .on("focusin", hold(Hold::Focus, true))
+        .on("focusout", hold(Hold::Focus, false))
+        .child(banner)
+        .into()
+}
+
+/// Closes a message from its Dismiss button.
+fn dismiss(state: WorkspaceState, button_id: &str, close: impl Fn()) {
+    let had_focus = bridge::focused_id().is_some_and(|id| id == button_id);
+    close();
+    if !had_focus {
+        return;
     }
-    View::Fragment(nodes)
+    // The button is gone with its message: hand the focus to what is next.
+    let in_conversation = state.active_tab.0.get_untracked() == Tab::Threads
+        // A phone may show the list although a thread is picked.
+        && bridge::is_shown(super::threads::COMPOSER_ID);
+    if state.access.0.get_untracked() != Access::Allowed {
+        bridge::focus(super::access::TITLE_ID);
+    } else if in_conversation {
+        bridge::focus(super::threads::COMPOSER_ID);
+    } else {
+        bridge::focus("ember-screen-title");
+    }
 }
 
 fn dismissible(
+    state: WorkspaceState,
     id: &str,
     message: &str,
     severity: BannerSeverity,
-    on_dismiss: impl Fn() + 'static,
+    on_dismiss: impl Fn() + Copy + 'static,
 ) -> Option<View> {
     let role = if severity == BannerSeverity::Error {
         "alert"
     } else {
         "status"
     };
+    let button_id = format!("{id}-dismiss");
+    let pressed = button_id.clone();
     let dismiss = button(
         ButtonOptions::new(
-            &format!("{id}-dismiss"),
+            &button_id,
             "Dismiss",
-            ButtonAction::Command(WeaveHandler::new(move |_| on_dismiss())),
+            ButtonAction::Command(WeaveHandler::new(move |_| {
+                dismiss(state, &pressed, on_dismiss);
+            })),
         )
         .appearance(ButtonAppearance::Text),
     )?;
+    // A pointer press leaves the focus where it is, so a phone keyboard does
+    // not open or close.
+    let dismiss: View = el("span")
+        .attr("class", "ember-banner-dismiss")
+        .on("mousedown", |ev| ev.prevent_default())
+        .child(dismiss)
+        .into();
     banner(
         BannerOptions::new(id, message)
             .severity(severity)
@@ -378,6 +478,76 @@ mod tests {
     use std::collections::BTreeMap;
 
     use super::super::test_support::sample_task;
+
+    #[test]
+    fn dismiss_with_the_focus_in_a_conversation_moves_it_to_the_composer() {
+        let state = signed_in();
+        state.selected_thread_id.1.set(Some("t1".into()));
+        state.set_error("Sample error");
+        bridge::test_dom::set_focused("ember-inline-error-dismiss");
+        dismiss(state, "ember-inline-error-dismiss", || state.clear_error());
+        assert_eq!(state.error_banner.0.get(), None);
+        assert_eq!(bridge::focused_id().as_deref(), Some("ember-composer"));
+    }
+
+    #[test]
+    fn dismiss_with_the_focus_elsewhere_moves_it_to_the_screen_title() {
+        let state = signed_in();
+        state.active_tab.1.set(Tab::Agents);
+        state.selected_thread_id.1.set(Some("t1".into()));
+        state.set_notice("Sample message");
+        bridge::test_dom::set_focused("ember-notice-dismiss");
+        dismiss(state, "ember-notice-dismiss", || state.clear_notice());
+        assert_eq!(bridge::focused_id().as_deref(), Some("ember-screen-title"));
+    }
+
+    /// A pointer press leaves the focus where it was, so nothing moves it.
+    #[test]
+    fn dismiss_without_the_focus_leaves_it_alone() {
+        let state = signed_in();
+        state.selected_thread_id.1.set(Some("t1".into()));
+        state.set_error("Sample error");
+        bridge::test_dom::set_focused("ember-attach");
+        dismiss(state, "ember-inline-error-dismiss", || state.clear_error());
+        assert_eq!(bridge::focused_id().as_deref(), Some("ember-attach"));
+    }
+
+    /// A phone shows the list although a thread is already picked.
+    #[test]
+    fn dismiss_on_a_list_with_a_picked_thread_moves_the_focus_to_the_title() {
+        let state = signed_in();
+        state.selected_thread_id.1.set(Some("t1".into()));
+        state.set_error("Sample error");
+        bridge::test_dom::set_hidden("ember-composer");
+        bridge::test_dom::set_focused("ember-error-dismiss");
+        dismiss(state, "ember-error-dismiss", || state.clear_error());
+        assert_eq!(bridge::focused_id().as_deref(), Some("ember-screen-title"));
+    }
+
+    /// `role="alert"` is a live region by itself: nothing around it may be one.
+    #[test]
+    fn errors_are_in_no_second_live_region() {
+        let shown = html(render_banner_place(signed_in()));
+        let start = shown.split('>').next().unwrap_or_default();
+        assert!(!start.contains("aria-live"), "{shown}");
+        assert!(
+            shown.contains(r#"<div class="ember-banner-errors"></div>"#),
+            "{shown}"
+        );
+        assert!(
+            shown.contains(r#"<div class="ember-banner-notices" aria-live="polite"></div>"#),
+            "{shown}"
+        );
+    }
+
+    #[test]
+    fn message_places_are_live_regions_before_any_message() {
+        let state = signed_in();
+        for view in [render_banner_place(state), render_inline_banners(state)] {
+            let shown = html(view);
+            assert!(shown.contains(r#"aria-live="polite""#), "{shown}");
+        }
+    }
 
     #[test]
     fn counters_compute_unread_and_pending_approvals() {

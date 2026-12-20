@@ -6,7 +6,7 @@ use ember_domain::{AgentProfile, ClientConfig, MemoryEntry, Message, Task, TaskS
 use weave::{ReadSignal, WriteSignal, signal};
 
 use super::composer::Staged;
-use crate::bridge::AuthUser;
+use crate::bridge::{self, AuthUser};
 
 /// What the access check said about the signed-in account.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -133,6 +133,11 @@ pub(super) struct WorkspaceState {
     pub(super) active_tab: SignalPair<Tab>,
     pub(super) error_banner: SignalPair<Option<String>>,
     pub(super) notice_banner: SignalPair<Option<String>>,
+    /// The success message stays until it is dismissed.
+    notice_lasts: SignalPair<bool>,
+    notice_holds: SignalPair<BTreeSet<Hold>>,
+    /// Number of the newest countdown; older ones close nothing.
+    notice_timer: SignalPair<u64>,
     pub(super) push_enabled: SignalPair<bool>,
 
     // Whether the signed-in account may use the workspace.
@@ -249,6 +254,9 @@ impl WorkspaceState {
             active_tab: signal(Tab::Threads),
             error_banner: signal(None),
             notice_banner: signal(None),
+            notice_lasts: signal(false),
+            notice_holds: signal(BTreeSet::new()),
+            notice_timer: signal(0),
             push_enabled: signal(false),
 
             access: signal(Access::Checking),
@@ -346,25 +354,116 @@ impl WorkspaceState {
             self.confirm_error.1.set(None);
             self.confirm.1.set(None);
         }
+        if old != tab {
+            self.release_banner();
+        }
         self.active_tab.1.set(tab);
     }
 
     pub(super) fn set_error(self, message: impl Into<String>) {
-        self.error_banner.1.set(Some(message.into()));
+        self.change_error(Some(message.into()));
     }
 
     pub(super) fn clear_error(self) {
-        self.error_banner.1.set(None);
+        self.change_error(None);
     }
 
-    pub(super) fn set_notice(self, message: impl Into<String>) {
-        self.notice_banner.1.set(Some(message.into()));
+    fn change_error(self, error: Option<String>) {
+        if self.error_banner.0.get_untracked() != error {
+            self.error_banner.1.set(error);
+        }
     }
+
+    /// A success message, which closes by itself.
+    pub(super) fn set_notice(self, message: impl Into<String>) {
+        self.show_notice(Some(message.into()), false);
+    }
+
+    /// A success message that asks the user to do something: only Dismiss closes it.
+    pub(super) fn set_lasting_notice(self, message: impl Into<String>) {
+        self.show_notice(Some(message.into()), true);
+    }
+
+    pub(super) fn clear_notice(self) {
+        self.show_notice(None, false);
+    }
+
+    fn show_notice(self, message: Option<String>, lasting: bool) {
+        self.notice_lasts.1.set(lasting);
+        self.notice_banner.1.set(message);
+        self.release_banner();
+    }
+
+    /// Says that something keeps the success message open, or no longer does.
+    pub(super) fn hold_notice(self, hold: Hold, on: bool) {
+        if self.notice_holds.0.with_untracked(|h| h.contains(&hold)) == on {
+            return;
+        }
+        self.notice_holds.1.update(|holds| {
+            if on {
+                holds.insert(hold);
+            } else {
+                holds.remove(&hold);
+            }
+        });
+        self.restart_notice();
+    }
+
+    /// The banner that the pointer or the focus was on is gone, without an event.
+    fn release_banner(self) {
+        self.notice_holds
+            .1
+            .update(|holds| holds.retain(|hold| *hold == Hold::PageHidden));
+        self.restart_notice();
+    }
+
+    /// Gives the message its whole time again, unless something keeps it open.
+    fn restart_notice(self) {
+        let timer = self.notice_timer.0.get_untracked() + 1;
+        self.notice_timer.1.set(timer);
+        let stays = self.notice_banner.0.with_untracked(Option::is_none)
+            || self.notice_lasts.0.get_untracked()
+            || !self.notice_holds.0.with_untracked(BTreeSet::is_empty);
+        if stays {
+            return;
+        }
+        self.count_down(timer, NOTICE_MS);
+    }
+
+    /// Looks every [`TICK_MS`] for a resting pointer: a message drawn under one
+    /// gets no `pointerenter`, and so no `pointerleave` either.
+    fn count_down(self, timer: u64, left: u32) {
+        bridge::after(TICK_MS, move || {
+            if self.notice_timer.0.get_untracked() != timer {
+                return;
+            }
+            if bridge::is_hovered(".ember-banner-hold:hover") {
+                self.count_down(timer, NOTICE_MS);
+            } else if left > TICK_MS {
+                self.count_down(timer, left - TICK_MS);
+            } else {
+                self.clear_notice();
+            }
+        });
+    }
+}
+
+/// How long a success message stays.
+const NOTICE_MS: u32 = 6_000;
+const TICK_MS: u32 = 250;
+
+/// What keeps a success message from closing by itself.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+pub(super) enum Hold {
+    Pointer,
+    Focus,
+    PageHidden,
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::bridge::test_clock::advance;
     use crate::workspace::test_support::sample_task;
 
     #[test]
@@ -383,5 +482,173 @@ mod tests {
         assert!(TaskFilter::Done.matches(&done));
         assert!(TaskFilter::Done.matches(&failed));
         assert!(!TaskFilter::Done.matches(&waiting));
+    }
+
+    fn notice(state: WorkspaceState) -> Option<String> {
+        state.notice_banner.0.get_untracked()
+    }
+
+    #[test]
+    fn a_success_message_closes_after_six_seconds() {
+        let state = WorkspaceState::new();
+        state.set_notice("Memory saved.");
+        advance(5_999);
+        assert!(notice(state).is_some());
+        advance(1);
+        assert_eq!(notice(state), None);
+    }
+
+    #[test]
+    fn an_error_stays() {
+        let state = WorkspaceState::new();
+        state.set_error("Failed to load tasks.");
+        advance(60_000);
+        assert!(state.error_banner.0.get_untracked().is_some());
+    }
+
+    #[test]
+    fn a_held_message_stays_and_gets_six_seconds_again_when_released() {
+        for hold in [Hold::Pointer, Hold::Focus, Hold::PageHidden] {
+            let state = WorkspaceState::new();
+            state.set_notice("Memory saved.");
+            advance(5_000);
+            state.hold_notice(hold, true);
+            advance(60_000);
+            assert!(notice(state).is_some(), "{hold:?}");
+            state.hold_notice(hold, false);
+            advance(5_999);
+            assert!(notice(state).is_some(), "{hold:?}");
+            advance(1);
+            assert_eq!(notice(state), None, "{hold:?}");
+        }
+    }
+
+    #[test]
+    fn every_hold_must_be_released() {
+        let state = WorkspaceState::new();
+        state.set_notice("Memory saved.");
+        state.hold_notice(Hold::Pointer, true);
+        state.hold_notice(Hold::Focus, true);
+        state.hold_notice(Hold::Pointer, false);
+        advance(60_000);
+        assert!(notice(state).is_some());
+        state.hold_notice(Hold::Focus, false);
+        advance(6_000);
+        assert_eq!(notice(state), None);
+    }
+
+    #[test]
+    fn a_new_message_gets_its_own_six_seconds() {
+        let state = WorkspaceState::new();
+        state.set_notice("first");
+        advance(5_000);
+        state.set_notice("second");
+        advance(5_999);
+        assert_eq!(notice(state).as_deref(), Some("second"));
+        advance(1);
+        assert_eq!(notice(state), None);
+    }
+
+    #[test]
+    fn a_message_shown_while_the_page_is_hidden_waits_for_it() {
+        let state = WorkspaceState::new();
+        state.hold_notice(Hold::PageHidden, true);
+        state.set_notice("Memory saved.");
+        advance(60_000);
+        assert!(notice(state).is_some());
+        state.hold_notice(Hold::PageHidden, false);
+        advance(6_000);
+        assert_eq!(notice(state), None);
+    }
+
+    // The banner goes away without telling that the pointer or focus left.
+    #[test]
+    fn a_hold_does_not_outlive_the_banner_it_was_on() {
+        let changes: [fn(WorkspaceState); 2] = [
+            |state| state.set_notice("next"),
+            |state| state.show_tab(Tab::Tasks),
+        ];
+        for change in changes {
+            let state = WorkspaceState::new();
+            state.set_notice("first");
+            state.hold_notice(Hold::Pointer, true);
+            state.hold_notice(Hold::Focus, true);
+            change(state);
+            advance(6_000);
+            assert_eq!(notice(state), None);
+        }
+        let state = WorkspaceState::new();
+        state.set_notice("first");
+        state.hold_notice(Hold::Focus, true);
+        state.clear_notice();
+        state.set_notice("second");
+        advance(6_000);
+        assert_eq!(notice(state), None);
+    }
+
+    #[test]
+    fn an_old_timer_does_not_close_a_later_message() {
+        let state = WorkspaceState::new();
+        state.set_notice("first");
+        advance(3_000);
+        state.clear_notice();
+        state.set_lasting_notice("second");
+        advance(60_000);
+        assert_eq!(notice(state).as_deref(), Some("second"));
+    }
+
+    #[test]
+    fn a_new_message_under_the_resting_pointer_stays() {
+        let state = WorkspaceState::new();
+        state.set_notice("First message");
+        state.hold_notice(Hold::Pointer, true);
+        bridge::test_dom::set_hovered(Some(".ember-banner-hold:hover"));
+        state.set_notice("Second message");
+        bridge::test_clock::advance(20_000);
+        assert_eq!(
+            state.notice_banner.0.get().as_deref(),
+            Some("Second message")
+        );
+        bridge::test_dom::set_hovered(None);
+        bridge::test_clock::advance(6_000);
+        assert_eq!(state.notice_banner.0.get(), None);
+    }
+
+    #[test]
+    fn a_list_that_opens_upwards_stays_below_the_floor() {
+        assert_eq!(bridge::room_above(600.0, 0.0, 240.0), 240.0);
+        assert_eq!(bridge::room_above(200.0, 64.0, 240.0), 128.0);
+        assert_eq!(bridge::room_above(60.0, 64.0, 240.0), 48.0);
+    }
+
+    #[test]
+    fn leaving_a_message_that_appeared_under_the_pointer_gives_six_seconds() {
+        let state = WorkspaceState::new();
+        bridge::test_dom::set_hovered(Some(".ember-banner-hold:hover"));
+        state.set_notice("Memory saved.");
+        advance(20_000);
+        bridge::test_dom::set_hovered(None);
+        advance(5_750);
+        assert!(notice(state).is_some());
+        advance(500);
+        assert_eq!(notice(state), None);
+    }
+
+    /// The success banner has its own place, so an error does not redraw it.
+    #[test]
+    fn a_new_error_keeps_the_focused_success_message() {
+        let state = WorkspaceState::new();
+        state.set_notice("Memory saved.");
+        state.hold_notice(Hold::Focus, true);
+        state.set_error("Failed.");
+        advance(60_000);
+        assert!(notice(state).is_some());
+    }
+
+    #[test]
+    fn a_list_scrolls_just_enough_to_show_an_item() {
+        assert_eq!(bridge::scroll_to_show(56.0, 48.0, 0.0, 240.0), 0.0);
+        assert_eq!(bridge::scroll_to_show(296.0, 48.0, 0.0, 240.0), 104.0);
+        assert_eq!(bridge::scroll_to_show(56.0, 48.0, 104.0, 240.0), 56.0);
     }
 }
