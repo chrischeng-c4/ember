@@ -543,7 +543,7 @@ echo "PASS [Memories]: stored and searched shared memories via ember CLI and API
 echo "PASS [Memories]: own and shared memories via ember CLI"
 
 # Memory access rules against the Firestore repository, including concurrent writes.
-(cd "${ROOT_DIR}" && cargo test -p ember-api --test api_contract --locked -- --ignored)
+(cd "${ROOT_DIR}" && cargo test -p ember-api --test api_contract --test project_access --locked -- --ignored)
 echo "PASS [Memories]: access rules on Firestore"
 (cd "${ROOT_DIR}" && cargo test -p ember-infra --test firestore_database \
   --test firestore_group_queries --test firestore_devices --test project_ids \
@@ -573,6 +573,26 @@ backfill --check >/dev/null
 curl -fsS -H "Authorization: Bearer owner" "${FS_DOCS_URL}/threads/${THREAD_ID}" |
   jq -e '.fields.project_id.stringValue == "default" and .fields.title.stringValue != null' >/dev/null
 echo "PASS [Backfill]: dry run, run and check with the hub executable"
+
+# An agent of a second project. No endpoint creates a project yet, so the agent
+# is moved there in the store. Neither agent reaches what is in the other project.
+ATLAS_RESP="$(curl -fsS -X POST "${HUB_URL}/api/v1/agents" \
+  -H "Authorization: Bearer ${ALLOWED_TOKEN}" -H "Content-Type: application/json" \
+  -d '{"name":"Atlas Bot"}')"
+ATLAS_ID="$(echo "${ATLAS_RESP}" | jq -r '.agent.id')"
+ATLAS_KEY="$(echo "${ATLAS_RESP}" | jq -r '.api_key')"
+curl -fsS -X PATCH -H "Authorization: Bearer owner" -H "Content-Type: application/json" \
+  -d '{"fields":{"project_id":{"stringValue":"p-atlas"}}}' \
+  "${FS_DOCS_URL}/agents/${ATLAS_ID}?updateMask.fieldPaths=project_id" >/dev/null
+atlas() { "${EMBER_CLI}" --url "${HUB_URL}" --api-key "${ATLAS_KEY}" "$@"; }
+assert_cli_fails_with_status "404" "claim of a task of another project" atlas claim "${TASK_ID}"
+assert_cli_fails_with_status "404" "reply to a thread of another project" \
+  atlas reply "${THREAD_ID}" "hello"
+assert_cli_fails_with_status "404" "file of another project" \
+  atlas download "${ARTIFACT_ID}" -o "${TMP_DIR}/foreign.bin"
+atlas --json poll | jq -e '.tasks == [] and .unread_mentions == []' >/dev/null
+atlas --json memory list | jq -e '. == []' >/dev/null
+echo "PASS [Projects]: an agent of another project reaches none of it"
 
 # -----------------------------------------------------------------------------
 # Scenario 10: Task completion & key revocation

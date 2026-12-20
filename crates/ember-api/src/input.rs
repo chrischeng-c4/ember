@@ -67,7 +67,7 @@ async fn checked(request: Request, state: &Arc<AppState>) -> Result<Request, Res
 }
 
 /// [`Json`] behind the check.
-pub(crate) struct Body<T>(pub T);
+pub struct Body<T>(pub T);
 
 impl<T: DeserializeOwned> FromRequest<Arc<AppState>> for Body<T> {
     type Rejection = Response;
@@ -82,7 +82,7 @@ impl<T: DeserializeOwned> FromRequest<Arc<AppState>> for Body<T> {
 }
 
 /// `Option<Json>` behind the check.
-pub(crate) struct OptionalBody<T>(pub Option<T>);
+pub struct OptionalBody<T>(pub Option<T>);
 
 impl<T: DeserializeOwned> FromRequest<Arc<AppState>> for OptionalBody<T> {
     type Rejection = Response;

@@ -990,7 +990,7 @@ async fn a_person_cannot_attach_across_projects(f: &Fixture) {
 
     let own = f.file(&f.person).await;
     let attached = json!([{"artifact_id": own, "filename": "as sent",
-        "content_type": "t", "size_bytes": 1}]);
+        "content_type": "t", "size_bytes": 1, "gcs_uri": null}]);
     let body = json!({"content": "x", "attachments": attached});
     let reply = f.post(&uri, &f.person, body).await;
     assert_eq!(reply.status, StatusCode::CREATED, "{}", reply.body);
