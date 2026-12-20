@@ -1,6 +1,7 @@
 pub mod api_key;
 pub mod error;
 pub mod model;
+pub mod project;
 pub mod rules;
 
 pub use api_key::{
@@ -9,6 +10,7 @@ pub use api_key::{
 };
 pub use error::{ApiErrorBody, DomainError};
 pub use model::*;
+pub use project::{DEFAULT_PROJECT_ID, Project, ProjectStatus, clean_name};
 pub use rules::{
     DEFAULT_LEASE_SECS, DEFAULT_MAX_STEPS, FCM_PAYLOAD_LIMIT_BYTES, INLINE_CONTENT_LIMIT_BYTES,
     MAX_ALLOWED_STEPS, MAX_LEASE_SECS, MemoryActor, authorize_memory_delete, authorize_memory_put,

@@ -978,6 +978,7 @@ mod tests {
 
         state.agents.1.set(vec![AgentProfile {
             id: "id-1".into(),
+            project_id: "default".into(),
             name: "Deploy Helper".into(),
             slug: "deploy-helper".into(),
             description: String::new(),

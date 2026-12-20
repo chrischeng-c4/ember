@@ -129,8 +129,9 @@ pub async fn complete_task(
         .await;
 
     if query.post_to_thread == Some(true) {
+        // A task has the project of its thread.
         let (content, content_offloaded, attachments) = state
-            .maybe_offload_message(&summary, Vec::new(), &agent.id)
+            .maybe_offload_message(&summary, Vec::new(), &agent.id, &task.project_id)
             .await?;
         let msg = Message {
             id: Uuid::new_v4().to_string(),
@@ -275,8 +276,7 @@ pub async fn post_agent_message(
         );
     }
 
-    // Ensure thread exists.
-    state.repo.get_thread(&thread_id).await?;
+    let thread = state.repo.get_thread(&thread_id).await?;
     if let Some(task_id) = req.task_id.as_deref() {
         check_message_task(&state, &agent.id, &thread_id, task_id).await?;
     }
@@ -284,7 +284,7 @@ pub async fn post_agent_message(
 
     let mentions = parse_mentions(&req.content);
     let (content, content_offloaded, attachments) = state
-        .maybe_offload_message(&req.content, attachments, &agent.id)
+        .maybe_offload_message(&req.content, attachments, &agent.id, &thread.project_id)
         .await?;
 
     let unread_uids = state.notification_uids_for_thread(&thread_id, None).await;

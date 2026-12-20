@@ -1,6 +1,6 @@
 # Projects
 
-**Status: Approved by the repository owner on 2026-12-20, with the design. No code implements it yet.**
+**Status: Approved by the repository owner on 2026-12-20, with the design. Implemented so far: P1 (section 13).**
 Issue: [#49](https://github.com/chrischeng-c4/ember/issues/49), epic [#48](https://github.com/chrischeng-c4/ember/issues/48).
 
 *Connector protocol* means the draft in [agent-connector-protocol.md](agent-connector-protocol.md) (epic [#23](https://github.com/chrischeng-c4/ember/issues/23)).

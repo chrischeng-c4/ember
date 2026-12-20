@@ -7,10 +7,11 @@ use axum::http::StatusCode;
 use chrono::Utc;
 use ember_domain::{
     AgentProfile, AgentSecret, AgentStatus, ClientConfig, CreateAgentRequest, CreateAgentResponse,
-    CreateTaskRequest, CreateThreadRequest, DecideApprovalRequest, DeviceRegistration, DomainError,
-    MeResponse, Message, MessageRole, PostMessageRequest, RegisterDeviceRequest, RotateKeyResponse,
-    Task, TaskStatus, Thread, ThreadStatus, UpdateThreadRequest, clamp_max_steps,
-    device_id_for_token, generate_api_key, parse_mentions, slugify_agent_name, truncate_fcm_text,
+    CreateTaskRequest, CreateThreadRequest, DEFAULT_PROJECT_ID, DecideApprovalRequest,
+    DeviceRegistration, DomainError, MeResponse, Message, MessageRole, PostMessageRequest,
+    RegisterDeviceRequest, RotateKeyResponse, Task, TaskStatus, Thread, ThreadStatus,
+    UpdateThreadRequest, clamp_max_steps, device_id_for_token, generate_api_key, parse_mentions,
+    slugify_agent_name, truncate_fcm_text,
 };
 use serde::Deserialize;
 use serde_json::{Value, json};
@@ -72,6 +73,7 @@ pub async fn create_agent(
 
     let profile = AgentProfile {
         id: id.clone(),
+        project_id: DEFAULT_PROJECT_ID.to_owned(),
         name: name.to_owned(),
         slug,
         description: req.description,
@@ -171,6 +173,7 @@ pub async fn create_thread(
     let now = Utc::now();
     let thread = Thread {
         id: Uuid::new_v4().to_string(),
+        project_id: DEFAULT_PROJECT_ID.to_owned(),
         title: title.to_owned(),
         participants,
         active_agent_id: req.active_agent_id,
@@ -253,7 +256,12 @@ pub async fn post_human_message(
     let thread = state.repo.get_thread(&thread_id).await?;
     let mentions = parse_mentions(&req.content);
     let (content, content_offloaded, attachments) = state
-        .maybe_offload_message(&req.content, req.attachments, user.uid())
+        .maybe_offload_message(
+            &req.content,
+            req.attachments,
+            user.uid(),
+            &thread.project_id,
+        )
         .await?;
 
     let now = Utc::now();
@@ -282,6 +290,7 @@ pub async fn post_human_message(
 
         let task = Task {
             id: Uuid::new_v4().to_string(),
+            project_id: thread.project_id.clone(),
             thread_id: thread_id.clone(),
             title,
             description: content.clone(),
@@ -386,12 +395,13 @@ pub async fn create_task(
     if title.is_empty() {
         return Err(DomainError::InvalidInput("task title must not be empty".into()).into());
     }
-    // Verify the parent thread exists before creating the task.
-    state.repo.get_thread(&req.thread_id).await?;
+    // The task takes the project of its thread, which never changes.
+    let thread = state.repo.get_thread(&req.thread_id).await?;
 
     let now = Utc::now();
     let task = Task {
         id: Uuid::new_v4().to_string(),
+        project_id: thread.project_id,
         thread_id: req.thread_id,
         title: title.to_owned(),
         description: req.description,

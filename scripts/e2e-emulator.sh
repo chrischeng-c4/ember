@@ -546,8 +546,10 @@ echo "PASS [Memories]: own and shared memories via ember CLI"
 (cd "${ROOT_DIR}" && cargo test -p ember-api --test api_contract --locked -- --ignored)
 echo "PASS [Memories]: access rules on Firestore"
 (cd "${ROOT_DIR}" && cargo test -p ember-infra --test firestore_database \
-  --test firestore_group_queries --test firestore_devices --locked -- --ignored)
+  --test firestore_group_queries --test firestore_devices --test project_ids \
+  --locked -- --ignored)
 echo "PASS [Database]: subcollections and collection group queries use the configured database"
+echo "PASS [Projects]: every write keeps project_id on Firestore"
 
 # -----------------------------------------------------------------------------
 # Scenario 10: Task completion & key revocation

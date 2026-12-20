@@ -612,6 +612,7 @@ mod tests {
         let now = Utc::now();
         Task {
             id: id.into(),
+            project_id: "default".into(),
             thread_id: thread_id.into(),
             title: "Build report".into(),
             description: "Generate weekly summary".into(),
@@ -830,6 +831,7 @@ mod tests {
 
         let profile = AgentProfile {
             id: "agent-1".into(),
+            project_id: "default".into(),
             name: "Research Bot".into(),
             slug: "research-bot".into(),
             description: "Helps with research".into(),
@@ -860,6 +862,7 @@ mod tests {
 
         let thread = Thread {
             id: "thread-1".into(),
+            project_id: "default".into(),
             title: "Ops".into(),
             participants: vec!["uid-1".into()],
             active_agent_id: Some("agent-1".into()),
@@ -901,6 +904,7 @@ mod tests {
 
         let mem = MemoryEntry {
             id: "mem-1".into(),
+            project_id: "default".into(),
             scope: MemoryScope::Shared,
             title: "Rust tips".into(),
             summary: "Always run clippy".into(),
