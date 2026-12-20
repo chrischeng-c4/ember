@@ -7,6 +7,7 @@ pub(super) fn sample_task(status: TaskStatus) -> Task {
     let now = Utc::now();
     Task {
         id: "task-1".into(),
+        project_id: "default".into(),
         thread_id: "thread-1".into(),
         title: "Deploy release".into(),
         description: "Push image".into(),

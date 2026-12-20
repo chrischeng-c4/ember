@@ -36,8 +36,8 @@ const SHARED_NOT_YOURS: &str = "only its creator may change a shared memory";
 
 /// Decides a create or update and returns the entry to store.
 ///
-/// `existing` is what is stored under the id of `entry`. Its creator and creation
-/// time are kept. Callers must read `existing` and write the result atomically.
+/// `existing` is what is stored under the id of `entry`. Its project, creator and
+/// creation time are kept. Callers must read `existing` and write the result atomically.
 pub fn authorize_memory_put(
     actor: &MemoryActor,
     existing: Option<&MemoryEntry>,
@@ -59,6 +59,7 @@ pub fn authorize_memory_put(
         if !actor.can_change(existing) {
             return Err(DomainError::Forbidden(SHARED_NOT_YOURS.into()));
         }
+        entry.project_id.clone_from(&existing.project_id);
         entry.created_by.clone_from(&existing.created_by);
         entry.created_at = existing.created_at;
     }
@@ -290,6 +291,7 @@ mod tests {
         let now = Utc::now();
         Task {
             id: "task-1".into(),
+            project_id: "default".into(),
             thread_id: "thread-1".into(),
             title: "Run tests".into(),
             description: String::new(),

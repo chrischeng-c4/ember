@@ -534,6 +534,7 @@ mod tests {
     fn memory(id: &str, title: &str) -> MemoryEntry {
         MemoryEntry {
             id: id.into(),
+            project_id: "default".into(),
             scope: MemoryScope::Shared,
             title: title.into(),
             summary: "Summary".into(),
@@ -758,6 +759,7 @@ mod tests {
 
         state.agents.1.set(vec![ember_domain::AgentProfile {
             id: "agent-1".into(),
+            project_id: "default".into(),
             name: "<b>Builder</b>".into(),
             slug: "builder".into(),
             description: String::new(),

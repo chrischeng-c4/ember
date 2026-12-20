@@ -196,6 +196,7 @@ mod tests {
     fn agent(slug: &str, name: &str, status: AgentStatus) -> AgentProfile {
         AgentProfile {
             id: format!("id-{slug}"),
+            project_id: "default".into(),
             name: name.into(),
             slug: slug.into(),
             description: String::new(),
