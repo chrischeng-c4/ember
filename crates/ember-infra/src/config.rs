@@ -22,6 +22,7 @@ const DEFAULT_PORT: u16 = 8080;
 /// Optional JSON file mounted at `EMBER_CONFIG_PATH` (e.g. `/etc/ember/config.json`).
 #[derive(Debug, Default, Deserialize)]
 struct FileConfigOverlay {
+    enrollment: Option<String>,
     #[serde(default)]
     project_id: Option<String>,
     #[serde(default)]
@@ -136,8 +137,15 @@ fn format_emulator_url(host: &str) -> String {
 
 /// With enrollment `on`, the server does not start while an existing agent may
 /// have no key document.
-async fn check_agent_keys(_flag: Enrollment, _repo: &dyn Repository) -> Result<(), DomainError> {
-    todo!()
+async fn check_agent_keys(flag: Enrollment, repo: &dyn Repository) -> Result<(), DomainError> {
+    if flag == Enrollment::On && !repo.agent_keys_complete().await? {
+        return Err(DomainError::InvalidInput(
+            "EMBER_ENROLLMENT is `on`, but not every agent has a key document: \
+             run `ember-hub agents backfill-keys` first"
+                .into(),
+        ));
+    }
+    Ok(())
 }
 
 impl EmberRuntimeConfig {
@@ -234,6 +242,12 @@ impl EmberRuntimeConfig {
 
         let demo_users = overlay.demo_users.unwrap_or_default();
 
+        let enrollment = env_non_empty("EMBER_ENROLLMENT")
+            .or(overlay.enrollment)
+            .map(|flag| flag.parse())
+            .transpose()?
+            .unwrap_or_default();
+
         let explicit_in_memory = env_non_empty("EMBER_IN_MEMORY")
             .is_some_and(|v| matches!(v.to_ascii_lowercase().as_str(), "1" | "true" | "yes"));
         let explicit_firestore = env_non_empty("EMBER_USE_FIRESTORE")
@@ -266,7 +280,7 @@ impl EmberRuntimeConfig {
             vapid_key,
             demo_users,
             use_in_memory_repo,
-            enrollment: Enrollment::Off,
+            enrollment,
         })
     }
 
@@ -345,6 +359,8 @@ impl EmberRuntimeConfig {
                 .await?,
             )
         };
+
+        check_agent_keys(self.enrollment, repo.as_ref()).await?;
 
         let artifacts: Arc<dyn ArtifactStore> = match &self.artifact_bucket {
             Some(bucket) => {

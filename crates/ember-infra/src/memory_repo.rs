@@ -4,13 +4,13 @@ use std::sync::Arc;
 use async_trait::async_trait;
 use chrono::{DateTime, Duration, Utc};
 use ember_domain::{
-    AgentPresence, AgentProfile, AgentScope, AgentSecret, AgentStatus, ApprovalDecision,
+    AgentKey, AgentPresence, AgentProfile, AgentScope, AgentSecret, AgentStatus, ApprovalDecision,
     ApprovalRequest, AskApprovalRequest, CheckpointTaskRequest, CompleteTaskRequest,
     DecideApprovalRequest, DeviceRegistration, DomainError, FailTaskRequest, MemoryActor,
     MemoryEntry, MemoryQuery, Message, Task, TaskRun, TaskStatus, Thread, UpdateThreadRequest,
     authorize_memory_delete, authorize_memory_put, authorize_memory_update, can_claim_task,
-    clamp_lease_secs, ensure_assignable, ensure_running_by, same_project, truncate_fcm_text,
-    validate_next_step, verify_hash_ct,
+    clamp_lease_secs, ensure_assignable, ensure_running_by, is_registered_agent, same_project,
+    truncate_fcm_text, validate_next_step, verify_hash_ct,
 };
 use tokio::sync::RwLock;
 
@@ -24,6 +24,7 @@ use crate::projects::{
 };
 mod agent_keys;
 
+use crate::agent_keys::{active_key, key_in_use, key_version};
 use crate::repo::KeyAdoption;
 use crate::repo::{
     POLL_TASK_LIMIT, Polled, Repository, apply_thread_update, claimable_at_of, filter_memories,
@@ -48,6 +49,10 @@ struct StoreState {
     accepted_files: BTreeSet<String>,
     task_runs: HashMap<String, TaskRun>,
     presence: HashMap<String, AgentPresence>,
+    /// Keyed by key hash.
+    agent_keys: HashMap<String, AgentKey>,
+    /// A new store has no agent that lacks a key document.
+    agent_keys_incomplete: bool,
 }
 
 impl InMemoryRepository {
@@ -84,7 +89,7 @@ impl InMemoryRepository {
 impl Repository for InMemoryRepository {
     async fn create_agent(
         &self,
-        profile: AgentProfile,
+        mut profile: AgentProfile,
         secret: AgentSecret,
     ) -> Result<AgentProfile, DomainError> {
         let mut state = self.state.write().await;
@@ -100,8 +105,22 @@ impl Repository for InMemoryRepository {
                 profile.slug
             )));
         }
+        if state.agent_keys.contains_key(&secret.key_hash)
+            || state.holds_hash(&secret.key_hash, &profile.id)
+        {
+            return Err(key_in_use());
+        }
+        // A registered agent has its keys only in `agent_keys`.
+        let registered = is_registered_agent(&profile);
+        if registered {
+            profile.key_version = Some(key_version(&profile));
+        }
+        let key = active_key(&profile, key_version(&profile));
+        state.agent_keys.insert(secret.key_hash.clone(), key);
         state.agents.insert(profile.id.clone(), profile.clone());
-        state.agent_secrets.insert(profile.id.clone(), secret);
+        if !registered {
+            state.agent_secrets.insert(profile.id.clone(), secret);
+        }
         Ok(profile)
     }
 
@@ -154,28 +173,29 @@ impl Repository for InMemoryRepository {
         Ok(None)
     }
 
-    async fn authenticate_agent_key(&self, _key_hash: &str) -> Result<AgentProfile, DomainError> {
-        todo!()
+    async fn authenticate_agent_key(&self, key_hash: &str) -> Result<AgentProfile, DomainError> {
+        self.state.write().await.authenticate(key_hash)
     }
 
     async fn agent_ids(&self) -> Result<Vec<String>, DomainError> {
-        todo!()
+        Ok(self.state.read().await.agents.keys().cloned().collect())
     }
 
     async fn adopt_agent_key(
         &self,
-        _agent_id: &str,
-        _dry_run: bool,
+        agent_id: &str,
+        dry_run: bool,
     ) -> Result<KeyAdoption, DomainError> {
-        todo!()
+        Ok(self.state.write().await.backfill_key(agent_id, dry_run))
     }
 
-    async fn set_agent_keys_mark(&self, _at: Option<DateTime<Utc>>) -> Result<(), DomainError> {
-        todo!()
+    async fn set_agent_keys_mark(&self, at: Option<DateTime<Utc>>) -> Result<(), DomainError> {
+        self.state.write().await.agent_keys_incomplete = at.is_none();
+        Ok(())
     }
 
     async fn agent_keys_complete(&self) -> Result<bool, DomainError> {
-        todo!()
+        Ok(!self.state.read().await.agent_keys_incomplete)
     }
 
     async fn rotate_agent_key(
@@ -183,25 +203,7 @@ impl Repository for InMemoryRepository {
         agent_id: &str,
         new_secret: AgentSecret,
     ) -> Result<AgentProfile, DomainError> {
-        let mut state = self.state.write().await;
-        let secret_revoked = state
-            .agent_secrets
-            .get(agent_id)
-            .is_some_and(|s| s.revoked_at.is_some());
-        let profile = state
-            .agents
-            .get_mut(agent_id)
-            .ok_or_else(|| DomainError::NotFound(format!("agent {agent_id}")))?;
-        if profile.status == AgentStatus::Revoked || secret_revoked {
-            return Err(DomainError::Conflict(format!(
-                "agent {agent_id} is revoked"
-            )));
-        }
-        profile.key_prefix = new_secret.key_prefix.clone();
-        profile.updated_at = new_secret.created_at;
-        let updated = profile.clone();
-        state.agent_secrets.insert(agent_id.to_owned(), new_secret);
-        Ok(updated)
+        self.state.write().await.rotate_key(agent_id, new_secret)
     }
 
     async fn revoke_agent(
@@ -209,19 +211,7 @@ impl Repository for InMemoryRepository {
         agent_id: &str,
         now: DateTime<Utc>,
     ) -> Result<AgentProfile, DomainError> {
-        let mut state = self.state.write().await;
-        let profile = state
-            .agents
-            .get_mut(agent_id)
-            .ok_or_else(|| DomainError::NotFound(format!("agent {agent_id}")))?;
-        profile.status = AgentStatus::Revoked;
-        profile.revoked_at = Some(now);
-        profile.updated_at = now;
-        let updated = profile.clone();
-        if let Some(secret) = state.agent_secrets.get_mut(agent_id) {
-            secret.revoked_at = Some(now);
-        }
-        Ok(updated)
+        self.state.write().await.revoke_key(agent_id, now)
     }
 
     async fn mark_mentions_read(

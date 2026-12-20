@@ -2,6 +2,7 @@
 
 #[cfg(test)]
 mod agent_key_tests;
+mod agent_keys;
 pub mod artifacts;
 pub mod auth;
 pub mod backfill;

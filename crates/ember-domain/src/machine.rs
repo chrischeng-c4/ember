@@ -26,24 +26,47 @@ pub enum Enrollment {
 impl FromStr for Enrollment {
     type Err = DomainError;
 
-    fn from_str(_value: &str) -> Result<Self, Self::Err> {
-        todo!()
+    fn from_str(value: &str) -> Result<Self, Self::Err> {
+        match value {
+            "on" => Ok(Self::On),
+            "paused" => Ok(Self::Paused),
+            "off" => Ok(Self::Off),
+            _ => Err(DomainError::InvalidInput(
+                "EMBER_ENROLLMENT must be `on`, `paused` or `off`".into(),
+            )),
+        }
     }
 }
 
 /// The machine id of a credential with the right form.
-pub fn machine_credential_id(_raw: &str) -> Option<Uuid> {
-    todo!()
+pub fn machine_credential_id(raw: &str) -> Option<Uuid> {
+    let hex = |text: &str, length: usize| {
+        text.len() == length && text.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
+    };
+    let (id, secret) = raw
+        .strip_prefix(MACHINE_CREDENTIAL_PREFIX)?
+        .split_once('_')?;
+    if !hex(id, 32) || !hex(secret, 64) {
+        return None;
+    }
+    Uuid::try_parse(id).ok()
 }
 
 /// The 8 characters of a typed code. Case, spaces and `-` do not count.
-pub fn normalize_user_code(_typed: &str) -> Option<String> {
-    todo!()
+pub fn normalize_user_code(typed: &str) -> Option<String> {
+    let code: String = typed
+        .chars()
+        .filter(|c| !c.is_whitespace() && *c != '-')
+        .map(|c| c.to_ascii_uppercase())
+        .collect();
+    (code.chars().count() == 8 && code.chars().all(|c| USER_CODE_ALPHABET.contains(c)))
+        .then_some(code)
 }
 
 /// A normalized code as people see it: `WDJB-MJHT`.
-pub fn show_user_code(_code: &str) -> String {
-    todo!()
+pub fn show_user_code(code: &str) -> String {
+    let (first, last) = code.split_at(code.len() / 2);
+    format!("{first}-{last}")
 }
 
 #[cfg(test)]

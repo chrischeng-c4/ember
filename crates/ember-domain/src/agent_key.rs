@@ -3,7 +3,9 @@
 
 use serde::{Deserialize, Serialize};
 
-use crate::model::{AgentProfile, AgentSecret};
+use crate::api_key::verify_hash_ct;
+use crate::model::{AgentProfile, AgentSecret, AgentStatus};
+use crate::rules::slugify_agent_name;
 
 /// No slug of an agent is longer.
 pub const MAX_AGENT_SLUG_CHARS: usize = 40;
@@ -40,30 +42,86 @@ pub enum KeyCheck {
 
 /// Whether the agent was registered by a machine. The form of the id still
 /// tells it when a field of the record was lost.
-pub fn is_registered_agent(_agent: &AgentProfile) -> bool {
-    todo!()
+pub fn is_registered_agent(agent: &AgentProfile) -> bool {
+    agent.machine_id.is_some()
+        || (agent.id.len() == 32
+            && agent
+                .id
+                .bytes()
+                .all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f')))
 }
 
 /// Whether the key with `key_hash`, whose document is `key`, is the current one
 /// of its agent. `secret` is `agent_secrets` of that agent.
 pub fn check_agent_key(
-    _key_hash: &str,
-    _key: &AgentKey,
-    _agent: Option<&AgentProfile>,
-    _secret: Option<&AgentSecret>,
+    key_hash: &str,
+    key: &AgentKey,
+    agent: Option<&AgentProfile>,
+    secret: Option<&AgentSecret>,
 ) -> KeyCheck {
-    todo!()
+    match key.state {
+        KeyState::Active => {}
+        KeyState::Replaced => return KeyCheck::Unknown,
+        KeyState::Revoked => return KeyCheck::Revoked,
+    }
+    let Some(agent) = agent else {
+        return KeyCheck::Unknown;
+    };
+    let revoked = agent.status == AgentStatus::Revoked;
+    if is_registered_agent(agent) {
+        // Without them an older server wrote the record again.
+        if revoked || agent.machine_id.is_none() || agent.key_version.is_none() {
+            KeyCheck::Revoked
+        } else if key.machine_id == agent.machine_id && Some(key.key_version) == agent.key_version {
+            KeyCheck::Accepted
+        } else {
+            KeyCheck::Unknown
+        }
+    } else if revoked || secret.is_some_and(|secret| secret.revoked_at.is_some()) {
+        KeyCheck::Stale(KeyState::Revoked)
+    } else {
+        match secret {
+            None => KeyCheck::Unknown,
+            Some(secret) if verify_hash_ct(&secret.key_hash, key_hash) => KeyCheck::Accepted,
+            Some(_) => KeyCheck::Stale(KeyState::Replaced),
+        }
+    }
 }
 
 /// The slug of an agent that a person creates. `id` is used if the name has no
 /// ASCII letter or digit.
-pub fn person_agent_slug(_name: &str, _id: &str) -> String {
-    todo!()
+pub fn person_agent_slug(name: &str, id: &str) -> String {
+    let slug = cut_slug(name, MAX_AGENT_SLUG_CHARS);
+    if slug.is_empty() {
+        format!("agent-{}", start(id, 8))
+    } else {
+        slug
+    }
 }
 
 /// The slugs to try for a registered agent, the best one first.
-pub fn registered_agent_slugs(_name: &str, _agent_id: &str) -> Vec<String> {
-    todo!()
+pub fn registered_agent_slugs(name: &str, agent_id: &str) -> Vec<String> {
+    // 31, `-` and 8 are 40.
+    let base = cut_slug(name, 31);
+    let mut slugs = if base.is_empty() {
+        vec![format!("agent-{}", start(agent_id, 8))]
+    } else {
+        [4, 8]
+            .map(|count| format!("{base}-{}", start(agent_id, count)))
+            .into()
+    };
+    slugs.push(format!("agent-{agent_id}"));
+    slugs
+}
+
+fn cut_slug(name: &str, longest: usize) -> String {
+    let mut slug: String = slugify_agent_name(name).chars().take(longest).collect();
+    slug.truncate(slug.trim_end_matches('-').len());
+    slug
+}
+
+fn start(id: &str, count: usize) -> String {
+    id.chars().take(count).collect()
 }
 
 #[cfg(test)]

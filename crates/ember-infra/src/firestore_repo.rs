@@ -347,132 +347,6 @@ impl FirestoreRepository {
         Ok(Ok(()))
     }
 
-    /// Starts a transaction and reads an agent and its secret in it, which
-    /// locks both documents.
-    async fn begin_agent_tx(
-        &self,
-        agent_id: &str,
-    ) -> Result<
-        (
-            FirestoreTransaction<'_>,
-            Option<AgentProfile>,
-            Option<AgentSecret>,
-        ),
-        DomainError,
-    > {
-        let tx = self.db.begin_transaction().await.map_err(map_fs_err)?;
-        let tx_db =
-            self.db
-                .clone_with_consistency_selector(FirestoreConsistencySelector::Transaction(
-                    tx.transaction_id().clone(),
-                ));
-        let read = async {
-            let profile = tx_db
-                .fluent()
-                .select()
-                .by_id_in(COL_AGENTS)
-                .obj::<AgentProfile>()
-                .one(agent_id)
-                .await?;
-            let secret = tx_db
-                .fluent()
-                .select()
-                .by_id_in(COL_AGENT_SECRETS)
-                .obj::<AgentSecret>()
-                .one(agent_id)
-                .await?;
-            Ok::<_, FirestoreError>((profile, secret))
-        }
-        .await;
-        match read {
-            Ok((profile, secret)) => Ok((tx, profile, secret)),
-            Err(err) => {
-                let _ = tx.rollback().await;
-                Err(map_fs_err(err))
-            }
-        }
-    }
-
-    /// Writes an agent and, if given, its secret, then commits.
-    async fn commit_agent_tx(
-        &self,
-        mut tx: FirestoreTransaction<'_>,
-        profile: &AgentProfile,
-        secret: Option<&AgentSecret>,
-    ) -> Result<(), DomainError> {
-        let mut staged = self
-            .db
-            .fluent()
-            .update()
-            .in_col(COL_AGENTS)
-            .document_id(&profile.id)
-            .object(profile)
-            .add_to_transaction(&mut tx)
-            .map(drop);
-        if let (Ok(()), Some(secret)) = (&staged, secret) {
-            staged = self
-                .db
-                .fluent()
-                .update()
-                .in_col(COL_AGENT_SECRETS)
-                .document_id(&profile.id)
-                .object(secret)
-                .add_to_transaction(&mut tx)
-                .map(drop);
-        }
-        if let Err(err) = staged {
-            let _ = tx.rollback().await;
-            return Err(map_fs_err(err));
-        }
-        tx.commit().await.map_err(map_fs_err)?;
-        Ok(())
-    }
-
-    /// One transaction of `rotate_agent_key`. Errors split as in `try_put_memory`.
-    async fn try_rotate_agent_key(
-        &self,
-        agent_id: &str,
-        new_secret: &AgentSecret,
-    ) -> Result<Result<AgentProfile, DomainError>, DomainError> {
-        let (tx, profile, secret) = self.begin_agent_tx(agent_id).await?;
-        let Some(mut profile) = profile else {
-            let _ = tx.rollback().await;
-            return Ok(Err(DomainError::NotFound(format!("agent {agent_id}"))));
-        };
-        if profile.status == AgentStatus::Revoked || secret.is_some_and(|s| s.revoked_at.is_some())
-        {
-            let _ = tx.rollback().await;
-            return Ok(Err(DomainError::Conflict(format!(
-                "agent {agent_id} is revoked"
-            ))));
-        }
-        profile.key_prefix = new_secret.key_prefix.clone();
-        profile.updated_at = new_secret.created_at;
-        self.commit_agent_tx(tx, &profile, Some(new_secret)).await?;
-        Ok(Ok(profile))
-    }
-
-    /// One transaction of `revoke_agent`.
-    async fn try_revoke_agent(
-        &self,
-        agent_id: &str,
-        now: DateTime<Utc>,
-    ) -> Result<Result<AgentProfile, DomainError>, DomainError> {
-        let (tx, profile, mut secret) = self.begin_agent_tx(agent_id).await?;
-        let Some(mut profile) = profile else {
-            let _ = tx.rollback().await;
-            return Ok(Err(DomainError::NotFound(format!("agent {agent_id}"))));
-        };
-        profile.status = AgentStatus::Revoked;
-        profile.revoked_at = Some(now);
-        profile.updated_at = now;
-        if let Some(secret) = secret.as_mut() {
-            secret.revoked_at = Some(now);
-        }
-        self.commit_agent_tx(tx, &profile, secret.as_ref()).await?;
-        Ok(Ok(profile))
-    }
-
     fn user_parent(&self, uid: &str) -> Result<String, DomainError> {
         self.db
             .parent_path(COL_USERS, uid)
@@ -1035,42 +909,7 @@ impl Repository for FirestoreRepository {
         profile: AgentProfile,
         secret: AgentSecret,
     ) -> Result<AgentProfile, DomainError> {
-        if self.get_agent_by_slug(&profile.slug).await?.is_some() {
-            return Err(DomainError::Conflict(format!(
-                "agent slug {} already exists",
-                profile.slug
-            )));
-        }
-
-        let mut tx = self.db.begin_transaction().await.map_err(map_fs_err)?;
-        if let Err(err) = self
-            .db
-            .fluent()
-            .update()
-            .in_col(COL_AGENTS)
-            .precondition(FirestoreWritePrecondition::Exists(false))
-            .document_id(&profile.id)
-            .object(&profile)
-            .add_to_transaction(&mut tx)
-        {
-            let _ = tx.rollback().await;
-            return Err(map_fs_err(err));
-        }
-        if let Err(err) = self
-            .db
-            .fluent()
-            .update()
-            .in_col(COL_AGENT_SECRETS)
-            .precondition(FirestoreWritePrecondition::Exists(false))
-            .document_id(&profile.id)
-            .object(&secret)
-            .add_to_transaction(&mut tx)
-        {
-            let _ = tx.rollback().await;
-            return Err(map_fs_err(err));
-        }
-        tx.commit().await.map_err(map_fs_err)?;
-        Ok(profile)
+        retry_contention(|| self.try_create_agent(&profile, &secret)).await?
     }
 
     async fn get_agent(&self, agent_id: &str) -> Result<AgentProfile, DomainError> {
@@ -1156,28 +995,28 @@ impl Repository for FirestoreRepository {
         Ok(None)
     }
 
-    async fn authenticate_agent_key(&self, _key_hash: &str) -> Result<AgentProfile, DomainError> {
-        todo!()
+    async fn authenticate_agent_key(&self, key_hash: &str) -> Result<AgentProfile, DomainError> {
+        self.authenticate(key_hash).await
     }
 
     async fn agent_ids(&self) -> Result<Vec<String>, DomainError> {
-        todo!()
+        self.every_agent_id().await
     }
 
     async fn adopt_agent_key(
         &self,
-        _agent_id: &str,
-        _dry_run: bool,
+        agent_id: &str,
+        dry_run: bool,
     ) -> Result<KeyAdoption, DomainError> {
-        todo!()
+        retry_contention(|| self.try_backfill_key(agent_id, dry_run)).await
     }
 
-    async fn set_agent_keys_mark(&self, _at: Option<DateTime<Utc>>) -> Result<(), DomainError> {
-        todo!()
+    async fn set_agent_keys_mark(&self, at: Option<DateTime<Utc>>) -> Result<(), DomainError> {
+        self.write_keys_mark(at).await
     }
 
     async fn agent_keys_complete(&self) -> Result<bool, DomainError> {
-        todo!()
+        self.read_keys_mark().await
     }
 
     async fn rotate_agent_key(
@@ -1185,7 +1024,8 @@ impl Repository for FirestoreRepository {
         agent_id: &str,
         new_secret: AgentSecret,
     ) -> Result<AgentProfile, DomainError> {
-        retry_contention(|| self.try_rotate_agent_key(agent_id, &new_secret)).await?
+        retry_contention(|| self.try_rotate_agent_key_between(agent_id, &new_secret, async {}))
+            .await?
     }
 
     async fn revoke_agent(
@@ -1193,7 +1033,7 @@ impl Repository for FirestoreRepository {
         agent_id: &str,
         now: DateTime<Utc>,
     ) -> Result<AgentProfile, DomainError> {
-        retry_contention(|| self.try_revoke_agent(agent_id, now)).await?
+        retry_contention(|| self.try_revoke_agent_between(agent_id, now, async {})).await?
     }
 
     async fn mark_mentions_read(

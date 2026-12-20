@@ -339,6 +339,7 @@ async fn every_write_keeps_the_project_in_memory() {
     known.extend(READS);
     known.extend(DEVICE_WRITES);
     known.extend(PRESENCE_WRITES);
+    known.extend(KEY_WRITES);
     assert_eq!(
         trait_methods(),
         known,

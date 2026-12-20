@@ -6,17 +6,22 @@ use std::future::Future;
 use std::time::Duration;
 
 use chrono::Utc;
-use ember_domain::{AgentProfile, AgentSecret, DomainError, KeyState};
+use ember_domain::{AgentKey, AgentProfile, AgentSecret, DomainError, KeyState};
 use uuid::Uuid;
 
-use super::super::{COL_AGENT_SECRETS, COL_AGENTS, FirestoreRepository};
+use super::super::{COL_AGENT_SECRETS, COL_AGENTS, FirestoreRepository, read_in, retry_contention};
+use super::COL_AGENT_KEYS;
 use crate::agent_key_tests::{Harness, hash, old_agent, scenarios, secret};
+use crate::agent_keys::{active_key, key_version};
 use crate::repo::Repository;
 
 #[async_trait::async_trait]
 impl Harness for FirestoreRepository {
-    async fn key_state(&self, _key_hash: &str) -> Option<KeyState> {
-        todo!()
+    async fn key_state(&self, key_hash: &str) -> Option<KeyState> {
+        read_in::<AgentKey>(&self.db, COL_AGENT_KEYS, key_hash)
+            .await
+            .expect("key")
+            .map(|key| key.state)
     }
 
     async fn secret_of(&self, agent_id: &str) -> Option<AgentSecret> {
@@ -53,12 +58,24 @@ impl Harness for FirestoreRepository {
         }
     }
 
-    async fn register(&self, _agent: AgentProfile, _key_hash: &str) {
-        todo!()
+    async fn register(&self, agent: AgentProfile, key_hash: &str) {
+        let key = active_key(&agent, key_version(&agent));
+        self.older_release_writes(agent, None).await;
+        self.db
+            .fluent()
+            .update()
+            .in_col(COL_AGENT_KEYS)
+            .document_id(key_hash)
+            .object(&key)
+            .execute::<AgentKey>()
+            .await
+            .expect("key");
     }
 
-    async fn adopt(&self, _agent_id: &str, _key_hash: &str) -> Result<(), DomainError> {
-        todo!()
+    async fn adopt(&self, agent_id: &str, key_hash: &str) -> Result<(), DomainError> {
+        retry_contention(|| self.try_adopt_key(agent_id, key_hash, async {}))
+            .await?
+            .map(drop)
     }
 }
 

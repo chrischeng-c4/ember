@@ -1,7 +1,4 @@
-use ember_domain::{
-    API_KEY_PREFIX, AgentProfile, AgentStatus, DomainError, extract_prefix, hash_api_key,
-    verify_hash_ct,
-};
+use ember_domain::{API_KEY_PREFIX, AgentProfile, DomainError, extract_prefix, hash_api_key};
 use tracing::warn;
 use weave_firebase::{AuthError, FirebaseAuth, FirebaseAuthClaims};
 
@@ -122,19 +119,7 @@ impl AgentAuth {
             ));
         }
 
-        let key_hash = hash_api_key(token);
-        let Some((profile, secret)) = repo.find_agent_by_key_hash(&key_hash).await? else {
-            return Err(DomainError::Unauthorized("unknown agent API key".into()));
-        };
-
-        if !verify_hash_ct(&secret.key_hash, &key_hash) {
-            return Err(DomainError::Unauthorized("invalid agent API key".into()));
-        }
-        if profile.status != AgentStatus::Active || secret.revoked_at.is_some() {
-            return Err(DomainError::Unauthorized("agent API key is revoked".into()));
-        }
-
-        Ok(profile)
+        repo.authenticate_agent_key(&hash_api_key(token)).await
     }
 }
 
@@ -146,7 +131,7 @@ mod tests {
     use base64::Engine as _;
     use base64::engine::general_purpose::URL_SAFE_NO_PAD;
     use chrono::Utc;
-    use ember_domain::{AgentSecret, generate_api_key};
+    use ember_domain::{AgentSecret, AgentStatus, generate_api_key};
     use serde_json::json;
 
     use super::*;
