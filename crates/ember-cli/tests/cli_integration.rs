@@ -1,8 +1,13 @@
+#[path = "support/run.rs"]
+mod run;
+
 use std::collections::HashMap;
 use std::fs;
 use std::path::PathBuf;
 use std::process::Command;
 use std::sync::{Arc, Mutex};
+
+use run::output_within_limit;
 
 use axum::body::Bytes;
 use axum::extract::{Path, Query, State};
@@ -783,17 +788,14 @@ async fn binary_exits_nonzero_and_prints_api_error_on_409() {
     let bin = env!("CARGO_BIN_EXE_ember");
 
     let output = tokio::task::spawn_blocking(move || {
-        Command::new(bin)
-            .args([
-                "--url",
-                &base_url,
-                "--api-key",
-                TEST_API_KEY,
-                "claim",
-                "task-conflict",
-            ])
-            .output()
-            .expect("spawn ember binary")
+        output_within_limit(Command::new(bin).args([
+            "--url",
+            &base_url,
+            "--api-key",
+            TEST_API_KEY,
+            "claim",
+            "task-conflict",
+        ]))
     })
     .await
     .expect("join blocking");

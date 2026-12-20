@@ -344,6 +344,14 @@ mod tests {
     use super::*;
 
     #[test]
+    fn a_cloud_run_job_uses_firestore_like_a_service() {
+        for name in ["K_SERVICE", "CLOUD_RUN_JOB"] {
+            let cfg = EmberRuntimeConfig::from_vars(vars(&[(name, "hub")])).expect("config");
+            assert!(!cfg.use_in_memory_repo, "{name}");
+        }
+    }
+
+    #[test]
     fn default_client_config_uses_project_id() {
         let cfg = EmberRuntimeConfig {
             project_id: "demo-ember".into(),

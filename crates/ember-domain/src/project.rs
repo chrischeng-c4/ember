@@ -42,6 +42,36 @@ pub struct Project {
     pub cleanup_pending: bool,
     #[serde(default)]
     pub archive_seq: u64,
+    /// Only on the default project: when a backfill run was last complete.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub backfilled_at: Option<DateTime<Utc>>,
+    /// Only on the default project: a later run that could not finish.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub backfill_failed_at: Option<DateTime<Utc>>,
+}
+
+/// What a project is stored from. The repository gives it its slug.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct NewProject {
+    pub id: String,
+    pub name: String,
+    pub created_by: String,
+    pub created_at: DateTime<Utc>,
+}
+
+/// The document `project_counters/hub`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ProjectCounter {
+    pub active: u64,
+    pub total: u64,
+}
+
+/// Slugs that no agent gets and that call nobody in a text.
+pub const RESERVED_AGENT_SLUGS: [&str; 5] = ["all", "everyone", "here", "system", "ember"];
+
+/// The slugs to try for a new project, the best one first.
+pub fn project_slug_candidates(_name: &str, _id: &str) -> Vec<String> {
+    Vec::new()
 }
 
 /// Characters with the Unicode property `Bidi_Control`.

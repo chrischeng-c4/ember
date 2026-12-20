@@ -2,17 +2,22 @@
 
 pub mod artifacts;
 pub mod auth;
+pub mod backfill;
 pub mod config;
 pub mod firestore_repo;
 pub mod memory_repo;
+pub mod projects;
 pub mod push;
 pub mod repo;
 
-pub use artifacts::{ArtifactStore, GcsArtifactStore, LocalArtifactStore};
+pub use artifacts::{
+    ArtifactStore, FileBackfill, FileList, FileState, GcsArtifactStore, LocalArtifactStore,
+};
 pub use auth::{AgentAuth, HumanAuth};
 pub use config::{EmberInfra, EmberRuntimeConfig};
 pub use firestore_repo::FirestoreRepository;
 pub use memory_repo::InMemoryRepository;
+pub use projects::{ContentKind, ProjectStore};
 pub use push::{FcmNotifier, PushEvent, PushNotifier, RecordingNotifier};
 pub use repo::Repository;
 pub use weave_firebase::{AuthError, FirebaseAuth, FirebaseAuthClaims};

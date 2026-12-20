@@ -16,6 +16,11 @@ use firestore::{
 use gcloud_sdk::{ExternalJwtFunctionSource, SecretValue, Token, TokenSourceType};
 use uuid::Uuid;
 
+use std::collections::BTreeSet;
+
+use ember_domain::{NewProject, Project, ProjectCounter};
+
+use crate::projects::{ContentKind, ProjectStore};
 use crate::repo::{Repository, apply_thread_update, filter_memories, is_poll_claimable};
 
 const COL_AGENTS: &str = "agents";
@@ -1507,6 +1512,51 @@ impl Repository for FirestoreRepository {
             outcome = outcome.and(self.delete_device(&dev.uid, &dev.id).await);
         }
         outcome
+    }
+}
+
+#[async_trait]
+impl ProjectStore for FirestoreRepository {
+    async fn create_project(&self, _new: NewProject) -> Result<Project, DomainError> {
+        Err(DomainError::Internal("not implemented".into()))
+    }
+    async fn get_project(&self, _id: &str) -> Result<Option<Project>, DomainError> {
+        Err(DomainError::Internal("not implemented".into()))
+    }
+    async fn ensure_default_project(&self, _now: DateTime<Utc>) -> Result<bool, DomainError> {
+        Err(DomainError::Internal("not implemented".into()))
+    }
+    async fn ensure_project_counter(&self) -> Result<bool, DomainError> {
+        Err(DomainError::Internal("not implemented".into()))
+    }
+    async fn project_counter(&self) -> Result<Option<ProjectCounter>, DomainError> {
+        Err(DomainError::Internal("not implemented".into()))
+    }
+    async fn record_backfill(
+        &self,
+        _complete: bool,
+        _now: DateTime<Utc>,
+    ) -> Result<(), DomainError> {
+        Err(DomainError::Internal("not implemented".into()))
+    }
+    async fn accepted_files(&self) -> Result<BTreeSet<String>, DomainError> {
+        Err(DomainError::Internal("not implemented".into()))
+    }
+    async fn accept_files(&self, _hashes: &BTreeSet<String>) -> Result<(), DomainError> {
+        Err(DomainError::Internal("not implemented".into()))
+    }
+    async fn ids_without_project(&self, _kind: ContentKind) -> Result<Vec<String>, DomainError> {
+        Err(DomainError::Internal("not implemented".into()))
+    }
+    async fn add_default_project(
+        &self,
+        _kind: ContentKind,
+        _ids: &[String],
+    ) -> Result<usize, DomainError> {
+        Err(DomainError::Internal("not implemented".into()))
+    }
+    async fn active_agents_with_slug(&self, _slugs: &[&str]) -> Result<Vec<String>, DomainError> {
+        Err(DomainError::Internal("not implemented".into()))
     }
 }
 
