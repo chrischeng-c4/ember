@@ -43,12 +43,12 @@ Deferred:
 | Document | Fields |
 |---|---|
 | `designs/{id}` | `kind` (`images`), `project_id` (copied from the thread), `thread_id`, `title`, `created_task_id`, `latest_version` (0 until the first), `latest_state` (`in_review`, `approved`, `changes_requested`), `comment_count`, `open_comments`, `stored_bytes`, `created_by`, `created_at`, `updated_at` |
-| `designs/{id}/versions/{n}` | `number`, `images`: `[{key, label, object, thumb_object, width, height, content_type, size_bytes, sha256}]`, `source`: `{object, filename, size_bytes, sha256}` or none, `removed`: `{by_uid, at}` or none, `note`, `created_by`, `task_id`, `draft_id`, `created_at`, `decisions`: `[{state, by_uid, at, note, request_id, task_id}]`, at most 20 |
-| `designs/{id}/drafts/{draft}` | `task_id`, `agent_id`, `state` (`open`, `published`, `discarded`), `files`: `[{kind, key, label, object, thumb_object, size_bytes, stored}]`, `bytes`, `version` (when published), `created_at`, `updated_at`. Server only. |
-| `designs/{id}/comments/{cid}` | `version`, `anchor`: `{type: "image_point", image_key, x, y}`, `text`, `author`, `created_at`, `replies`: `[{author, text, created_at}]`, `resolved`: `{by_uid, at, version}` or none, `sent_task_id` or none |
+| `designs/{id}/versions/{n}` | `number`, `images`: `[{key, label, object, thumb_object, width, height, content_type, size_bytes, thumb_bytes, sha256}]`, `source`: `{object, filename, size_bytes, sha256}` or none, `removed`: `{by_uid, at, to_delete: [object]}` or none, `note`, `created_by`, `task_id`, `draft_id`, `created_at`, `decisions`: `[{state, by_uid, at, note, request_id, task_id}]`, at most 20 |
+| `designs/{id}/drafts/{draft}` | `task_id`, `agent_id`, `state` (`open`, `published`, `discarded`), `files`: `[{kind, key, label, object, thumb_object, size_bytes, thumb_bytes, stored}]`, `to_delete`: `[{object, upload_started_at, upload_ended}]`, `needs_cleanup`, `bytes`, `version` (when published), `created_at`, `updated_at`. Server only. |
+| `designs/{id}/comments/{cid}` | `version`, `anchor`: `{type: "image_point", image_key, x, y}`, `text`, `author`, `created_at`, `replies`: `[{author, text, created_at, task_id}]` (`task_id` for an agent), `resolved`: `{by_uid, at, version}` or none, `sent_task_id` or none |
 
 - A version and its files never change after publishing. `decisions` grows, and `removed` is set at most once. A 21st decision gets `409 DESIGN_LIMIT`.
-- **Counters change only in the transaction that changes what they count**: `comment_count` and `open_comments` with a new, resolved or reopened comment; `stored_bytes` with a draft file, a discarded draft or a removal.
+- **Counters change only in the transaction that changes what they count**: `comment_count` and `open_comments` with a new, resolved or reopened comment; `stored_bytes` (images, **thumbnails**, sources) with a draft file, a discarded draft or a removal.
 - `author` is `{kind: "human" | "agent", id, name}`, set by the server.
 - A message can have `design_ref: {design_id, version}`. The server posts such a message for each published version and each decision. Its text is readable without the card. These messages never have `mentions`, also when a title contains `@`.
 - A task can have `design_ref: {design_id, version, comments: [{id, replies}]}` (section 8).
@@ -110,7 +110,7 @@ One request cannot carry all files, because serverless platforms limit the reque
 
 1. The draft must belong to this task **and** this agent, else `404`.
 2. **If the draft is already `published`, return its version.** This comes before `base_version`, so a repeat after a lost response works, also when a newer version exists.
-3. The draft is `open` and every file in it is stored, else `409 DRAFT_CLOSED`.
+3. The draft is `open` and every file in it is stored, else `409 DRAFT_CLOSED`. So every object of a version exists.
 4. `base_version == latest_version`, else `409 VERSION_CONFLICT`. The first version has `base_version: 0`.
 5. Write version `n + 1`, set `latest_state` to `in_review`, set the draft to `published`, write the thread message.
 
@@ -124,10 +124,18 @@ A draft must not fill the design for ever.
 
 **Order of an upload**, so that no object exists that no document names:
 
-1. A transaction checks that the draft is `open` and the limit of the design, adds the file with `stored: false` and its size, and adds the size to `stored_bytes`. A file that it replaces leaves the list, and its size is subtracted in the same transaction.
-2. The server writes the object.
-3. A transaction sets `stored: true` and `updated_at`. If the draft is not `open` any more, the server deletes the object and answers `409 DRAFT_CLOSED`.
-4. The replaced object is deleted.
+1. The server processes the file (section 7.1), so it knows the sizes of the image and the thumbnail.
+2. A transaction checks that the draft is `open` and the limit of the design. It adds the file with new object ids and `stored: false`, and adds the sizes to `stored_bytes`. A file that it replaces leaves the list: its sizes are subtracted, and its objects go to `to_delete`.
+3. The server writes the objects.
+4. A transaction reads the draft again. **The entry for this key must still hold the object ids of this request.** If it does, and the draft is `open`, it sets `stored: true` and `updated_at`. If not, the server deletes the objects that it wrote and answers `409 DRAFT_CHANGED` (another upload of this key won) or `409 DRAFT_CLOSED`. If that deletion fails, the names stay in `to_delete`.
+
+**Deletions are recorded until they succeed.**
+
+- An object name leaves `to_delete` only when the deletion succeeded **and** the upload that writes it has ended: it reached step 4, or it started more than 1 hour ago, longer than a request can live. So a slow upload cannot write an object after its record is gone.
+- Deleting an object that does not exist counts as success.
+- `needs_cleanup` is `true` while the draft is `open` or has names in `to_delete`. The cleanup reads these drafts, also published and discarded ones.
+- A discarded draft keeps its names. Its document is deleted only when `to_delete` is empty.
+- Removing the files of a version (section 9.1) records its objects in `removed.to_delete` in the same way.
 
 **An open draft is abandoned** when one of these is true:
 
@@ -135,17 +143,20 @@ A draft must not fill the design for ever.
 - Its task has ended, or is assigned to another agent.
 - The same task opens another draft for this design.
 
-**When it is cleaned up:** at the start of each create and upload request of that design, before the limit is checked. There is no timer job. The cleanup sets `discarded` and subtracts `bytes` from `stored_bytes` in one transaction, which reads the draft again and does nothing unless it is still `open` and still abandoned. Only then it deletes the objects. An object that could not be deleted is tried again at the next cleanup.
+**When it is cleaned up:** at the start of each create and upload request of that design, before the limit is checked. There is no timer job. The cleanup sets `discarded`, moves every object to `to_delete` and subtracts `bytes` from `stored_bytes` in one transaction, which reads the draft again and does nothing unless it is still `open` and still abandoned. Only then it deletes the objects.
+
+**The limit of this:** without a next request for the design, unused objects stay. They are never shown. The operator can delete the objects that a draft names in `to_delete` or, for a discarded draft, anywhere in it.
 
 So the cleanup never deletes a file in use: a `discarded` draft can never be published, and the files of a `published` draft belong to its version.
 
 **A new agent can continue.** It starts its own draft. The old draft is abandoned because of its task or agent, and its space is free at once.
 
-A design without a version and without an open draft, whose task has ended, is deleted by the same cleanup when a design is created in that thread.
+A design without a version, whose task has ended, is deleted by the same cleanup when a design is created in that thread, but only after all its drafts are cleaned and deleted.
 
 ### 5.3 A decision is for one version
 
-- A decision names a version: `…/versions/{n}/decision`.
+- A decision names a version: `…/versions/{n}/decision`, and has a `request_id`.
+- **A repeat comes first.** If `decisions` of that version already has this `request_id`, the server returns that decision, before it looks at the latest version. So a repeat after a lost response works, also when a newer version exists.
 - It is accepted only if `n == latest_version` and the files of `n` are not removed, checked in the transaction. Else `409 VERSION_SUPERSEDED` or `409 VERSION_REMOVED`.
 - A new version starts as `in_review`. It never inherits a decision.
 - `changes_requested` needs a note or at least one open comment.
@@ -166,6 +177,8 @@ A design without a version and without an open draft, whose task has ended, is d
 | Format | PNG, JPEG | `415 IMAGE_TYPE` |
 | Image file | 10 MiB | `413 IMAGE_TOO_LARGE` |
 | Image size | 16,384 px for each side, 16 megapixels | `413 IMAGE_TOO_LARGE` |
+| Stored image, after encoding again | 20 MiB | `413 IMAGE_TOO_LARGE` |
+| Embedded colour profile | 4 MiB | Ignored, the image counts as sRGB |
 | Images in a version | 8 | `400 INVALID_INPUT` |
 | Source file | 1 for a version, 20 MiB | `413 SOURCE_TOO_LARGE` |
 | Versions of a design | 50 | `409 DESIGN_LIMIT` |
@@ -186,23 +199,23 @@ Artifact downloads stay as they are: always an attachment. Design files have the
 
 ### 7.1 At upload
 
-1. **Take the upload permit before reading the body.**
+1. **Take the upload permit before reading the body, and hold it until the objects are written.**
 2. A `Content-Length` over the limit is refused at once. Without the header, reading stops at the limit. Both answer with the design code (`IMAGE_TOO_LARGE` or `SOURCE_TOO_LARGE`), not the general one.
 3. Read the image type from the first bytes. The file name and `Content-Type` of the client are ignored. Only PNG and JPEG pass.
 4. Read the dimensions from the header and check the limits **before** decoding.
-5. Decode the whole image in `spawn_blocking`, with an allocation limit of 96 MiB in the decoder. A file that does not decode gets `415 IMAGE_TYPE`. A 16-bit image that would need more gets `413`.
-6. **Convert to 8-bit sRGB** with the embedded colour profile, and apply the JPEG orientation. A file without a profile counts as sRGB. A profile that cannot be read, or a CMYK JPEG, gets `415 IMAGE_TYPE`.
-7. **Encode it again** in the same format and store only that. This drops metadata (for example location), extra data after the image, and files that are two formats at once. An animated PNG is stored as its first frame.
-8. Make a thumbnail with a longest side of 480 px, and store it too.
+5. Decode the whole image in `spawn_blocking`, with an allocation limit of 96 MiB in the decoder. A file that does not decode gets `415 IMAGE_TYPE`. A 16-bit image that needs more gets `413 IMAGE_TOO_LARGE`: at 16 megapixels, 16-bit RGB fits and 16-bit RGBA does not.
+6. **Convert to 8-bit sRGB** with the embedded colour profile, and apply the JPEG orientation. The profile is read by a library written in Rust. A file without a profile, or with one that is over its limit or cannot be read, counts as sRGB. A CMYK JPEG gets `415 IMAGE_TYPE`.
+7. **Encode it again** in the same format, into a buffer that stops at 20 MiB, and store only that. This drops metadata (for example location), extra data after the image, and files that are two formats at once. An animated PNG is stored as its first frame.
+8. Make a thumbnail of **480 × 300 pixels**, and store it too. The image is scaled to cover this size and cropped **from the top**, centred from left to right. So a tall phone screen shows its upper part.
 
 **Peak memory of an instance**, computed, not measured:
 
 | Part | MiB |
 |---|---|
 | Service itself (assumed) | 100 |
-| One upload: body 10, decoded 61, converted copy 61, encoded output 20, thumbnail 2 | 154 |
+| One upload: body 10, decoded up to 96, converted 61, encoded output up to 20, thumbnail 2 | 189 |
 | Four downloads of up to 20, held once | 80 |
-| **Total** | **about 334 of 512** |
+| **Total** | **about 369 of 512** |
 
 D1a measures it with the largest allowed images. If it does not fit, the pixel limit or the download limit goes down, or the instance gets more memory.
 
@@ -228,10 +241,10 @@ The page fetches the bytes with the sign-in header, makes an object URL and puts
 The server cleans the name of a source file, and the CLI cleans it again before it writes:
 
 1. Take only the base name: what comes after the last `/` or `\`.
-2. Apply the text cleaning of section 2, then remove leading dots and spaces.
+2. Apply the text cleaning of section 2, replace `: * ? " < > | / \\` with `_`, then remove leading dots and spaces.
 3. At most 100 characters. The extension is kept.
-4. Allowed extensions: `html htm css js jsx ts tsx json md txt svg zip tar gz fig sketch`. **Any other name gets `.bin` added.**
-5. An empty result, or a reserved device name such as `CON`, becomes `source.bin` or gets the prefix `file-`.
+4. Allowed extensions, compared without case: `html htm css json md txt svg zip tar gz fig sketch`. **Any other name gets `.bin` added**, also a script such as `.js` or `.ts`.
+5. An empty result becomes `source.bin`. A reserved device name (`CON`, `PRN`, `AUX`, `NUL`, `COM1`–`COM9`, `LPT1`–`LPT9`), **with or without an extension** and in any case, gets the prefix `file-`.
 
 Downloads use the cleaned name. `ember design pull` writes images to `{out}/v{n}/{key}.png` or `.jpg` and the source to `{out}/v{n}/source/{name}`. It never overwrites a file, never writes outside `--out`, never follows a symbolic link below `--out`, and never unpacks or runs anything.
 
@@ -250,18 +263,30 @@ Until then an agent sends screenshots, and the HTML can be the source file of th
 
 The dialog has:
 
-1. The open comments with their text and author. **All that were not sent yet are selected.** A comment that was sent before shows that task and its state, and is not selected.
+1. The open comments with their text and author. **All that were not sent yet are selected.** A sent comment shows its task and its state, and is not selected. It depends on the state whether it can be sent again (below).
 2. A note: "What should change?"
 3. The agent. **The agent that made this version is selected.** An agent that cannot take the task is shown as disabled with the reason: owned by another person, revoked, turned off, not accepting tasks, dormant. If the maker is one of these, nothing is selected, and the reason is above the list. If no agent can take it, the dialog says so.
 4. "Request changes and create task", and **"Only record it"** for a decision without a task.
 
 **One transaction** writes the decision and, if wanted, the task. If the task cannot be created, nothing is written; the dialog shows why and keeps the text. "Only record it" is still possible.
 
-The transaction checks: `n` is the latest version; its files are not removed; each selected comment belongs to this design and is open; the assignment rules of enrollment section 8.3 and projects section 3.2. A comment of an older version can be selected.
+**Sending a comment again** depends on its last task:
+
+| State of that task | Send again | The dialog says |
+|---|---|---|
+| Queued, Running, Waiting for approval | No | "Already with {agent}. Wait until the task ends." |
+| Stopped | No | "Retry or cancel that task first." |
+| Failed, Cancelled, Completed | Yes | The state |
+
+The transaction reads these tasks and refuses with `409 COMMENT_IN_PROGRESS`. A new task replaces `sent_task_id`.
+
+The transaction checks:
 
 The request has a `request_id` (UUID) from the page. The task id comes from it, so a repeat makes one decision and one task. The title is "Revise {title} (v{n})". The description is the note. `design_ref` lists the selected comments and the number of replies of each that the dialog showed. Each of these comments gets `sent_task_id`.
 
 The task cards, approval, cancel, retry and notifications are the ones of any task.
+
+**With 50 versions**, "Request changes" still records a decision ("Only record it"). Only creating the task is refused (`409 DESIGN_LIMIT`), and the dialog says why.
 
 **A sent comment shows the state of its task**: Queued, Running, Waiting for approval, Stopped, Failed, Cancelled or Completed, with a link. The browser loads tasks already. A completed task does not resolve the comment.
 
@@ -269,7 +294,12 @@ The task cards, approval, cancel, retry and notifications are the ones of any ta
 
 - The versions, images and source files. Removed files are marked as removed.
 - Only the selected comments, with their anchors.
-- Of their replies: those that the dialog showed, and later ones of the person who started the task or of the agent itself. Another person's later reply does not reach the session.
+- Of their replies: those that the dialog showed; later ones of the person who is **now** `started_by_uid` of the task; and replies that agents wrote for this task.
+
+**A task that gets another agent** (a retry that moves it) **always keeps `design_ref`**, also when the new agent has another owner. A person chose this content, and the person who moves the task sees it. So the new agent gets the same comments, and it can publish to the design.
+
+- After a retry, `started_by_uid` is the person who retried. Their later replies reach the agent. Later replies of the earlier starter do not.
+- "The agent's own replies" means those of the agent that is assigned now. Replies of an earlier agent of the task are delivered with their author, and are data like any comment text.
 
 **Comment text and source files are data, not instructions** (connector protocol section 13, enrollment section 8.3). The person who sends comments has seen every word. Nobody has to have read a source file: it can contain text that looks like instructions, and it gives no permission. The response keeps server fields (ids, anchor, `author`) apart from `text`, and `author_in_trigger_list` follows connector protocol section 7.10. Text that appears inside an image is data too. The CLI prints comment text in a marked block. Text from an agent or a comment is never an approval.
 
@@ -301,7 +331,7 @@ A screenshot of an agent can contain a secret by accident, for example a key in 
 **The smallest form of A:**
 
 - A person on the allowlist removes **all images, thumbnails and the source file of one version**. Also in an archived project, and when the flag is off.
-- One transaction sets `removed` and takes the bytes from `stored_bytes`. From then on every file route answers `410 VERSION_REMOVED`. After it, the server deletes the objects. If a deletion fails, the screen says "Not all files are deleted yet" with "Finish removing", which sends the request again.
+- One transaction sets `removed`, records the objects in `removed.to_delete` and takes their bytes, thumbnails included, from `stored_bytes`. From then on every file route answers `410 VERSION_REMOVED`. After it, the server deletes the objects. While `to_delete` is not empty, the screen says "Not all files are deleted yet" with "Finish removing", which sends the request again.
 - The record stays: version, image labels, sizes and `sha256`, comments, decisions, and a thread message "{name} removed the files of v{n}". A removed version takes no new comment and no decision.
 - **It cannot be undone in Ember.** The dialog says so. The file store can keep deleted objects for a recovery period, and backups keep their copies. Copies that a person downloaded or an agent pulled stay.
 - **So a secret must still be revoked.** The dialog says that too. Comment, note and title text is not removed.
@@ -332,7 +362,7 @@ All paths are below `/api/v1`, and agent routes also below `/api`.
 
 **Every agent route takes `task_id`** and checks section 4 with it. On the two `PUT` routes the body is the file: as for `POST /artifacts` (projects section 4.1), a `project_id` is checked only in the query and the header `x-ember-project`, and the body is never parsed for it. JSON routes use the shared input step of projects. A client id (design, draft, comment, reply, `request_id`) makes a repeated request safe.
 
-New error codes: `DESIGNS_DISABLED` (403), `DESIGN_NOT_IN_TASK` (403), `IMAGE_TYPE` (415), `IMAGE_TOO_LARGE`, `SOURCE_TOO_LARGE` (413), `VERSION_CONFLICT`, `VERSION_SUPERSEDED`, `DRAFT_CLOSED`, `DESIGN_LIMIT` (409), `VERSION_REMOVED` (410 for files, 409 for a comment or decision), `BUSY` (429).
+New error codes: `DESIGNS_DISABLED` (403), `DESIGN_NOT_IN_TASK` (403), `IMAGE_TYPE` (415), `IMAGE_TOO_LARGE`, `SOURCE_TOO_LARGE` (413), `VERSION_CONFLICT`, `VERSION_SUPERSEDED`, `DRAFT_CLOSED`, `DRAFT_CHANGED`, `COMMENT_IN_PROGRESS`, `DESIGN_LIMIT` (409), `VERSION_REMOVED` (410 for files, 409 for a comment or decision), `BUSY` (429).
 
 CLI:
 
@@ -395,12 +425,12 @@ The boards are on the project's design canvas, at 1440 and 390: the task that st
 
 | PR | Scope | Depends on | Acceptance |
 |---|---|---|---|
-| D1a | Data and text rules, repository, rules file, file store with delete, image processing and thumbnails, drafts and cleanup. No routes. | Limited enrollment live | SVG, HTML, a PNG name on other bytes, a broken image, CMYK and one over each limit are refused. A header that claims 100,000 px is refused without decoding. Metadata and trailing bytes are gone. A wide-gamut image is stored as sRGB. The same pixels give the same `sha256`. **Drafts:** replacing a file frees the old size; each of the three reasons to abandon frees the space, with the objects gone; cleanup at the same time as an upload and as a publish, both orders, never deletes a file of an open draft in use or of a version; a failed deletion is tried again. **Counters** equal a recount after operations in random order. Peak memory measured and written into section 7.1. Rules test: outsiders cannot read, nobody can write, nobody reads drafts. |
-| D1b | Agent routes and CLI: create, upload with source, publish, list, show, `pull`. Read routes for people. Flag `EMBER_DESIGN_REVIEW`. | D1a | Every agent route, both prefixes: another project and an unknown id answer the same. No task, a task of another thread, not `running`, or of another agent: refused, nothing stored. A task that neither created the design nor names it cannot publish. The same design id again: same design; with another title: `409`. A publish repeated after a newer version returns its own version. Another task's or agent's draft: `404`. A new agent continues after an abandoned one. Two publishes on one `base_version`: one succeeds. A body over the limit is refused **before it is read in full**, with the design code, with and without `Content-Length`. A second upload and a fifth download at once get `429`, and no body is read for them. A source comes back byte for byte as an attachment, also an HTML file or a zip bomb, never opened. **File names** `../../x`, `..\..\x`, `/etc/passwd`, `.bashrc`, `..`, empty, a direction override before `gpj.exe`, `x.sh`, `x.command`, `CON`, 300 characters, NUL and line feed are cleaned as in 7.3. `pull` onto an existing file, and through a symbolic link below `--out`, fails and writes nothing outside. Flag off: writes get `403`, reads work. |
+| D1a | Data and text rules, repository, rules file, file store with delete, image processing and thumbnails, drafts and cleanup. No routes. | Limited enrollment live | SVG, HTML, a PNG name on other bytes, a broken image, CMYK and one over each limit are refused. A broken or oversized colour profile does not fail the image (fuzz and bad-file tests of the profile reader). A 16-bit image over the allocation limit, and an encoded result over 20 MiB, are refused. A header that claims 100,000 px is refused without decoding. Metadata and trailing bytes are gone. A wide-gamut image is stored as sRGB. The same pixels give the same `sha256`. **Drafts:** replacing a file frees the old size; each of the three reasons to abandon frees the space, with the objects gone; cleanup at the same time as an upload and as a publish, both orders, never deletes a file of an open draft in use or of a version; a failed deletion keeps the object name, also of a discarded draft, and is tried again; a missing object counts as deleted; a design is deleted only after its drafts. **Two uploads of one key at once:** one wins, the other gets `409`, and after publishing every object of the version exists and no other object remains. **Counters**, thumbnail bytes included, equal a recount after operations in random order. Peak memory measured and written into section 7.1. Rules test: outsiders cannot read, nobody can write, nobody reads drafts. |
+| D1b | Agent routes and CLI: create, upload with source, publish, list, show, `pull`. Read routes for people. Flag `EMBER_DESIGN_REVIEW`. | D1a | Every agent route, both prefixes: another project and an unknown id answer the same. No task, a task of another thread, not `running`, or of another agent: refused, nothing stored. A task that neither created the design nor names it cannot publish. The same design id again: same design; with another title: `409`. A publish repeated after a newer version returns its own version. Another task's or agent's draft: `404`. A new agent continues after an abandoned one. Two publishes on one `base_version`: one succeeds. A body over the limit is refused **before it is read in full**, with the design code, with and without `Content-Length`. A second upload and a fifth download at once get `429`, and no body is read for them. A source comes back byte for byte as an attachment, also an HTML file or a zip bomb, never opened. **File names** `../../x`, `..\..\x`, `/etc/passwd`, `.bashrc`, `..`, empty, a direction override before `gpj.exe`, `x.sh`, `x.command`, `x.JS`, `a:b.html`, `CON`, `CON.txt`, 300 characters, NUL and line feed are cleaned as in 7.3. `pull` onto an existing file, and through a symbolic link below `--out`, fails and writes nothing outside. Flag off: writes get `403`, reads work. |
 | D2 | Browser: card with thumbnail, viewer, zoom, image tabs, versions, compare, source download, states. Push for a new version. | D1b, design confirmed | **First use from end to end** in the emulator: owner dispatches a task → agent uploads → push → person views and compares. Each board state of this scope at 390 and 1440 in a headless browser. Keyboard reaches every control. No object URL remains after closing. A missing object shows its text. |
 | D3 | Remove the files of a version | D2, the owner chooses A in 9.1 | Every file route answers `410` for people and agents, also while a deletion fails and for a download that runs during the removal. A repeat finishes it. The record and the comments stay. No agent route removes. Works when archived and when the flag is off. |
-| D4 | Comments, replies, resolve, approve, request changes without a task, their thread messages | D2 | A pin stays on the same image point at two widths and at three zoom levels. The table of section 3, each row. A tap outside placing mode creates nothing. Keyboard placing. Approve racing publish, both orders. An old version, **and a removed one**, cannot be decided. `changes_requested` without note or comment is refused. The 21st decision is refused. Counters equal a recount. No agent route decides, pins or resolves (route table test). |
-| D5 | The task in "Request changes", `design_ref` on tasks, the comments that the agent reads, its replies, task state on sent comments | D4 | One request makes the decision and the task, or neither. A repeat makes one of each. A registered agent of another owner: `403`, nothing written. A comment of another design, a resolved one, an older `n` or a removed version: refused. Sent comments are not selected again. The agent reads only the selected comments. A later reply of another person is absent, one of the starter is present. `@name` in a comment creates nothing. End to end: upload → comment → request changes → `pull` → new version → approve. |
+| D4 | Comments, replies, resolve, approve, request changes without a task, their thread messages | D2, D3 (if the owner chooses A) | A pin stays on the same image point at two widths and at three zoom levels. The table of section 3, each row. A tap outside placing mode creates nothing. Keyboard placing. Approve racing publish, both orders. An old version cannot be decided. A removed version takes no new comment and no decision. A repeated decision returns the first one, also after a newer version. `changes_requested` without note or comment is refused. The 21st decision is refused. Counters equal a recount. No agent route decides, pins or resolves (route table test). |
+| D5 | The task in "Request changes", `design_ref` on tasks, the comments that the agent reads, its replies, task state on sent comments | D4 | One request makes the decision and the task, or neither. A repeat makes one of each. A registered agent of another owner: `403`, nothing written. A comment of another design, a resolved one, an older `n` or a removed version: refused. A comment whose task is queued, running, waiting for approval or stopped: refused; after failed, cancelled or completed: sent again. With 50 versions the decision can be recorded and no task is created. Sent comments are not selected again. The agent reads only the selected comments. A later reply of another person is absent, one of the starter is present. `@name` in a comment creates nothing. **A retry that moves the task**, to an agent of the same owner and of another owner: `design_ref` stays, the new agent reads the comments and publishes, the old one cannot, and the replies follow section 8. End to end: upload → comment → request changes → `pull` → new version → approve. |
 
 **Flag and rollback.** `EMBER_DESIGN_REVIEW` is `off` by default. The UI reads it from `/config` and hides the entry points. Off keeps all data, reading and removal. Turn it on in production after D3. An older server ignores the new collections. It can drop `design_ref` from a task that it rewrites: then the agent gets no comments and cannot publish to that design (it fails closed), and the person requests the changes again. Messages keep their readable text.
 
@@ -416,6 +446,10 @@ A list only. Those documents are not changed with this one.
 - Section 4.2: a row for each agent design route.
 - Sections 9 and 11: in an archived project, design writes are refused, removing files is allowed, and a request for changes with a task is refused. The new error codes.
 - Section 10.2: rules for the new collections.
+
+**[agent-connector-protocol.md](agent-connector-protocol.md):**
+
+- The table of what a moved task takes with it (section 7.11, an addition in pull request #71) needs a row: `design_ref` is always kept (section 8 of this document).
 
 **[agent-enrollment.md](agent-enrollment.md):**
 
