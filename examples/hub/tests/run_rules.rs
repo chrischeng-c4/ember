@@ -42,3 +42,14 @@ fn people_read_projects_and_nobody_writes_them() {
         assert_eq!(rules_of(path), ["allow read, write: if false;"], "{path}");
     }
 }
+
+#[test]
+fn key_documents_slugs_and_server_marks_are_for_the_server_only() {
+    for path in [
+        "agent_keys/{keyHash}",
+        "agent_slugs/{slug}",
+        "system/{document}",
+    ] {
+        assert_eq!(rules_of(path), ["allow read, write: if false;"], "{path}");
+    }
+}

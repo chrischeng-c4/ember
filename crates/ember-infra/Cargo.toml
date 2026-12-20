@@ -26,6 +26,8 @@ uuid.workspace = true
 weave-firebase = { workspace = true, features = ["ssr"] }
 
 [dev-dependencies]
+# 測試 log 裡沒有 key hash。
+tracing-subscriber.workspace = true
 # 測試時產生 RSA key 來簽 ID token；repo 裡不放私鑰。
 aws-lc-rs = "1"
 # GCS 儲存的測試用本機的假端點。

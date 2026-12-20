@@ -15,6 +15,21 @@ use ember_domain::run_of;
 /// The most tasks that one poll returns.
 pub const POLL_TASK_LIMIT: usize = 10;
 
+/// What the key documents say about one agent.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum KeyAdoption {
+    /// Registered or revoked: nothing to add.
+    NotNeeded,
+    /// It has no key that works, so there is none to add.
+    NoKey,
+    /// Its present key has an active document.
+    Present,
+    /// Its document was added, or would be in a dry run.
+    Created,
+    /// Its present key has a document that is not an active one of this agent.
+    Missing,
+}
+
 /// What a poll found.
 #[derive(Debug, Default)]
 pub struct Polled {
@@ -55,6 +70,26 @@ pub trait Repository: ProjectStore + ProjectAdmin {
         &self,
         key_hash: &str,
     ) -> Result<Option<(AgentProfile, AgentSecret)>, DomainError>;
+
+    /// The agent of a key that may be used now
+    /// (`docs/design/agent-enrollment.md`, section 5.2). A key without a
+    /// document in `agent_keys` gets one.
+    async fn authenticate_agent_key(&self, key_hash: &str) -> Result<AgentProfile, DomainError>;
+
+    /// The ids of every agent, also of those whose record cannot be read.
+    async fn agent_ids(&self) -> Result<Vec<String>, DomainError>;
+
+    /// Adds the missing key document of a hand-made agent, unless `dry_run`.
+    async fn adopt_agent_key(
+        &self,
+        agent_id: &str,
+        dry_run: bool,
+    ) -> Result<KeyAdoption, DomainError>;
+
+    /// Sets or removes the mark that `agent_keys` is complete.
+    async fn set_agent_keys_mark(&self, at: Option<DateTime<Utc>>) -> Result<(), DomainError>;
+
+    async fn agent_keys_complete(&self) -> Result<bool, DomainError>;
 
     async fn rotate_agent_key(
         &self,

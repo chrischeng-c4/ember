@@ -28,6 +28,10 @@ rules_version = '2';
 //   - Contains sensitive agent credentials / API keys.
 //   - Access: Backend Service Account ONLY (`allow read, write: if false;`).
 //
+// Collections: agent_keys/{keyHash}, agent_slugs/{slug}, system/{document}
+//   - Which agent a key hash belongs to, taken slugs and server marks.
+//   - Access: Backend Service Account ONLY (`allow read, write: if false;`).
+//
 // Collection: agents/{agentId}
 //   - Public-to-workspace agent metadata and configuration (no secrets).
 //   - Access: Allowlisted humans read-only; all client writes denied.
@@ -105,6 +109,19 @@ service cloud.firestore {
     // =========================================================================
     // Backend Service Account only; never readable or writable by any client.
     match /agent_secrets/{agentId} {
+      allow read, write: if false;
+    }
+
+    // Key hashes, slug reservations and server marks (agent enrollment).
+    match /agent_keys/{keyHash} {
+      allow read, write: if false;
+    }
+
+    match /agent_slugs/{slug} {
+      allow read, write: if false;
+    }
+
+    match /system/{document} {
       allow read, write: if false;
     }
 

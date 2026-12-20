@@ -87,6 +87,7 @@ fn hub() -> Hub {
         demo_users: Vec::new(),
         use_in_memory_repo: true,
         projects_enabled: false,
+        enrollment: Default::default(),
     };
     let client_config = config.client_config();
     let infra = EmberInfra {

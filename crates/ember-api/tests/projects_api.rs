@@ -76,6 +76,7 @@ fn bare(projects_enabled: bool) -> Hub {
         demo_users: Vec::new(),
         use_in_memory_repo: true,
         projects_enabled,
+        enrollment: Default::default(),
     };
     let notifier = Arc::new(RecordingNotifier::new());
     let client_config = config.client_config();

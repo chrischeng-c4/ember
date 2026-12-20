@@ -56,4 +56,5 @@ CLI 和網頁都直接顯示回應裡的 `code` 和 `message`，不會自動重�
 讀取或暫存寫入之後提早返回，也一樣要 rollback。做法是讓結束交易的地方只有一個：
 
 - `create_task`：`stage_task` 做讀取和暫存寫入，`try_create_task` 依結果 commit 或 rollback。
+- agent 的 key（`firestore_repo/agent_keys.rs`）：`end_tx` 依結果 commit 或 rollback。`try_create_agent`、`try_rotate_agent_key_between`、`try_revoke_agent_between`、`try_adopt_key`、`try_end_stale_key`、`try_backfill_key` 都只經過它結束交易。
 - task 的寫入：`begin_task_tx` 在交易裡讀 task，任何錯誤都先 rollback。agent 的請求在交易開始前先檢查一次專案，交易內再檢查一次。

@@ -47,6 +47,9 @@ fn wrong_arguments_end_with_2_and_start_no_server() {
         &["tasks", "backfill-run"],
         &["tasks", "backfill-runs", "--check"],
         &["tasks", "backfill-runs", "--dry-run", "extra"],
+        &["agents"],
+        &["agents", "backfill-key"],
+        &["agents", "backfill-keys", "--check"],
     ] {
         let output = hub(args, &[]);
         assert_eq!(output.status.code(), Some(2), "{args:?}");
@@ -174,5 +177,150 @@ async fn a_refused_write_fails_the_run_and_leaves_no_success_mark() {
     assert_eq!(
         (general.backfilled_at, general.backfill_failed_at),
         (None, None)
+    );
+}
+
+#[test]
+fn backfill_keys_without_a_database_refuses_to_run() {
+    for args in [
+        &["agents", "backfill-keys"][..],
+        &["agents", "backfill-keys", "--dry-run"],
+    ] {
+        let output = hub(args, &[]);
+        assert_eq!(output.status.code(), Some(1), "{args:?}");
+        assert!(
+            stderr(&output).contains("EMBER_USE_FIRESTORE"),
+            "{}",
+            stderr(&output)
+        );
+    }
+}
+
+/// The server with enrollment `on` starts only after the command.
+#[tokio::test]
+#[ignore = "needs the Firestore emulator"]
+async fn backfill_keys_of_an_existing_agent_lets_the_server_start() {
+    let host = std::env::var("FIRESTORE_EMULATOR_HOST").expect("FIRESTORE_EMULATOR_HOST");
+    let database = std::env::var("EMBER_FIRESTORE_DATABASE").unwrap_or("(default)".into());
+    let nonce = std::time::UNIX_EPOCH.elapsed().expect("clock").as_nanos();
+    let project = format!("demo-keys-{}", nonce % 1_000_000_000_000);
+    let repo = FirestoreRepository::connect(project.clone(), &database, Some(&host))
+        .await
+        .expect("connect");
+    let hash = "ab".repeat(32);
+    let now = "2026-12-01T00:00:00Z";
+    for (collection, document) in [
+        (
+            "agents",
+            json!({"id": "old", "name": "Old", "slug": "old", "status": "active",
+                   "key_prefix": "emb_", "created_at": now, "updated_at": now}),
+        ),
+        (
+            "agent_secrets",
+            json!({"agent_id": "old", "key_hash": hash, "key_prefix": "emb_", "created_at": now}),
+        ),
+    ] {
+        repo.db()
+            .fluent()
+            .update()
+            .in_col(collection)
+            .document_id("old")
+            .object(&document)
+            .execute::<Value>()
+            .await
+            .expect("seed");
+    }
+    let vars = [
+        ("EMBER_PROJECT_ID", project.as_str()),
+        ("FIRESTORE_EMULATOR_HOST", host.as_str()),
+        ("EMBER_FIRESTORE_DATABASE", database.as_str()),
+        ("EMBER_ENROLLMENT", "on"),
+    ];
+
+    let refused = hub(&[], &[&vars[..], &[("EMBER_PORT", "0")]].concat());
+    assert_eq!(refused.status.code(), Some(1), "{}", stderr(&refused));
+    let text = String::from_utf8_lossy(&refused.stdout).into_owned() + &stderr(&refused);
+    assert!(text.contains("backfill-keys"), "{text}");
+
+    let dry = hub(&["agents", "backfill-keys", "--dry-run"], &vars);
+    assert_eq!(dry.status.code(), Some(0), "{}", stderr(&dry));
+    let done = hub(&["agents", "backfill-keys"], &vars);
+    assert_eq!(done.status.code(), Some(0), "{}", stderr(&done));
+    let out = String::from_utf8_lossy(&done.stdout).into_owned() + &stderr(&done);
+    assert!(out.contains("key documents created: 1"), "{out}");
+    assert!(!out.contains(&hash), "a hash in the output");
+
+    let mut server = command(&[], &[&vars[..], &[("EMBER_PORT", "0")]].concat())
+        .stdout(Stdio::piped())
+        .spawn()
+        .expect("start");
+    let lines = BufReader::new(server.stdout.take().expect("stdout")).lines();
+    let (found, listening) = mpsc::channel();
+    std::thread::spawn(move || {
+        for line in lines.map_while(Result::ok) {
+            if line.contains("listening") {
+                let _ = found.send(());
+            }
+        }
+    });
+    let started = listening.recv_timeout(Duration::from_secs(30));
+    let _ = server.kill();
+    let _ = server.wait();
+    started.expect("the server listens");
+}
+
+/// One agent whose key document cannot be read: the command fails, the others
+/// get theirs, and the log names no hash.
+#[tokio::test]
+#[ignore = "needs the Firestore emulator"]
+async fn backfill_keys_with_an_unreadable_document_fails() {
+    let host = std::env::var("FIRESTORE_EMULATOR_HOST").expect("FIRESTORE_EMULATOR_HOST");
+    let database = std::env::var("EMBER_FIRESTORE_DATABASE").unwrap_or("(default)".into());
+    let nonce = std::time::UNIX_EPOCH.elapsed().expect("clock").as_nanos();
+    let project = format!("demo-bad-{}", nonce % 1_000_000_000_000);
+    let repo = FirestoreRepository::connect(project.clone(), &database, Some(&host))
+        .await
+        .expect("connect");
+    let now = "2026-12-01T00:00:00Z";
+    let (bad, good) = ("cd".repeat(32), "ef".repeat(32));
+    let mut documents = vec![("agent_keys", bad.clone(), json!({ "broken": true }))];
+    for (id, hash) in [("bad", &bad), ("good", &good)] {
+        documents.push((
+            "agents",
+            id.to_owned(),
+            json!({"id": id, "name": id, "slug": id, "status": "active",
+                   "key_prefix": "emb_", "created_at": now, "updated_at": now}),
+        ));
+        documents.push((
+            "agent_secrets",
+            id.to_owned(),
+            json!({"agent_id": id, "key_hash": hash, "key_prefix": "emb_", "created_at": now}),
+        ));
+    }
+    for (collection, id, document) in &documents {
+        repo.db()
+            .fluent()
+            .update()
+            .in_col(collection)
+            .document_id(id)
+            .object(document)
+            .execute::<Value>()
+            .await
+            .expect("seed");
+    }
+    let vars = [
+        ("EMBER_PROJECT_ID", project.as_str()),
+        ("FIRESTORE_EMULATOR_HOST", host.as_str()),
+        ("EMBER_FIRESTORE_DATABASE", database.as_str()),
+        ("RUST_LOG", "trace"),
+    ];
+    let done = hub(&["agents", "backfill-keys"], &vars);
+    assert_eq!(done.status.code(), Some(1));
+    let out = String::from_utf8_lossy(&done.stdout).into_owned() + &stderr(&done);
+    assert!(out.contains("key documents created: 1"), "{out}");
+    assert!(out.contains("agents that failed: 1"), "{out}");
+    assert!(
+        !out.contains(&bad) && !out.contains(&good),
+        "a hash in the output"
     );
 }

@@ -53,6 +53,10 @@ pub enum DomainError {
     #[error("{0}")]
     BackfillRequired(String),
 
+    /// The key hash belongs to another agent.
+    #[error("conflict: {0}")]
+    KeyInUse(String),
+
     #[error("max steps exceeded: current {current} reached max {max}")]
     MaxStepsExceeded { current: u32, max: u32 },
 
@@ -85,6 +89,7 @@ impl DomainError {
             Self::InvalidInput(_) | Self::ProjectFixed(_) => 400,
             Self::Conflict(_)
             | Self::AgentNotInProject(_)
+            | Self::KeyInUse(_)
             | Self::MaxStepsExceeded { .. }
             | Self::ProjectNotChosen(_)
             | Self::ProjectArchived(_)
@@ -116,6 +121,7 @@ impl DomainError {
             Self::ProjectIsDefault(_) => "PROJECT_IS_DEFAULT",
             Self::ProjectLimit(_) => "PROJECT_LIMIT",
             Self::BackfillRequired(_) => "BACKFILL_REQUIRED",
+            Self::KeyInUse(_) => "KEY_IN_USE",
             Self::MaxStepsExceeded { .. } => "MAX_STEPS_EXCEEDED",
             Self::PayloadTooLarge(_) => "PAYLOAD_TOO_LARGE",
             Self::Busy(_) => "BUSY",

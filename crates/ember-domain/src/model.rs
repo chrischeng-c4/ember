@@ -40,6 +40,13 @@ pub struct AgentProfile {
     /// Set only for a registered agent (agent enrollment, section 8.2).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub machine_id: Option<String>,
+    /// The person who created the agent or approved its machine. The server
+    /// sets it once. Agents from before have none.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub created_by: Option<String>,
+    /// Counts the keys of the agent. Missing means the first one.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub key_version: Option<u64>,
 }
 
 /// Private server-side credential record stored separately from `AgentProfile`.
@@ -553,6 +560,8 @@ mod tests {
             revoked_at: None,
             mentions_read_at: None,
             machine_id: None,
+            created_by: None,
+            key_version: None,
         };
 
         let json = serde_json::to_string(&profile).expect("serialize AgentProfile");

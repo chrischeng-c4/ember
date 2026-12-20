@@ -144,6 +144,8 @@ fn profile(id: &str, slug: &str, key_prefix: &str, now: DateTime<Utc>) -> AgentP
         revoked_at: None,
         mentions_read_at: None,
         machine_id: None,
+        created_by: None,
+        key_version: None,
     }
 }
 

@@ -31,6 +31,8 @@ const READS: &[&str] = &[
     "find_agents_by_slugs",
     "list_agents",
     "find_agent_by_key_hash",
+    "agent_ids",
+    "agent_keys_complete",
     "get_thread",
     "list_threads",
     "list_messages",
@@ -48,6 +50,13 @@ const READS: &[&str] = &[
 
 /// Devices belong to a person, not to a project.
 const DEVICE_WRITES: &[&str] = &["upsert_device", "delete_device", "delete_device_by_token"];
+
+/// Keys and their mark belong to an agent or to the hub.
+const KEY_WRITES: &[&str] = &[
+    "authenticate_agent_key",
+    "adopt_agent_key",
+    "set_agent_keys_mark",
+];
 
 /// Presence belongs to an agent, which has the project.
 const PRESENCE_WRITES: &[&str] = &["put_presence"];
@@ -77,6 +86,8 @@ fn agent(id: &str, now: DateTime<Utc>) -> (AgentProfile, AgentSecret) {
         revoked_at: None,
         mentions_read_at: None,
         machine_id: None,
+        created_by: None,
+        key_version: None,
     };
     (profile, secret(id, "first", now))
 }
@@ -331,6 +342,7 @@ async fn every_write_keeps_the_project_in_memory() {
     known.extend(READS);
     known.extend(DEVICE_WRITES);
     known.extend(PRESENCE_WRITES);
+    known.extend(KEY_WRITES);
     assert_eq!(
         trait_methods(),
         known,
