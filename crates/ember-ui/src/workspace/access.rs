@@ -11,7 +11,7 @@ use super::threads::BACK_ID;
 use super::{forget_user, refresh_all, start_live, stop_live};
 use crate::bridge::{self, ApiError, AuthUser};
 
-const TITLE_ID: &str = "ember-access-title";
+pub(super) const TITLE_ID: &str = "ember-access-title";
 
 /// Asks the server whether the signed-in account may use the workspace.
 pub(super) fn check_access(state: WorkspaceState) {

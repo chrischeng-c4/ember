@@ -908,13 +908,18 @@
     min-height: 0;
     gap: 8px;
     padding: 8px 12px;
-    overflow-y: auto;
   }
 
   .ember-composer-box > * {
     flex: none;
   }
 
+  /* Only the attachments give way and scroll. The box itself does not clip,
+     so that the "@" list can open above it. */
+  .ember-composer-box > .ember-staged {
+    flex: 0 1 auto;
+    min-height: 44px;
+  }
 
   .ember-mention-chips {
     flex-wrap: nowrap;

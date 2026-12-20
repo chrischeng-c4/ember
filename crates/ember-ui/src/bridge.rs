@@ -666,16 +666,91 @@ pub fn is_hovered(selector: &str) -> bool {
     return test_dom::hovered(selector);
     #[cfg(not(test))]
     {
-        let _ = selector;
-        false
+        #[cfg(target_arch = "wasm32")]
+        {
+            web_sys::window().is_some_and(|window| {
+                let hovers = window
+                    .match_media("(hover: hover)")
+                    .ok()
+                    .flatten()
+                    .is_some_and(|media| media.matches());
+                hovers
+                    && window
+                        .document()
+                        .is_some_and(|d| d.query_selector(selector).ok().flatten().is_some())
+            })
+        }
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            let _ = selector;
+            false
+        }
     }
 }
 
 /// The height for a list that opens upwards: the room between `floor` and the
 /// top of its field, at most `most`.
 pub fn room_above(field_top: f64, floor: f64, most: f64) -> f64 {
-    let _ = (field_top, floor);
-    most
+    // 4px between the list and its field, and 4px below the floor. One option
+    // always shows.
+    (field_top - floor - 8.0).clamp(48.0, most)
+}
+
+/// Keeps the list above the field with this id inside the window and below the
+/// header, so that it scrolls instead of being cut off.
+pub fn fit_above(list_id: &str, field_id: &str) {
+    #[cfg(target_arch = "wasm32")]
+    {
+        use wasm_bindgen::JsCast;
+        let Some(window) = web_sys::window() else {
+            return;
+        };
+        let (Some(list), Some(field)) = (element(list_id), element(field_id)) else {
+            return;
+        };
+        let header = window
+            .document()
+            .and_then(|d| d.query_selector(".ember-header").ok().flatten())
+            .map_or(0.0, |header| header.get_bounding_client_rect().bottom());
+        // With an on-screen keyboard the visible part may start lower down.
+        let visible = js_sys::Reflect::get(&window, &"visualViewport".into())
+            .ok()
+            .and_then(|viewport| js_sys::Reflect::get(&viewport, &"offsetTop".into()).ok())
+            .and_then(|top| top.as_f64())
+            .unwrap_or(0.0);
+        let room = room_above(
+            field.get_bounding_client_rect().top(),
+            header.max(visible),
+            240.0,
+        );
+        if let Ok(list) = list.dyn_into::<web_sys::HtmlElement>() {
+            let _ = list
+                .style()
+                .set_property("max-height", &format!("{room}px"));
+        }
+    }
+    #[cfg(not(target_arch = "wasm32"))]
+    let _ = (list_id, field_id);
+}
+
+/// Calls `changed` when the window or its visible part changes size.
+pub fn on_resize(changed: impl Fn() + 'static) {
+    #[cfg(target_arch = "wasm32")]
+    if let Some(window) = web_sys::window() {
+        use wasm_bindgen::JsCast;
+        let listener = wasm_bindgen::closure::Closure::<dyn FnMut()>::new(changed);
+        let callback = listener.as_ref().unchecked_ref();
+        let _ = window.add_event_listener_with_callback("resize", callback);
+        if let Some(viewport) = js_sys::Reflect::get(&window, &"visualViewport".into())
+            .ok()
+            .and_then(|viewport| viewport.dyn_into::<web_sys::EventTarget>().ok())
+        {
+            let _ = viewport.add_event_listener_with_callback("resize", callback);
+        }
+        listener.forget();
+    }
+    #[cfg(not(target_arch = "wasm32"))]
+    let _ = changed;
 }
 
 /// The focus and pointer of native tests.
@@ -788,8 +863,14 @@ pub fn is_phone() -> bool {
 /// The id of the element that has the focus, if it has one.
 pub fn focused_id() -> Option<String> {
     #[cfg(test)]
-    return test_dom::focused();
-    #[cfg_attr(test, allow(unreachable_code))]
+    let focused = test_dom::focused;
+    #[cfg(not(test))]
+    let focused = page_focused_id;
+    focused()
+}
+
+#[cfg(not(test))]
+fn page_focused_id() -> Option<String> {
     #[cfg(target_arch = "wasm32")]
     {
         web_sys::window()

@@ -198,18 +198,37 @@ pub(super) fn render_banners(state: WorkspaceState) -> View {
     banners(state, "ember")
 }
 
+/// The place for messages outside a conversation.
+pub(super) fn render_banner_place(state: WorkspaceState) -> View {
+    live(reactive_slot("div", "ember-banners", move || {
+        render_banners(state)
+    }))
+}
+
+/// The place for messages is on the page before any of them, so that screen
+/// readers watch it.
+fn live(place: View) -> View {
+    match place {
+        View::Element(element) => element.attr("aria-live", "polite").into(),
+        other => other,
+    }
+}
+
 /// The same messages between the conversation and its composer, where phones
 /// show them. The styles show one of the two places.
 pub(super) fn render_inline_banners(state: WorkspaceState) -> View {
-    reactive_slot("div", "ember-banners ember-banners-inline", move || {
-        banners(state, "ember-inline")
-    })
+    live(reactive_slot(
+        "div",
+        "ember-banners ember-banners-inline",
+        move || banners(state, "ember-inline"),
+    ))
 }
 
 fn banners(state: WorkspaceState, prefix: &str) -> View {
     let mut nodes: Vec<View> = Vec::new();
     if let Some(err) = state.error_banner.0.get() {
         nodes.extend(dismissible(
+            state,
             &format!("{prefix}-error"),
             &err,
             BannerSeverity::Error,
@@ -219,6 +238,7 @@ fn banners(state: WorkspaceState, prefix: &str) -> View {
     if let Some(msg) = state.notice_banner.0.get() {
         nodes.extend(
             dismissible(
+                state,
                 &format!("{prefix}-notice"),
                 &msg,
                 BannerSeverity::Success,
@@ -245,29 +265,54 @@ fn held_open(state: WorkspaceState, banner: View) -> View {
 
 /// Closes a message from its Dismiss button.
 fn dismiss(state: WorkspaceState, button_id: &str, close: impl Fn()) {
-    let _ = (state, button_id);
+    let had_focus = bridge::focused_id().is_some_and(|id| id == button_id);
     close();
+    if !had_focus {
+        return;
+    }
+    // The button is gone with its message: hand the focus to what is next.
+    let in_conversation = state.active_tab.0.get_untracked() == Tab::Threads
+        && state.selected_thread_id.0.with_untracked(Option::is_some);
+    if state.access.0.get_untracked() != Access::Allowed {
+        bridge::focus(super::access::TITLE_ID);
+    } else if in_conversation {
+        bridge::focus(super::threads::COMPOSER_ID);
+    } else {
+        bridge::focus("ember-screen-title");
+    }
 }
 
 fn dismissible(
+    state: WorkspaceState,
     id: &str,
     message: &str,
     severity: BannerSeverity,
-    on_dismiss: impl Fn() + 'static,
+    on_dismiss: impl Fn() + Copy + 'static,
 ) -> Option<View> {
     let role = if severity == BannerSeverity::Error {
         "alert"
     } else {
         "status"
     };
+    let button_id = format!("{id}-dismiss");
+    let pressed = button_id.clone();
     let dismiss = button(
         ButtonOptions::new(
-            &format!("{id}-dismiss"),
+            &button_id,
             "Dismiss",
-            ButtonAction::Command(WeaveHandler::new(move |_| on_dismiss())),
+            ButtonAction::Command(WeaveHandler::new(move |_| {
+                dismiss(state, &pressed, on_dismiss);
+            })),
         )
         .appearance(ButtonAppearance::Text),
     )?;
+    // A pointer press leaves the focus where it is, so a phone keyboard does
+    // not open or close.
+    let dismiss: View = el("span")
+        .attr("class", "ember-banner-dismiss")
+        .on("mousedown", |ev| ev.prevent_default())
+        .child(dismiss)
+        .into();
     banner(
         BannerOptions::new(id, message)
             .severity(severity)
@@ -449,7 +494,7 @@ mod tests {
     #[test]
     fn message_places_are_live_regions_before_any_message() {
         let state = signed_in();
-        for view in [render_banners(state), render_inline_banners(state)] {
+        for view in [render_banner_place(state), render_inline_banners(state)] {
             let shown = html(view);
             assert!(shown.contains(r#"aria-live="polite""#), "{shown}");
         }

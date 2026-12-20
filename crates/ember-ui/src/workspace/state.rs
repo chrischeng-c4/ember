@@ -430,7 +430,13 @@ impl WorkspaceState {
             return;
         }
         bridge::after(NOTICE_MS, move || {
-            if self.notice_timer.0.get_untracked() == timer {
+            if self.notice_timer.0.get_untracked() != timer {
+                return;
+            }
+            // A message drawn under a resting pointer gets no `pointerenter`.
+            if bridge::is_hovered(".ember-banner-hold:hover") {
+                self.restart_notice();
+            } else {
                 self.clear_notice();
             }
         });
@@ -594,7 +600,10 @@ mod tests {
         bridge::test_dom::set_hovered(Some(".ember-banner-hold:hover"));
         state.set_notice("Second message");
         bridge::test_clock::advance(20_000);
-        assert_eq!(state.notice_banner.0.get().as_deref(), Some("Second message"));
+        assert_eq!(
+            state.notice_banner.0.get().as_deref(),
+            Some("Second message")
+        );
         bridge::test_dom::set_hovered(None);
         bridge::test_clock::advance(6_000);
         assert_eq!(state.notice_banner.0.get(), None);

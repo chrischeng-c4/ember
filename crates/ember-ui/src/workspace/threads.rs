@@ -24,7 +24,7 @@ use super::time::{full_time, time_view};
 use crate::bridge;
 use crate::reactive::reactive_slot;
 
-const COMPOSER_ID: &str = "ember-composer";
+pub(super) const COMPOSER_ID: &str = "ember-composer";
 const FILE_INPUT_ID: &str = "ember-file-input";
 pub(super) const BACK_ID: &str = "ember-back";
 const MENTION_LIST_ID: &str = "ember-mention-list";
@@ -892,6 +892,8 @@ fn render_mention_list(state: WorkspaceState) -> View {
         };
     };
     let selected = state.mention_index.0.get().min(agents.len() - 1);
+    // Measured once the list is on the page.
+    bridge::after(0, fit_mentions);
     let options: Vec<View> = agents
         .into_iter()
         .enumerate()
@@ -919,6 +921,11 @@ fn render_mention_list(state: WorkspaceState) -> View {
             {options}
         </ul>
     }
+}
+
+/// Keeps an open `@` list inside the window.
+pub(super) fn fit_mentions() {
+    bridge::fit_above(MENTION_LIST_ID, COMPOSER_ID);
 }
 
 fn pick_mention(state: WorkspaceState, query: &MentionQuery, slug: &str) {

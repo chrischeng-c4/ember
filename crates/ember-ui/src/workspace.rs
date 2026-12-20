@@ -32,7 +32,7 @@ use agents::{load_agents, reset_agents};
 use auth::render_auth_gate;
 use confirm::reset_confirm;
 use memories::{load_memories, reset_memories};
-use shell::{render_authenticated_layout, render_banners, render_header, render_loading};
+use shell::{render_authenticated_layout, render_banner_place, render_header, render_loading};
 use state::{Access, WorkspaceState};
 use tasks::{load_tasks, reset_tasks};
 use threads::{load_messages, load_threads};
@@ -50,9 +50,7 @@ pub fn workspace_view(app_name: String) -> View {
             bootstrap_workspace(state);
         })
         .child(render_header(app_name, state))
-        .child(reactive_slot("div", "ember-banners", move || {
-            render_banners(state)
-        }))
+        .child(render_banner_place(state))
         .child(reactive_slot("div", "ember-body", move || {
             if !state.auth_ready.0.get() {
                 return render_loading();
@@ -71,6 +69,7 @@ pub fn workspace_view(app_name: String) -> View {
 
 fn bootstrap_workspace(state: WorkspaceState) {
     bridge::every_minute(time::refresh_times);
+    bridge::on_resize(threads::fit_mentions);
     bridge::on_visibility(move |hidden| state.hold_notice(state::Hold::PageHidden, hidden));
 
     // Deep links from push notification clicks (`/?thread=...&task=...`).
