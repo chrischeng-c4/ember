@@ -1534,6 +1534,9 @@ struct SlugOwner {
 struct ProjectRef {
     #[serde(default)]
     project_id: Option<String>,
+    /// Filled in by the client library when a document is read.
+    #[serde(default, rename = "_firestore_updated", skip_serializing)]
+    stored_at: Option<DateTime<Utc>>,
 }
 
 #[derive(serde::Serialize, serde::Deserialize)]
@@ -1729,28 +1732,34 @@ impl FirestoreRepository {
 
     /// Writes only `project_id`, and only to a document that still exists
     /// without one: the same id may have been stored again since it was listed.
-    /// `true` if it was written.
+    /// The write requires that the document did not change since it was read.
+    /// It holds no lock, so it never makes a write of the server fail. `true`
+    /// if it was written.
     async fn set_default_project(&self, collection: &str, id: &str) -> Result<bool, DomainError> {
-        let (mut tx, tx_db) = self.begin_tx().await?;
-        let stored = read_in::<ProjectRef>(&tx_db, collection, id).await?;
-        if !stored.is_some_and(|d| d.project_id.is_none_or(|id| id.is_empty())) {
-            let _ = tx.rollback().await;
+        let Some(stored) = read_in::<ProjectRef>(&self.db, collection, id).await? else {
+            return Ok(false);
+        };
+        if stored.project_id.is_some_and(|id| !id.is_empty()) {
             return Ok(false);
         }
+        let read_at = stored
+            .stored_at
+            .ok_or_else(|| DomainError::Internal("a document without update_time".into()))?;
         self.db
             .fluent()
             .update()
             .fields(["project_id"])
             .in_col(collection)
-            .precondition(FirestoreWritePrecondition::Exists(true))
+            .precondition(FirestoreWritePrecondition::UpdateTime(read_at))
             .document_id(id)
             .object(&ProjectRef {
                 project_id: Some(DEFAULT_PROJECT_ID.to_owned()),
+                stored_at: None,
             })
-            .add_to_transaction(&mut tx)
-            .map_err(map_fs_err)?;
-        tx.commit().await.map_err(map_fs_err)?;
-        Ok(true)
+            .execute::<ProjectRef>()
+            .await
+            .map(|_| true)
+            .map_err(map_fs_err)
     }
 }
 

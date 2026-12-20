@@ -110,8 +110,10 @@ async fn a_refused_write_fails_the_run_and_leaves_no_success_mark() {
         .await
         .expect("connect");
 
-    // The largest document that the store takes: one more field is too much.
-    let mut size = 1_048_576;
+    // A document just under the size limit of the store (two values, as one
+    // has a lower limit of its own): one more field is too much.
+    let first = "x".repeat(600_000);
+    let mut size = 449_000;
     loop {
         let stored = repo
             .db()
@@ -119,12 +121,12 @@ async fn a_refused_write_fails_the_run_and_leaves_no_success_mark() {
             .insert()
             .into("memories")
             .document_id("full")
-            .object(&json!({"s": "x".repeat(size)}))
+            .object(&json!({"a": first, "s": "x".repeat(size)}))
             .execute::<Value>()
             .await;
         match stored {
             Ok(_) => break,
-            Err(err) => assert!(size > 1_048_000, "{err}"),
+            Err(err) => assert!(size > 440_000, "{err}"),
         }
         size -= 4;
     }
