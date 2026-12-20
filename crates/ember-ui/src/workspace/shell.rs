@@ -243,6 +243,12 @@ fn held_open(state: WorkspaceState, banner: View) -> View {
         .into()
 }
 
+/// Closes a message from its Dismiss button.
+fn dismiss(state: WorkspaceState, button_id: &str, close: impl Fn()) {
+    let _ = (state, button_id);
+    close();
+}
+
 fn dismissible(
     id: &str,
     message: &str,
@@ -406,6 +412,48 @@ mod tests {
     use std::collections::BTreeMap;
 
     use super::super::test_support::sample_task;
+
+    #[test]
+    fn dismiss_with_the_focus_in_a_conversation_moves_it_to_the_composer() {
+        let state = signed_in();
+        state.selected_thread_id.1.set(Some("t1".into()));
+        state.set_error("Sample error");
+        bridge::test_dom::set_focused("ember-inline-error-dismiss");
+        dismiss(state, "ember-inline-error-dismiss", || state.clear_error());
+        assert_eq!(state.error_banner.0.get(), None);
+        assert_eq!(bridge::focused_id().as_deref(), Some("ember-composer"));
+    }
+
+    #[test]
+    fn dismiss_with_the_focus_elsewhere_moves_it_to_the_screen_title() {
+        let state = signed_in();
+        state.active_tab.1.set(Tab::Agents);
+        state.selected_thread_id.1.set(Some("t1".into()));
+        state.set_notice("Sample message");
+        bridge::test_dom::set_focused("ember-notice-dismiss");
+        dismiss(state, "ember-notice-dismiss", || state.clear_notice());
+        assert_eq!(bridge::focused_id().as_deref(), Some("ember-screen-title"));
+    }
+
+    /// A pointer press leaves the focus where it was, so nothing moves it.
+    #[test]
+    fn dismiss_without_the_focus_leaves_it_alone() {
+        let state = signed_in();
+        state.selected_thread_id.1.set(Some("t1".into()));
+        state.set_error("Sample error");
+        bridge::test_dom::set_focused("ember-attach");
+        dismiss(state, "ember-inline-error-dismiss", || state.clear_error());
+        assert_eq!(bridge::focused_id().as_deref(), Some("ember-attach"));
+    }
+
+    #[test]
+    fn message_places_are_live_regions_before_any_message() {
+        let state = signed_in();
+        for view in [render_banners(state), render_inline_banners(state)] {
+            let shown = html(view);
+            assert!(shown.contains(r#"aria-live="polite""#), "{shown}");
+        }
+    }
 
     #[test]
     fn counters_compute_unread_and_pending_approvals() {

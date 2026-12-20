@@ -585,4 +585,25 @@ mod tests {
         advance(60_000);
         assert_eq!(notice(state).as_deref(), Some("second"));
     }
+
+    #[test]
+    fn a_new_message_under_the_resting_pointer_stays() {
+        let state = WorkspaceState::new();
+        state.set_notice("First message");
+        state.hold_notice(Hold::Pointer, true);
+        bridge::test_dom::set_hovered(Some(".ember-banner-hold:hover"));
+        state.set_notice("Second message");
+        bridge::test_clock::advance(20_000);
+        assert_eq!(state.notice_banner.0.get().as_deref(), Some("Second message"));
+        bridge::test_dom::set_hovered(None);
+        bridge::test_clock::advance(6_000);
+        assert_eq!(state.notice_banner.0.get(), None);
+    }
+
+    #[test]
+    fn a_list_that_opens_upwards_stays_below_the_floor() {
+        assert_eq!(bridge::room_above(600.0, 0.0, 240.0), 240.0);
+        assert_eq!(bridge::room_above(200.0, 64.0, 240.0), 128.0);
+        assert_eq!(bridge::room_above(60.0, 64.0, 240.0), 48.0);
+    }
 }

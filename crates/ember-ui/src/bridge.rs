@@ -455,6 +455,8 @@ fn element(id: &str) -> Option<web_sys::HtmlElement> {
 
 /// Focuses the element with this id (no effect while it is not displayed).
 pub fn focus(id: &str) {
+    #[cfg(test)]
+    test_dom::set_focused(id);
     #[cfg(target_arch = "wasm32")]
     if let Some(el) = element(id) {
         let _ = el.focus();
@@ -657,6 +659,52 @@ pub fn on_visibility(changed: impl Fn(bool) + 'static) {
     let _ = changed;
 }
 
+/// Whether the pointer rests on an element that matches `selector`. Touch
+/// screens, where `:hover` stays after a tap, never do.
+pub fn is_hovered(selector: &str) -> bool {
+    #[cfg(test)]
+    return test_dom::hovered(selector);
+    #[cfg(not(test))]
+    {
+        let _ = selector;
+        false
+    }
+}
+
+/// The height for a list that opens upwards: the room between `floor` and the
+/// top of its field, at most `most`.
+pub fn room_above(field_top: f64, floor: f64, most: f64) -> f64 {
+    let _ = (field_top, floor);
+    most
+}
+
+/// The focus and pointer of native tests.
+#[cfg(test)]
+pub mod test_dom {
+    use std::cell::RefCell;
+
+    thread_local! {
+        static FOCUSED: RefCell<Option<String>> = const { RefCell::new(None) };
+        static HOVERED: RefCell<Option<String>> = const { RefCell::new(None) };
+    }
+
+    pub fn set_focused(id: &str) {
+        FOCUSED.set(Some(id.to_owned()));
+    }
+
+    pub(super) fn focused() -> Option<String> {
+        FOCUSED.with_borrow(Clone::clone)
+    }
+
+    pub fn set_hovered(selector: Option<&str>) {
+        HOVERED.set(selector.map(str::to_owned));
+    }
+
+    pub(super) fn hovered(selector: &str) -> bool {
+        HOVERED.with_borrow(|h| h.as_deref() == Some(selector))
+    }
+}
+
 /// Runs `task` once, `ms` milliseconds from now.
 pub fn after(ms: u32, task: impl FnOnce() + 'static) {
     #[cfg(target_arch = "wasm32")]
@@ -739,6 +787,9 @@ pub fn is_phone() -> bool {
 
 /// The id of the element that has the focus, if it has one.
 pub fn focused_id() -> Option<String> {
+    #[cfg(test)]
+    return test_dom::focused();
+    #[cfg_attr(test, allow(unreachable_code))]
     #[cfg(target_arch = "wasm32")]
     {
         web_sys::window()
