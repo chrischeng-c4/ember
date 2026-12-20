@@ -102,6 +102,8 @@ pub async fn create_agent(
         revoked_at: None,
         mentions_read_at: None,
         machine_id: None,
+        created_by: None,
+        key_version: None,
     };
     let secret = AgentSecret {
         agent_id: id,

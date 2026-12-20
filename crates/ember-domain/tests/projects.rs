@@ -294,6 +294,8 @@ fn the_same_slug_in_two_projects_means_the_agent_of_that_project() {
         revoked_at: None,
         mentions_read_at: None,
         machine_id: None,
+        created_by: None,
+        key_version: None,
     };
     let found = [
         agent("in-general", DEFAULT_PROJECT_ID),

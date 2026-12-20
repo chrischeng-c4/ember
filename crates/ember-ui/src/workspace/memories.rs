@@ -772,6 +772,8 @@ mod tests {
             revoked_at: None,
             mentions_read_at: None,
             machine_id: None,
+            created_by: None,
+            key_version: None,
         }]);
         state.agents_loaded.1.set(true);
         let out = draw();

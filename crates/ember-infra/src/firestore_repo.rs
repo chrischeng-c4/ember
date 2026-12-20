@@ -33,6 +33,7 @@ use crate::projects::{
     ContentKind, ProjectStore, accepted_with, count_projects, default_project, no_free_slug,
     prepare_project, project_exists,
 };
+use crate::repo::KeyAdoption;
 use crate::repo::{
     POLL_TASK_LIMIT, Polled, Repository, apply_thread_update, claimable_at_of, filter_memories,
     is_claimable_at,
@@ -1153,6 +1154,30 @@ impl Repository for FirestoreRepository {
             }
         }
         Ok(None)
+    }
+
+    async fn authenticate_agent_key(&self, _key_hash: &str) -> Result<AgentProfile, DomainError> {
+        todo!()
+    }
+
+    async fn agent_ids(&self) -> Result<Vec<String>, DomainError> {
+        todo!()
+    }
+
+    async fn adopt_agent_key(
+        &self,
+        _agent_id: &str,
+        _dry_run: bool,
+    ) -> Result<KeyAdoption, DomainError> {
+        todo!()
+    }
+
+    async fn set_agent_keys_mark(&self, _at: Option<DateTime<Utc>>) -> Result<(), DomainError> {
+        todo!()
+    }
+
+    async fn agent_keys_complete(&self) -> Result<bool, DomainError> {
+        todo!()
     }
 
     async fn rotate_agent_key(
@@ -2384,6 +2409,8 @@ impl ProjectStore for FirestoreRepository {
         Ok(ids)
     }
 }
+
+mod agent_keys;
 
 #[cfg(test)]
 #[path = "firestore_repo/run_write_tests.rs"]

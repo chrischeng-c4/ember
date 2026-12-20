@@ -1,10 +1,13 @@
 //! Infrastructure adapters for Ember (Firestore, GCS, FCM, Auth).
 
+#[cfg(test)]
+mod agent_key_tests;
 pub mod artifacts;
 pub mod auth;
 pub mod backfill;
 pub mod config;
 pub mod firestore_repo;
+pub mod key_backfill;
 pub mod memory_repo;
 pub mod projects;
 pub mod push;
@@ -20,7 +23,7 @@ pub use firestore_repo::FirestoreRepository;
 pub use memory_repo::InMemoryRepository;
 pub use projects::{ContentKind, ProjectStore};
 pub use push::{FcmNotifier, PushEvent, PushNotifier, RecordingNotifier};
-pub use repo::{POLL_TASK_LIMIT, Polled, Repository};
+pub use repo::{KeyAdoption, POLL_TASK_LIMIT, Polled, Repository};
 pub use weave_firebase::{AuthError, FirebaseAuth, FirebaseAuthClaims};
 
 /// Installs the default rustls `aws-lc-rs` crypto provider once per process.

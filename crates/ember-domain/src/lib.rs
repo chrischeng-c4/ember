@@ -1,15 +1,25 @@
+pub mod agent_key;
 pub mod api_key;
 pub mod error;
+pub mod machine;
 pub mod model;
 pub mod project;
 pub mod rules;
 pub mod run;
 
+pub use agent_key::{
+    AgentKey, KeyCheck, KeyState, MAX_AGENT_SLUG_CHARS, check_agent_key, is_registered_agent,
+    person_agent_slug, registered_agent_slugs,
+};
 pub use api_key::{
     API_KEY_PREFIX, device_id_for_token, extract_prefix, generate_api_key, hash_api_key,
     verify_hash_ct,
 };
 pub use error::{ApiErrorBody, DomainError};
+pub use machine::{
+    Enrollment, MACHINE_CREDENTIAL_PREFIX, USER_CODE_ALPHABET, machine_credential_id,
+    normalize_user_code, show_user_code,
+};
 pub use model::*;
 pub use project::{
     AgentScope, DEFAULT_PROJECT_ID, MAX_TASK_ARTIFACTS, NewProject, Project, ProjectCounter,

@@ -22,6 +22,9 @@ use crate::projects::{
     ContentKind, ProjectStore, accepted_with, count_projects, default_project, no_free_slug,
     prepare_project, project_exists,
 };
+mod agent_keys;
+
+use crate::repo::KeyAdoption;
 use crate::repo::{
     POLL_TASK_LIMIT, Polled, Repository, apply_thread_update, claimable_at_of, filter_memories,
     is_claimable_at,
@@ -149,6 +152,30 @@ impl Repository for InMemoryRepository {
             }
         }
         Ok(None)
+    }
+
+    async fn authenticate_agent_key(&self, _key_hash: &str) -> Result<AgentProfile, DomainError> {
+        todo!()
+    }
+
+    async fn agent_ids(&self) -> Result<Vec<String>, DomainError> {
+        todo!()
+    }
+
+    async fn adopt_agent_key(
+        &self,
+        _agent_id: &str,
+        _dry_run: bool,
+    ) -> Result<KeyAdoption, DomainError> {
+        todo!()
+    }
+
+    async fn set_agent_keys_mark(&self, _at: Option<DateTime<Utc>>) -> Result<(), DomainError> {
+        todo!()
+    }
+
+    async fn agent_keys_complete(&self) -> Result<bool, DomainError> {
+        todo!()
     }
 
     async fn rotate_agent_key(
@@ -1168,6 +1195,8 @@ mod tests {
             revoked_at: None,
             mentions_read_at: None,
             machine_id: None,
+            created_by: None,
+            key_version: None,
         };
         let secret = AgentSecret {
             agent_id: "agent-1".into(),
