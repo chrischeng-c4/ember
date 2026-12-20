@@ -14,8 +14,9 @@ use axum::http::{Method, Request, StatusCode};
 use chrono::Utc;
 use ember_api::{AppState, router};
 use ember_domain::{
-    AgentProfile, AgentSecret, AgentStatus, ArtifactMeta, DomainError, MemoryEntry, MemoryScope,
-    Message, MessageRole, NewProject, Task, TaskStatus, Thread, ThreadStatus,
+    AgentProfile, AgentSecret, AgentStatus, ArtifactMeta, DomainError, INLINE_CONTENT_LIMIT_BYTES,
+    MemoryEntry, MemoryScope, Message, MessageRole, NewProject, Task, TaskStatus, Thread,
+    ThreadStatus,
 };
 use ember_infra::{
     AgentAuth, ArtifactStore, EmberInfra, EmberRuntimeConfig, FirestoreRepository, HumanAuth,
@@ -598,6 +599,17 @@ async fn foreign_threads_files_and_memories_look_absent(f: &Fixture) {
             &f.their_thread,
             StatusCode::NOT_FOUND,
             |thread| (messages(thread), Some(json!({"content": "hi"}))),
+        )
+        .await;
+        // Long enough to be stored as a file, which must not happen either.
+        let long = "x".repeat(INLINE_CONTENT_LIMIT_BYTES + 1);
+        same_as_absent(
+            f,
+            "long message to a thread",
+            Method::POST,
+            &f.their_thread,
+            StatusCode::NOT_FOUND,
+            |thread| (messages(thread), Some(json!({"content": long}))),
         )
         .await;
         same_as_absent(
@@ -1565,8 +1577,6 @@ async fn firestore_checks_the_assignee_inside_the_transaction() {
 #[tokio::test(flavor = "multi_thread")]
 #[ignore = "needs the Firestore emulator"]
 async fn firestore_a_failed_creation_leaves_no_lock() {
-    use std::time::Duration;
-
     let (f, firestore) = Fixture::firestore().await;
     let broken = id();
     firestore
@@ -1589,6 +1599,26 @@ async fn firestore_a_failed_creation_leaves_no_lock() {
     let failed = f.repo.create_task(task).await;
     assert!(failed.is_err(), "{failed:?}");
 
+    assert_thread_open(&f, "after a failed read").await;
+
+    // A creation that the rules refuse ends its transaction too.
+    let mut task = f
+        .repo
+        .get_task(&f.task(&f.my_thread).await)
+        .await
+        .expect("task");
+    task.id = id();
+    task.assigned_agent_id = Some(f.theirs.id.clone());
+    let refused = f.repo.create_task(task).await;
+    assert!(
+        matches!(refused, Err(DomainError::AgentNotInProject(_))),
+        "{refused:?}"
+    );
+    assert_thread_open(&f, "after a refusal").await;
+}
+
+/// A message can be added to the thread at once.
+async fn assert_thread_open(f: &Fixture, when: &str) {
     let message = Message {
         id: id(),
         thread_id: f.my_thread.clone(),
@@ -1596,16 +1626,19 @@ async fn firestore_a_failed_creation_leaves_no_lock() {
         author_id: PERSON.to_owned(),
         author_name: PERSON.to_owned(),
         mentions: Vec::new(),
-        content: "still open".to_owned(),
+        content: when.to_owned(),
         content_offloaded: false,
         attachments: Vec::new(),
         task_id: None,
         created_at: Utc::now(),
     };
-    tokio::time::timeout(Duration::from_secs(5), f.repo.append_message(message, &[]))
-        .await
-        .expect("the thread is locked")
-        .expect("message");
+    tokio::time::timeout(
+        std::time::Duration::from_secs(5),
+        f.repo.append_message(message, &[]),
+    )
+    .await
+    .unwrap_or_else(|_| panic!("the thread is locked {when}"))
+    .expect("message");
 }
 
 /// New agents cannot share a slug, but two creations at once can (projects
