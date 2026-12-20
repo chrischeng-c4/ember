@@ -293,6 +293,7 @@ impl ProjectAdmin for FirestoreRepository {
                 .db
                 .fluent()
                 .select()
+                .fields(["status"])
                 .from(COL_TASKS)
                 .filter(|q| {
                     q.for_all([

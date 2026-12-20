@@ -532,6 +532,7 @@ An agent learns this only about its own project. For another project it gets `40
 - Firestore reads only the ids of the open tasks, with one query for each status (two equalities, no composite index). A task that cannot be read is listed and does not stop the others.
 - Every transaction that leaves a task open, and the registration of an agent, reads the project document in the same transaction.
 - `POST /agents` takes `project_id`. Without it the rule of section 7 for new content applies.
+- In an archived project, a repeated creation of a task with the same `idempotency_key` gets `409 PROJECT_ARCHIVED`, not the stored task. The status is checked first.
 - The body of the archive request is read without looking at `Content-Type`. So a request with `archive_seq` is never taken for one without it.
 - Unarchive of an active project succeeds and changes nothing.
 - An archived project can be renamed. The name is not content.

@@ -341,25 +341,24 @@ impl FirestoreRepository {
         entry: MemoryEntry,
     ) -> Result<Result<MemoryEntry, DomainError>, DomainError> {
         let (mut tx, existing) = self.begin_memory_tx(&entry.id).await?;
-        let entry = match authorize_memory_put(actor, existing.as_ref(), entry) {
-            Ok(entry) => entry,
-            Err(denied) => {
-                let _ = tx.rollback().await;
-                return Ok(Err(denied));
-            }
-        };
-
-        self.db
-            .fluent()
-            .update()
-            .in_col(COL_MEMORIES)
-            .precondition(FirestoreWritePrecondition::Exists(existing.is_some()))
-            .document_id(&entry.id)
-            .object(&entry)
-            .add_to_transaction(&mut tx)
-            .map_err(map_fs_err)?;
-        tx.commit().await.map_err(map_fs_err)?;
-        Ok(Ok(entry))
+        let staged = async {
+            let entry = match authorize_memory_put(actor, existing.as_ref(), entry) {
+                Ok(entry) => entry,
+                Err(denied) => return Ok(End::Rollback(Err(denied))),
+            };
+            self.db
+                .fluent()
+                .update()
+                .in_col(COL_MEMORIES)
+                .precondition(FirestoreWritePrecondition::Exists(existing.is_some()))
+                .document_id(&entry.id)
+                .object(&entry)
+                .add_to_transaction(&mut tx)
+                .map_err(map_fs_err)?;
+            Ok(End::Commit(Ok(entry)))
+        }
+        .await;
+        end_tx(tx, staged).await
     }
 
     async fn try_delete_memory(
@@ -368,23 +367,24 @@ impl FirestoreRepository {
         memory_id: &str,
     ) -> Result<Result<(), DomainError>, DomainError> {
         let (mut tx, existing) = self.begin_memory_tx(memory_id).await?;
-        let allowed = existing
-            .ok_or_else(|| DomainError::NotFound(format!("memory {memory_id}")))
-            .and_then(|existing| authorize_memory_delete(actor, &existing));
-        if let Err(denied) = allowed {
-            let _ = tx.rollback().await;
-            return Ok(Err(denied));
+        let staged = async {
+            let allowed = existing
+                .ok_or_else(|| DomainError::NotFound(format!("memory {memory_id}")))
+                .and_then(|existing| authorize_memory_delete(actor, &existing));
+            if let Err(denied) = allowed {
+                return Ok(End::Rollback(Err(denied)));
+            }
+            self.db
+                .fluent()
+                .delete()
+                .from(COL_MEMORIES)
+                .document_id(memory_id)
+                .add_to_transaction(&mut tx)
+                .map_err(map_fs_err)?;
+            Ok(End::Commit(Ok(())))
         }
-
-        self.db
-            .fluent()
-            .delete()
-            .from(COL_MEMORIES)
-            .document_id(memory_id)
-            .add_to_transaction(&mut tx)
-            .map_err(map_fs_err)?;
-        tx.commit().await.map_err(map_fs_err)?;
-        Ok(Ok(()))
+        .await;
+        end_tx(tx, staged).await
     }
 
     fn user_parent(&self, uid: &str) -> Result<String, DomainError> {
@@ -748,24 +748,24 @@ impl FirestoreRepository {
     ) -> Result<Result<MemoryEntry, DomainError>, DomainError> {
         let id = entry.id.clone();
         let (mut tx, existing) = self.begin_memory_tx(&id).await?;
-        let entry = match authorize_memory_update(actor, &id, existing.as_ref(), entry) {
-            Ok(entry) => entry,
-            Err(denied) => {
-                let _ = tx.rollback().await;
-                return Ok(Err(denied));
-            }
-        };
-        self.db
-            .fluent()
-            .update()
-            .in_col(COL_MEMORIES)
-            .precondition(FirestoreWritePrecondition::Exists(true))
-            .document_id(&id)
-            .object(&entry)
-            .add_to_transaction(&mut tx)
-            .map_err(map_fs_err)?;
-        tx.commit().await.map_err(map_fs_err)?;
-        Ok(Ok(entry))
+        let staged = async {
+            let entry = match authorize_memory_update(actor, &id, existing.as_ref(), entry) {
+                Ok(entry) => entry,
+                Err(denied) => return Ok(End::Rollback(Err(denied))),
+            };
+            self.db
+                .fluent()
+                .update()
+                .in_col(COL_MEMORIES)
+                .precondition(FirestoreWritePrecondition::Exists(true))
+                .document_id(&id)
+                .object(&entry)
+                .add_to_transaction(&mut tx)
+                .map_err(map_fs_err)?;
+            Ok(End::Commit(Ok(entry)))
+        }
+        .await;
+        end_tx(tx, staged).await
     }
 
     /// One attempt of `append_message`: one commit of the message and of the
@@ -818,27 +818,30 @@ impl FirestoreRepository {
 
         let unchanged = unchanged_since(head.stored_at)?;
         let mut tx = self.db.begin_transaction().await.map_err(map_fs_err)?;
-        self.db
-            .fluent()
-            .update()
-            .in_col(COL_MESSAGES)
-            .document_id(&msg.id)
-            .parent(&parent)
-            .object(msg)
-            .add_to_transaction(&mut tx)
-            .map_err(map_fs_err)?;
-        self.db
-            .fluent()
-            .update()
-            .fields(fields)
-            .in_col(COL_THREADS)
-            .precondition(unchanged)
-            .document_id(&msg.thread_id)
-            .object(&patch)
-            .add_to_transaction(&mut tx)
-            .map_err(map_fs_err)?;
-        tx.commit().await.map_err(map_fs_err)?;
-        Ok(Ok(()))
+        let staged = async {
+            self.db
+                .fluent()
+                .update()
+                .in_col(COL_MESSAGES)
+                .document_id(&msg.id)
+                .parent(&parent)
+                .object(msg)
+                .add_to_transaction(&mut tx)
+                .map_err(map_fs_err)?;
+            self.db
+                .fluent()
+                .update()
+                .fields(fields)
+                .in_col(COL_THREADS)
+                .precondition(unchanged)
+                .document_id(&msg.thread_id)
+                .object(&patch)
+                .add_to_transaction(&mut tx)
+                .map_err(map_fs_err)?;
+            Ok(End::Commit(Ok(())))
+        }
+        .await;
+        end_tx(tx, staged).await
     }
 }
 
