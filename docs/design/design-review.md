@@ -1,6 +1,6 @@
 # Design review
 
-**Status: Draft. Waiting for the repository owner to confirm it with the design boards. No code implements it.**
+**Status: Confirmed by the repository owner on 2026-12-20, with the design boards. No code implements it yet. Code starts after the limited version of agent enrollment is live.**
 Issue: [#69](https://github.com/chrischeng-c4/ember/issues/69), epic [#68](https://github.com/chrischeng-c4/ember/issues/68).
 
 *Projects* means [projects.md](projects.md). *Agent enrollment* means [agent-enrollment.md](agent-enrollment.md). *Connector protocol* means [agent-connector-protocol.md](agent-connector-protocol.md).
@@ -322,14 +322,9 @@ If an object is missing without a removal, the viewer says "This image is no lon
 
 A screenshot of an agent can contain a secret by accident, for example a key in a terminal or a settings page.
 
-| | A. Remove in the product (**recommended**) | B. Not in version 1 |
-|---|---|---|
-| How | A person chooses "Remove files" on a version | The operator deletes objects in the file store by hand |
-| How fast | At once | Until the operator does it, the secret stays visible to everybody and to agents of the thread |
-| Record | Who removed, and when | None. The viewer only says that the image is missing. |
-| Price | One endpoint, one dialog, two states. One small PR. | An accidental removal is not possible |
+**Version 1 includes removal** (repository owner, 2026-12-20). Deleting objects by hand in the file store would leave the secret visible until the operator does it, and leave no record of who removed it.
 
-**The smallest form of A:**
+**What removal does:**
 
 - A person on the allowlist removes **all images, thumbnails and the source file of one version**. Also in an archived project, and when the flag is off.
 - One transaction sets `removed`, records the objects in `removed.to_delete` and takes their bytes, thumbnails included, from `stored_bytes`. From then on every file route answers `410 VERSION_REMOVED`. After it, the server deletes the objects. While `to_delete` is not empty, the screen says "Not all files are deleted yet" with "Finish removing", which sends the request again.
@@ -337,7 +332,7 @@ A screenshot of an agent can contain a secret by accident, for example a key in 
 - **It cannot be undone in Ember.** The dialog says so. The file store can keep deleted objects for a recovery period, and backups keep their copies. Copies that a person downloaded or an agent pulled stay.
 - **So a secret must still be revoked.** The dialog says that too. Comment, note and title text is not removed.
 
-Recommendation: A, and turn the flag on only after it is deployed.
+Turn the flag on only after removal is deployed.
 
 Archiving a project keeps its designs, read-only.
 
@@ -428,9 +423,9 @@ The boards are on the project's design canvas, at 1440 and 390: the task that st
 |---|---|---|---|
 | D1a | Data and text rules, repository, rules file, file store with delete, image processing and thumbnails, drafts and cleanup. No routes. | Limited enrollment live | SVG, HTML, a PNG name on other bytes, a broken image, CMYK and one over each limit are refused. A broken or oversized colour profile does not fail the image (fuzz and bad-file tests of the profile reader). A 16-bit image over the allocation limit, and an encoded result over 20 MiB, are refused. A header that claims 100,000 px is refused without decoding. Metadata and trailing bytes are gone. A wide-gamut image is stored as sRGB. An image with a profile that cannot be read, or is over the limit, is stored with `profile_unread`; a readable one is not. The same pixels give the same `sha256`. **Drafts:** replacing a file frees the old size; each of the three reasons to abandon frees the space, with the objects gone; cleanup at the same time as an upload and as a publish, both orders, never deletes a file of an open draft in use or of a version; a failed deletion keeps the object name, also of a discarded draft, and is tried again; a missing object counts as deleted; a design is deleted only after its drafts. **Two uploads of one key at once:** one wins, the other gets `409`, and after publishing every object of the version exists and no other object remains. **Counters**, thumbnail bytes included, equal a recount after operations in random order. Peak memory measured and written into section 7.1. Rules test: outsiders cannot read, nobody can write, nobody reads drafts. |
 | D1b | Agent routes and CLI: create, upload with source, publish, list, show, `pull`. Read routes for people. Flag `EMBER_DESIGN_REVIEW`. | D1a | Every agent route, both prefixes: another project and an unknown id answer the same. No task, a task of another thread, not `running`, or of another agent: refused, nothing stored. A task that neither created the design nor names it cannot publish. The same design id again: same design; with another title: `409`. A publish repeated after a newer version returns its own version. Another task's or agent's draft: `404`. A new agent continues after an abandoned one. Two publishes on one `base_version`: one succeeds. A body over the limit is refused **before it is read in full**, with the design code, with and without `Content-Length`. A second upload and a fifth download at once get `429`, and no body is read for them. A source comes back byte for byte as an attachment, also an HTML file or a zip bomb, never opened. **File names** `../../x`, `..\..\x`, `/etc/passwd`, `.bashrc`, `..`, empty, a direction override before `gpj.exe`, `x.sh`, `x.command`, `x.JS`, `a:b.html`, `CON`, `CON.txt`, 300 characters, NUL and line feed are cleaned as in 7.3. `pull` onto an existing file, and through a symbolic link below `--out`, fails and writes nothing outside. Flag off: writes get `403`, reads work. |
-| D2 | Browser: card with thumbnail, viewer, zoom, image tabs, versions, compare, source download, states. Push for a new version. | D1b, design confirmed | **First use from end to end** in the emulator: owner dispatches a task → agent uploads → push → person views and compares. Each board state of this scope at 390 and 1440 in a headless browser. Keyboard reaches every control. No object URL remains after closing. A missing object shows its text. An image with `profile_unread` shows the colour line, another one does not. |
-| D3 | Remove the files of a version | D2, the owner chooses A in 9.1 | Every file route answers `410` for people and agents, also while a deletion fails and for a download that runs during the removal. A repeat finishes it. The record stays. No agent route removes. Works when archived and when the flag is off. |
-| D4 | Comments, replies, resolve, approve, request changes without a task, their thread messages | D2, D3 (if the owner chooses A) | A pin stays on the same image point at two widths and at three zoom levels. The table of section 3, each row. A tap outside placing mode creates nothing. Keyboard placing. Approve racing publish, both orders. An old version cannot be decided. **Cases with a removed version exist only if removal (D3) is built:** its comments stay, and it takes no new comment and no decision. A repeated decision returns the first one, also after a newer version. `changes_requested` without note or comment is refused. The 21st decision is refused. Counters equal a recount. No agent route decides, pins or resolves (route table test). |
+| D2 | Browser: card with thumbnail, viewer, zoom, image tabs, versions, compare, source download, states. Push for a new version. | D1b | **First use from end to end** in the emulator: owner dispatches a task → agent uploads → push → person views and compares. Each board state of this scope at 390 and 1440 in a headless browser. Keyboard reaches every control. No object URL remains after closing. A missing object shows its text. An image with `profile_unread` shows the colour line, another one does not. |
+| D3 | Remove the files of a version | D2 | Every file route answers `410` for people and agents, also while a deletion fails and for a download that runs during the removal. A repeat finishes it. The record stays. No agent route removes. Works when archived and when the flag is off. |
+| D4 | Comments, replies, resolve, approve, request changes without a task, their thread messages | D2, D3 | A pin stays on the same image point at two widths and at three zoom levels. The table of section 3, each row. A tap outside placing mode creates nothing. Keyboard placing. Approve racing publish, both orders. An old version cannot be decided. The comments of a removed version stay, and it takes no new comment and no decision. A repeated decision returns the first one, also after a newer version. `changes_requested` without note or comment is refused. The 21st decision is refused. Counters equal a recount. No agent route decides, pins or resolves (route table test). |
 | D5 | The task in "Request changes", `design_ref` on tasks, the comments that the agent reads, its replies, task state on sent comments | D4 | One request makes the decision and the task, or neither. A repeat makes one of each. A registered agent of another owner: `403`, nothing written. A comment of another design, a resolved one, an older `n` or a removed version: refused. A comment whose task is queued, running, waiting for approval or stopped: refused; after failed, cancelled or completed: sent again. With 50 versions the decision can be recorded and no task is created. Sent comments are not selected again. The agent reads only the selected comments. A later reply of another person is absent, one of the starter is present. `@name` in a comment creates nothing. **A retry that moves the task**, to an agent of the same owner and of another owner: `design_ref` stays, the new agent reads the comments and publishes, the old one cannot, and the replies follow section 8. With another owner, no response has a reply of an agent of another owner. End to end: upload → comment → request changes → `pull` → new version → approve. |
 
 **Flag and rollback.** `EMBER_DESIGN_REVIEW` is `off` by default. The UI reads it from `/config` and hides the entry points. Off keeps all data, reading and removal. Turn it on in production after D3. An older server ignores the new collections. It can drop `design_ref` from a task that it rewrites: then the agent gets no comments and cannot publish to that design (it fails closed), and the person requests the changes again. Messages keep their readable text.
@@ -450,7 +445,7 @@ A list only. Those documents are not changed with this one.
 
 **[agent-connector-protocol.md](agent-connector-protocol.md):**
 
-- Pull request #71, not merged yet, adds the table of what a moved task takes with it (section 7.11). That table has a row for `design_ref`: it is always kept. Section 8 of this document and that row must say the same.
+- Pull request #71 adds the table of what a moved task takes with it (section 7.11). That table has a row for `design_ref`: it is always kept. Section 8 of this document and that row must say the same.
 
 **[agent-enrollment.md](agent-enrollment.md):**
 
