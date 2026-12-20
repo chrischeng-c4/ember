@@ -139,13 +139,15 @@ fn limited(scope: Limit, left: Duration) -> DomainError {
 /// The address of the caller from the entry that the setting names, counted
 /// from the right. An IPv6 address stands for its /64.
 fn source_of(headers: &HeaderMap, position: u32) -> Option<String> {
-    let entries: Vec<&str> = headers
+    // Split as bytes: a caller can send bytes that are not text, and those
+    // must not change the entry that a proxy added.
+    let entries: Vec<&[u8]> = headers
         .get_all("x-forwarded-for")
         .iter()
-        .flat_map(|value| value.to_str().unwrap_or("?").split(','))
+        .flat_map(|value| value.as_bytes().split(|byte| *byte == b','))
         .collect();
     let at = entries.len().checked_sub(usize::try_from(position).ok()?)?;
-    let entry = entries.get(at)?.trim();
+    let entry = std::str::from_utf8(entries.get(at)?).ok()?.trim();
     let address = entry
         .parse::<IpAddr>()
         .or_else(|_| entry.parse::<SocketAddr>().map(|socket| socket.ip()))
@@ -703,6 +705,25 @@ mod tests {
             headers.append("x-forwarded-for", value.parse().unwrap());
         }
         headers
+    }
+
+    /// Bytes that are not text count only in the entry that is read.
+    #[test]
+    fn an_entry_that_is_not_text_leaves_the_others_as_they_are() {
+        let of = |values: &[&[u8]], position| {
+            let mut headers = HeaderMap::new();
+            for value in values {
+                let value = axum::http::HeaderValue::from_bytes(value).unwrap();
+                headers.append("x-forwarded-for", value);
+            }
+            source_of(&headers, position)
+        };
+        let real = Some("2.2.2.2".to_owned());
+        assert_eq!(of(&[b"\xff, 2.2.2.2"], 1), real);
+        assert_eq!(of(&[b"\xff", b"2.2.2.2"], 1), real);
+        assert_eq!(of(&[b"a\xc3\xa9,b, 2.2.2.2"], 1), real);
+        assert_eq!(of(&[b"1.1.1.1, \xff"], 1), None);
+        assert_eq!(of(&[b"2.2.2.2, \xff"], 2), real);
     }
 
     #[test]

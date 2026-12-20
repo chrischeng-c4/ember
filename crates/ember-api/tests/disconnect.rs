@@ -1,0 +1,241 @@
+//! A caller that leaves does not stop the work of its request. On the Firestore
+//! emulator: `cargo test -p ember-api --test disconnect -- --ignored`.
+
+use std::path::PathBuf;
+use std::sync::Arc;
+use std::time::Duration;
+
+use axum::Router;
+use axum::body::{Body, to_bytes};
+use axum::http::{Method, Request};
+use base64::Engine;
+use chrono::Utc;
+use ember_api::{AppState, router};
+use ember_domain::{ClientIpFromRight, Enrollment, hash_api_key};
+use ember_infra::{
+    AgentAuth, EmberInfra, EmberRuntimeConfig, FirestoreRepository, HumanAuth, LocalArtifactStore,
+    ProjectStore, RecordingNotifier,
+};
+use serde_json::{Value, json};
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::net::{TcpListener, TcpStream};
+use tower::ServiceExt;
+use uuid::Uuid;
+
+const ALEX: &str = "demo-user-a";
+
+struct Hub {
+    app: Router,
+    repo: FirestoreRepository,
+    data_dir: PathBuf,
+}
+
+impl Drop for Hub {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.data_dir);
+    }
+}
+
+/// A hub on a database of its own.
+async fn hub() -> Hub {
+    let host = std::env::var("FIRESTORE_EMULATOR_HOST").expect("FIRESTORE_EMULATOR_HOST");
+    let database = std::env::var("E2E_DATABASE").unwrap_or("(default)".into());
+    let project = format!("demo-dc-{}", &Uuid::new_v4().simple().to_string()[..12]);
+    let repo = FirestoreRepository::connect(project.clone(), &database, Some(&host))
+        .await
+        .expect("connect");
+    let now = Utc::now();
+    repo.ensure_default_project(now).await.expect("general");
+    repo.ensure_project_counter().await.expect("counter");
+    repo.record_backfill(true, now).await.expect("mark");
+    let data_dir = std::env::temp_dir().join(format!("ember-dc-{}", Uuid::new_v4()));
+    let allowed = vec![ALEX.to_owned()];
+    let config = EmberRuntimeConfig {
+        project_id: "demo-ember".into(),
+        region: "asia-east1".into(),
+        allowed_uids: allowed.clone(),
+        artifact_bucket: None,
+        local_data_dir: data_dir.clone(),
+        config_path: None,
+        app_check_project_number: None,
+        app_check_site_key: None,
+        firestore_emulator_host: None,
+        firestore_database: "(default)".into(),
+        firebase_auth_emulator_host: Some("127.0.0.1:9099".into()),
+        port: 8080,
+        firebase_api_key: String::new(),
+        firebase_auth_domain: String::new(),
+        firebase_storage_bucket: String::new(),
+        firebase_messaging_sender_id: String::new(),
+        firebase_app_id: String::new(),
+        vapid_key: None,
+        demo_users: Vec::new(),
+        use_in_memory_repo: false,
+        projects_enabled: true,
+        enrollment: Enrollment::On,
+        client_ip_from_right: Some(ClientIpFromRight::Off),
+    };
+    let client_config = config.client_config();
+    let infra = EmberInfra {
+        config,
+        repo: Arc::new(repo.clone()),
+        artifacts: Arc::new(LocalArtifactStore::new(&data_dir)),
+        push: Arc::new(RecordingNotifier::new()),
+        human_auth: HumanAuth::new("demo-ember", &allowed, true).expect("auth"),
+        agent_auth: AgentAuth::new(),
+        client_config,
+    };
+    Hub {
+        app: router(Arc::new(AppState::from_infra(infra)), None),
+        repo,
+        data_dir,
+    }
+}
+
+fn person() -> String {
+    let encode = |v: Value| base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(v.to_string());
+    let now = Utc::now().timestamp();
+    format!(
+        "{}.{}.",
+        encode(json!({"alg": "none", "typ": "JWT"})),
+        encode(json!({
+            "iss": "https://securetoken.google.com/demo-ember", "aud": "demo-ember",
+            "sub": ALEX, "iat": now, "auth_time": now, "exp": now + 3600,
+            "email": "alex@ember.local", "email_verified": true,
+        }))
+    )
+}
+
+fn post(path: &str, bearer: Option<&str>, body: &Value) -> Request<Body> {
+    let mut request = Request::builder()
+        .method(Method::POST)
+        .uri(format!("/api/v1{path}"))
+        .header("content-type", "application/json");
+    if let Some(bearer) = bearer {
+        request = request.header("authorization", format!("Bearer {bearer}"));
+    }
+    request.body(Body::from(body.to_string())).unwrap()
+}
+
+impl Hub {
+    async fn send(&self, path: &str, bearer: Option<&str>, body: &Value) -> (u16, Value) {
+        let sent = self.app.clone().oneshot(post(path, bearer, body));
+        let reply = tokio::time::timeout(Duration::from_secs(8), sent)
+            .await
+            .expect("the request waits for one whose caller left")
+            .unwrap();
+        let status = reply.status().as_u16();
+        let body = to_bytes(reply.into_body(), usize::MAX).await.unwrap();
+        (status, serde_json::from_slice(&body).unwrap_or(Value::Null))
+    }
+
+    async fn ok(&self, path: &str, bearer: Option<&str>, body: &Value) -> Value {
+        let (status, body) = self.send(path, bearer, body).await;
+        assert!(status < 300, "{path}: {status} {body}");
+        body
+    }
+
+    /// Sends the request, and drops it when its transaction has read.
+    async fn leave(&self, path: &str, bearer: Option<&str>, body: &Value) {
+        let gate = self.repo.pause_next();
+        let call = tokio::spawn(self.app.clone().oneshot(post(path, bearer, body)));
+        tokio::time::timeout(Duration::from_secs(20), gate.reached())
+            .await
+            .expect("no pause");
+        call.abort();
+        assert!(call.await.expect_err("dropped").is_cancelled());
+        gate.resume();
+    }
+}
+
+fn connection() -> Value {
+    let id = Uuid::new_v4().simple().to_string();
+    json!({
+        "machine_name": "Mini",
+        "machine_id": id,
+        "credential_hash": hash_api_key(&Uuid::new_v4().to_string()),
+    })
+}
+
+#[tokio::test]
+#[ignore = "needs the Firestore emulator"]
+async fn a_request_for_a_connection_is_finished_without_its_caller() {
+    let hub = hub().await;
+    hub.leave("/machine-requests", None, &connection()).await;
+    hub.ok("/machine-requests", None, &connection()).await;
+}
+
+#[tokio::test]
+#[ignore = "needs the Firestore emulator"]
+async fn a_decision_is_finished_without_its_caller() {
+    let hub = hub().await;
+    let code = hub.ok("/machine-requests", None, &connection()).await["user_code"].clone();
+    let decision = json!({"user_code": code, "approve": true, "project_ids": ["default"]});
+    let person = person();
+    hub.leave("/machine-requests/decide", Some(&person), &decision)
+        .await;
+    let again = hub
+        .ok("/machine-requests/decide", Some(&person), &decision)
+        .await;
+    assert_eq!(again["state"], "approved");
+}
+
+#[tokio::test]
+#[ignore = "needs the Firestore emulator"]
+async fn a_claim_of_a_task_is_finished_without_its_caller() {
+    let hub = hub().await;
+    let person = person();
+    let agent = hub
+        .ok("/agents", Some(&person), &json!({"name": "Worker"}))
+        .await;
+    let key = agent["api_key"].as_str().unwrap().to_owned();
+    let thread = hub
+        .ok("/threads", Some(&person), &json!({"title": "T"}))
+        .await;
+    let task = hub
+        .ok(
+            "/tasks",
+            Some(&person),
+            &json!({"thread_id": thread["id"], "title": "T"}),
+        )
+        .await;
+    let path = format!("/agent/tasks/{}", task["id"].as_str().unwrap());
+    hub.leave(&format!("{path}/claim"), Some(&key), &json!({}))
+        .await;
+    // It waits for the claim, which was made.
+    hub.ok(
+        &format!("{path}/complete"),
+        Some(&key),
+        &json!({"result_summary": "done"}),
+    )
+    .await;
+}
+
+/// The same over TCP: the server sees the caller leave.
+#[tokio::test]
+#[ignore = "needs the Firestore emulator"]
+async fn a_closed_connection_does_not_stop_the_request() {
+    let hub = hub().await;
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let address = listener.local_addr().unwrap();
+    let app = hub.app.clone();
+    let server = tokio::spawn(async move { axum::serve(listener, app).await });
+    let body = connection().to_string();
+    let gate = hub.repo.pause_next();
+    let mut caller = TcpStream::connect(address).await.unwrap();
+    let head = format!(
+        "POST /api/v1/machine-requests HTTP/1.1\r\nhost: hub\r\n\
+         content-type: application/json\r\ncontent-length: {}\r\n\r\n",
+        body.len()
+    );
+    caller.write_all((head + &body).as_bytes()).await.unwrap();
+    tokio::time::timeout(Duration::from_secs(20), gate.reached())
+        .await
+        .expect("no pause");
+    caller.shutdown().await.unwrap();
+    // The server closes its side when it has seen that.
+    let _ = caller.read_to_end(&mut Vec::new()).await;
+    gate.resume();
+    hub.ok("/machine-requests", None, &connection()).await;
+    server.abort();
+}

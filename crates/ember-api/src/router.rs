@@ -1,11 +1,13 @@
 use std::sync::Arc;
 
 use axum::extract::DefaultBodyLimit;
+use axum::middleware::from_fn;
 use axum::routing::{delete, get, patch, post};
 use axum::{Json, Router};
 use serde_json::{Value, json};
 use weave_firebase::AppCheck;
 
+use crate::detach::detached;
 use crate::enrollment;
 use crate::handlers_agent;
 use crate::handlers_human;
@@ -156,4 +158,5 @@ pub fn router(state: Arc<AppState>, app_check: Option<AppCheck>) -> Router {
         .route("/healthz", get(healthz))
         .nest("/api/v1", v1.clone())
         .nest("/api", v1)
+        .layer(from_fn(detached))
 }

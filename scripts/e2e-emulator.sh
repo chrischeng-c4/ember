@@ -573,6 +573,7 @@ echo "PASS [Memories]: access rules on Firestore"
 (cd "${ROOT_DIR}" && cargo test -p ember-infra --lib run_write --locked -- --ignored)
 (cd "${ROOT_DIR}" && cargo test -p ember-infra --lib agent_key --locked -- --ignored)
 (cd "${ROOT_DIR}" && cargo test -p ember-infra --lib enrollment --locked -- --ignored)
+(cd "${ROOT_DIR}" && cargo test -p ember-api --test disconnect --locked -- --ignored)
 (cd "${ROOT_DIR}" && cargo test -p ember-infra --test project_archive --locked -- --ignored)
 (cd "${ROOT_DIR}" && cargo test -p ember-infra --lib firestore_repo::projects --locked -- --ignored)
 (cd "${ROOT_DIR}" && cargo test -p ember-hub --test backfill_command --locked -- --ignored)

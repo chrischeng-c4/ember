@@ -244,7 +244,7 @@ impl FirestoreRepository {
         }
         let code = check!(free.ok_or_else(no_free_code));
         let request = new.request(code, now);
-        #[cfg(test)]
+        #[cfg(any(test, feature = "test-hooks"))]
         self.hold_if_asked().await;
         for (key, count) in counted {
             self.stage_counter(tx, &key, count, now)?;
@@ -321,7 +321,7 @@ impl FirestoreRepository {
             Err(End::Rollback(refused)) => return refuse(refused),
         };
         let machine: Option<Machine> = read_in(tx_db, COL_MACHINES, &request.machine_id).await?;
-        #[cfg(test)]
+        #[cfg(any(test, feature = "test-hooks"))]
         self.hold_if_asked().await;
         // After the reads: a request that expired meanwhile is refused.
         let now = time();
@@ -370,7 +370,7 @@ impl FirestoreRepository {
         };
         check!(ensure_may_change(&machine, uid));
         check!(Self::ensure_selectable_in(tx_db, &machine.project_ids, ids).await?);
-        #[cfg(test)]
+        #[cfg(any(test, feature = "test-hooks"))]
         self.hold_if_asked().await;
         let Some(event) = check!(change_projects(&mut machine, uid, ids, version, now)) else {
             return Ok(End::Rollback(Ok(machine)));
