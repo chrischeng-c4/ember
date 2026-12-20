@@ -845,7 +845,7 @@ impl Repository for FirestoreRepository {
             .db
             .fluent()
             .update()
-            .in_col(COL_MESSAGES)
+            .in_col(COL_THREADS)
             .document_id(&thread.id)
             .object(&thread)
             .add_to_transaction(&mut tx)
