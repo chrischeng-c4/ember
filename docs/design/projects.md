@@ -201,7 +201,7 @@ A workspace without a project registers no agent and takes no task.
 
 - The switcher is in the header of every screen. It lists **All projects**, then the active projects by name, then **New project** and **Manage projects**.
 - It filters all four screens. The browser remembers the last choice for each account. Without one, or when that project is archived or does not exist any more, it is All projects.
-- A project shows the number of threads that are unread for this person plus tasks that wait for approval. The badges at Threads and Tasks count the chosen project. A dot on the switcher says that another project needs attention.
+- A project shows the number of threads that are unread for this person plus tasks that wait for approval or have stopped (`needs_human`, or an expired lease that the page knows of). The badges at Threads and Tasks count the chosen project. (Counting stopped tasks is an addition of 2026-12-20 that the repository owner has not confirmed yet.) A dot on the switcher says that another project needs attention.
 - With more than 8 projects, the list has a field that filters it by name or slug.
 
 **The browser keeps loading all threads, tasks, agents and memories, as today, and filters them.** Every project's count needs this data anyway, switching is immediate, and there is no extra subscription. The API also filters with `?project_id=`. When the lists become too large, the UI uses that and the counts move to the server. That is later work.

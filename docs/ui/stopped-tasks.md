@@ -12,6 +12,10 @@
 | Phone-Task-Retry | 手機的重試畫面（全螢幕） |
 | Stopped-States、Stopped-States-Phone | 1440 和 390 的所有狀態、對話框、訊息和通知 |
 
+畫面副標題改成 `Follow what your agents are doing, and act when a task needs you.`，取代含 leases 的現有句子。
+
+重試的權限、`retry-options`、推播和歷史紀錄是 connector protocol 第 7.11 節的補充（2026-12-20 確認後的補充，等 repo 擁有者確認）。
+
 ## 哪些任務算「停住」
 
 | 條件 | 狀態標籤 |
@@ -51,17 +55,22 @@
 
 ## 停用重試
 
-停用的按鈕用 `aria-disabled`，原因以文字顯示在卡片上（不是 tooltip）。取消一直可用。
+停用的按鈕用 `aria-disabled`，原因以文字顯示（不是 tooltip）。取消一直可用。
 
-| 情況 | 文字 |
-|---|---|
-| 使用者不能用這個 agent | Only `<owner>`, who owns `<agent>`, can retry this. You can still cancel it. |
-| 專案已封存，任務還沒被取消（封存未完成） | `<project>` is archived, so nothing can be retried. You can cancel the task. |
+使用者能不能重試、能交給誰，要打開對話框才查（`retry-options`），所以**卡片上的 `Retry…` 不因權限停用**。沒有權限時，原因顯示在對話框裡。
+
+| 情況 | 位置 | 文字 |
+|---|---|---|
+| 專案已封存，任務還沒被取消（封存未完成） | 卡片，`Retry…` 停用 | `<project>` is archived, so nothing can be retried. You can cancel the task. |
+| 使用者不能用原本的 agent | 對話框，該選項停用 | Only its owner, `<owner>`, can give it work |
+| 沒有任何可選的 agent | 對話框 | No agent can take this task |
 
 已被封存取消的任務沿用現有文字 `Cancelled because the project was archived.`。
-原本的 agent 已移除或停用時，只要使用者可以用至少一個其他 agent，`Retry…` 就可用。
 
 ## 重試對話框
+
+打開時先查 `retry-options`。載入中顯示骨架和停用的 `Retry task`；失敗顯示 `Could not check who can retry this.` 和 `Try again`。
+`can_retry` 為 false 時，依原因顯示下面「API 回應」的同一段文字。
 
 對話框寫出任務標題和短 id，內容依序是：
 
@@ -75,13 +84,16 @@
 | agent 選項 | 顯示 |
 |---|---|
 | 原本的 agent，可用 | 預設選取，`(same agent)` |
-| 原本的 agent 不可用 | 不預選；`Retry task` 停用，`Choose an agent to retry.` |
+| 原本的 agent 目前不接受任務 | 可選，`Not accepting tasks now. The task will wait.` |
+| 原本的 agent 不可用 | 停用並說明原因，不預選；`Retry task` 停用，`Choose an agent to retry.` |
+| 使用者自己的 agent | `Yours` |
 | 其他 agent | 可選。說明它拿到進度，但拿不到另一台機器上的檔案 |
-| 忙碌 | 可選，`busy, the task will wait` |
-| 不接受任務 | 停用，`Not accepting tasks` |
-| 使用者不能用 | 停用，`Only its owner, <owner>, can give it work` |
-| 手動建立且已關閉 | 停用，`Turned off in this hub` |
-| dormant | 停用，`Inactive for a long time. It returns when it registers again` |
+| `AGENT_NOT_ACCEPTING` | 停用，`Not accepting tasks` |
+| `TRIGGER_NOT_ALLOWED` | 停用，`Only its owner, <owner>, can give it work` |
+| `HAND_MADE_AGENTS_DISABLED` | 停用，`Turned off in this hub` |
+| `AGENT_DORMANT` | 停用，`Inactive for a long time. It returns when it registers again` |
+| `AGENT_REVOKED`（只有原本的 agent 會列出） | 停用，`Removed` |
+| `unassigned_allowed` | 多一個 `Any available agent` |
 
 沒有任何可選的 agent 時：`No agent can take this task`，列出不能選的原因，按鈕是 `Close`、`Cancel Task`、`Go to Agents`。
 
@@ -100,6 +112,7 @@
 | `409 AGENT_NOT_IN_PROJECT` | 同上 | `<agent>` is not in this project. Choose another agent. |
 | `409 AGENT_DORMANT` | 同上 | `<agent>` has been inactive too long. Choose another agent. |
 | `409 HAND_MADE_AGENTS_DISABLED` | 同上 | `<agent>` is turned off in this hub. Choose another agent. |
+| `409 AGENT_REVOKED` | 同上 | `<agent>` was removed. Choose another agent. |
 | `503 BUSY`、`429`、`500` | 留在對話框，保留選擇 | Could not retry the task. The server is busy and nothing was changed. Try again. |
 | 連不上或沒有回覆 | 留在對話框 | No answer from the server. The retry may or may not have happened. Trying again is safe: if the first one got through, nothing changes. |
 | 取消得 `409` | 重新載入 | The task had already ended, so it was not cancelled. |
@@ -109,14 +122,15 @@
 
 | 事件 | 標題 | 內文 |
 |---|---|---|
-| 一個任務停住 | Task stopped: `<title>`（有多個進行中的專案時前面加專案名） | 原因的標題，接著 Open it to retry or cancel. |
+| 一個任務停住 | Task stopped: `<title>`（有多個進行中的專案時前面加專案名） | 原因的固定句子，接著 Open it to retry or cancel.（不含 agent 寫的說明） |
 | agent 被撤銷 | `<agent>` was closed | N tasks need you.（每次撤銷一則） |
 
-`No response` 是瀏覽器依時間判斷的，不會有通知。
+收件人和開啟方式和其他任務通知相同。`No response` 是瀏覽器依時間判斷的，C2 不會有通知。
 
 ## 待決定
 
 | 問題 | 建議 |
 |---|---|
-| 導覽列和專案切換器的數字要不要算停住的任務？projects.md 目前只算待核准 | 要。停住的任務和待核准一樣需要人處理 |
+| 導覽列和專案切換器的數字要不要算停住的任務？（projects.md 已照建議補上） | 要。停住的任務和待核准一樣需要人處理 |
+| 原本的 agent 還在用時，別人能不能把停住的任務改交給自己的 agent？ | 能。任何人本來就能取消再建一個新任務 |
 | `Cancel Task` 停住的任務要不要確認 | 不要，和現在一致 |

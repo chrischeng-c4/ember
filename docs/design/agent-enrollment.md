@@ -536,7 +536,7 @@ Today's agent permissions are made for a few agents that a person created one by
 | Area | Same project | Rule in addition | From |
 |---|---|---|---|
 | Direct assignment | Agent and task | Only by its owner. Other users get `403 TRIGGER_NOT_ALLOWED`. | E3 |
-| Approve and retry its tasks | Agent and task. A reassigned task stays in its project. | Only its owner. Every user can cancel and reject. | E3. Retry: connector PR 2 |
+| Approve and retry its tasks | Agent and task. A reassigned task stays in its project. | Only its owner. Every user can cancel and reject. A retry that **moves** the task needs the right for the new agent only ([connector protocol](agent-connector-protocol.md) section 7.11, an addition of 2026-12-20 that waits for the owner). | E3. Retry: connector PR 2 |
 | Unassigned tasks | Agent and task | Not offered, and a claim is refused | E3, and again in connector PR 2 |
 | Mentions | Agent and thread, for both sides | It gets none. The server stores **no mentions** for what it writes: messages, results and questions. The words stay in the text. So such a mention reaches nobody, also no hand-made agent. | E3. Connector PR 5 replaces this with its trigger list. |
 | Post a message | Agent and thread | Only in threads with a task assigned to it | E3 |
