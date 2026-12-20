@@ -659,6 +659,24 @@ pub fn on_visibility(changed: impl Fn(bool) + 'static) {
     let _ = changed;
 }
 
+/// Whether the element with this id is on the page and displayed.
+pub fn is_shown(id: &str) -> bool {
+    #[cfg(test)]
+    return test_dom::shown(id);
+    #[cfg(not(test))]
+    {
+        let _ = id;
+        true
+    }
+}
+
+/// Where a list has to scroll to so that the item at `top`, `height` high and
+/// measured from the start of the content, shows in a view of `view` height.
+pub fn scroll_to_show(top: f64, height: f64, scroll: f64, view: f64) -> f64 {
+    let _ = (top, height, view);
+    scroll
+}
+
 /// Whether the pointer rests on an element that matches `selector`. Touch
 /// screens, where `:hover` stays after a tap, never do.
 pub fn is_hovered(selector: &str) -> bool {
@@ -761,6 +779,16 @@ pub mod test_dom {
     thread_local! {
         static FOCUSED: RefCell<Option<String>> = const { RefCell::new(None) };
         static HOVERED: RefCell<Option<String>> = const { RefCell::new(None) };
+        static HIDDEN: RefCell<Option<String>> = const { RefCell::new(None) };
+    }
+
+    /// Says that the element with this id is not displayed.
+    pub fn set_hidden(id: &str) {
+        HIDDEN.set(Some(id.to_owned()));
+    }
+
+    pub(super) fn shown(id: &str) -> bool {
+        HIDDEN.with_borrow(|h| h.as_deref() != Some(id))
     }
 
     pub fn set_focused(id: &str) {
@@ -816,16 +844,22 @@ pub mod test_clock {
 
     /// Lets `ms` milliseconds pass and runs what comes due.
     pub fn advance(ms: u64) {
-        let now = NOW.get() + ms;
-        NOW.set(now);
+        let end = NOW.get() + ms;
+        // In the order they come due, so a timer that sets the next one works.
         loop {
-            let due = TIMERS.with_borrow_mut(|timers| {
-                let at = timers.iter().position(|(due, _)| *due <= now)?;
-                Some(timers.remove(at).1)
+            let next = TIMERS.with_borrow_mut(|timers| {
+                let (at, _) = timers
+                    .iter()
+                    .enumerate()
+                    .filter(|(_, (due, _))| *due <= end)
+                    .min_by_key(|(at, (due, _))| (*due, *at))?;
+                Some(timers.remove(at))
             });
-            let Some(task) = due else { break };
+            let Some((due, task)) = next else { break };
+            NOW.set(due);
             task();
         }
+        NOW.set(end);
     }
 }
 

@@ -558,9 +558,8 @@ mod tests {
     // The banner goes away without telling that the pointer or focus left.
     #[test]
     fn a_hold_does_not_outlive_the_banner_it_was_on() {
-        let changes: [fn(WorkspaceState); 3] = [
+        let changes: [fn(WorkspaceState); 2] = [
             |state| state.set_notice("next"),
-            |state| state.set_error("Failed."),
             |state| state.show_tab(Tab::Tasks),
         ];
         for change in changes {
@@ -614,5 +613,36 @@ mod tests {
         assert_eq!(bridge::room_above(600.0, 0.0, 240.0), 240.0);
         assert_eq!(bridge::room_above(200.0, 64.0, 240.0), 128.0);
         assert_eq!(bridge::room_above(60.0, 64.0, 240.0), 48.0);
+    }
+
+    #[test]
+    fn leaving_a_message_that_appeared_under_the_pointer_gives_six_seconds() {
+        let state = WorkspaceState::new();
+        bridge::test_dom::set_hovered(Some(".ember-banner-hold:hover"));
+        state.set_notice("Memory saved.");
+        advance(20_000);
+        bridge::test_dom::set_hovered(None);
+        advance(5_750);
+        assert!(notice(state).is_some());
+        advance(500);
+        assert_eq!(notice(state), None);
+    }
+
+    /// The success banner has its own place, so an error does not redraw it.
+    #[test]
+    fn a_new_error_keeps_the_focused_success_message() {
+        let state = WorkspaceState::new();
+        state.set_notice("Memory saved.");
+        state.hold_notice(Hold::Focus, true);
+        state.set_error("Failed.");
+        advance(60_000);
+        assert!(notice(state).is_some());
+    }
+
+    #[test]
+    fn a_list_scrolls_just_enough_to_show_an_item() {
+        assert_eq!(bridge::scroll_to_show(56.0, 48.0, 0.0, 240.0), 0.0);
+        assert_eq!(bridge::scroll_to_show(296.0, 48.0, 0.0, 240.0), 104.0);
+        assert_eq!(bridge::scroll_to_show(56.0, 48.0, 104.0, 240.0), 56.0);
     }
 }

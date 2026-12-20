@@ -491,6 +491,34 @@ mod tests {
         assert_eq!(bridge::focused_id().as_deref(), Some("ember-attach"));
     }
 
+    /// A phone shows the list although a thread is already picked.
+    #[test]
+    fn dismiss_on_a_list_with_a_picked_thread_moves_the_focus_to_the_title() {
+        let state = signed_in();
+        state.selected_thread_id.1.set(Some("t1".into()));
+        state.set_error("Sample error");
+        bridge::test_dom::set_hidden("ember-composer");
+        bridge::test_dom::set_focused("ember-error-dismiss");
+        dismiss(state, "ember-error-dismiss", || state.clear_error());
+        assert_eq!(bridge::focused_id().as_deref(), Some("ember-screen-title"));
+    }
+
+    /// `role="alert"` is a live region by itself: nothing around it may be one.
+    #[test]
+    fn errors_are_in_no_second_live_region() {
+        let shown = html(render_banner_place(signed_in()));
+        let start = shown.split('>').next().unwrap_or_default();
+        assert!(!start.contains("aria-live"), "{shown}");
+        assert!(
+            shown.contains(r#"<div class="ember-banner-errors"></div>"#),
+            "{shown}"
+        );
+        assert!(
+            shown.contains(r#"<div class="ember-banner-notices" aria-live="polite"></div>"#),
+            "{shown}"
+        );
+    }
+
     #[test]
     fn message_places_are_live_regions_before_any_message() {
         let state = signed_in();
