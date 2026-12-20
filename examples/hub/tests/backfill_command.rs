@@ -140,11 +140,19 @@ async fn a_refused_write_fails_the_run_and_leaves_no_success_mark() {
         ],
     );
     assert_eq!(output.status.code(), Some(1), "{}", stderr(&output));
-    assert!(stderr(&output).contains("failed:"), "{}", stderr(&output));
+    // The store's error ends the run; it is not just counted as left over.
+    assert!(
+        stderr(&output).contains("failed:") && stderr(&output).contains("the store refused"),
+        "{}",
+        stderr(&output)
+    );
     let general = repo
         .get_project("default")
         .await
         .expect("read")
         .expect("General");
-    assert_eq!(general.backfilled_at, None);
+    assert_eq!(
+        (general.backfilled_at, general.backfill_failed_at),
+        (None, None)
+    );
 }
