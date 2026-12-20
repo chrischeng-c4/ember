@@ -557,6 +557,13 @@ impl Repository for InMemoryRepository {
         reg: DeviceRegistration,
     ) -> Result<DeviceRegistration, DomainError> {
         let mut state = self.state.write().await;
+        state.devices.retain(|_, old| {
+            let same = old.fcm_token == reg.fcm_token;
+            if same && old.uid != reg.uid {
+                tracing::warn!(from = %old.uid, to = %reg.uid, "a push token changed its owner");
+            }
+            !same
+        });
         state
             .devices
             .insert((reg.uid.clone(), reg.id.clone()), reg.clone());

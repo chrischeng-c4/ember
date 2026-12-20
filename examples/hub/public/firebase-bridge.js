@@ -1,6 +1,8 @@
 // Ember Hub — Browser Firebase Bridge (ES Module)
 // Exposes `window.__emberFirebase` for the Rust/WASM Weave workspace island.
 
+import { createPushSession } from "./push-session.js";
+
 const FIREBASE_SDK_VERSION = "13.4.0";
 const FIREBASE_CDN = `https://www.gstatic.com/firebasejs/${FIREBASE_SDK_VERSION}`;
 const MANUAL_SESSION_KEY = "ember.manual_session.v1";
@@ -18,7 +20,84 @@ const state = {
   currentUser: null,
   manualToken: null,
   authListeners: new Set(),
+  // Settles when no `deleteToken` is running, also one that was given up on.
+  tokenDeletion: Promise.resolve(),
 };
+
+const push = createPushSession({
+  storage: {
+    getItem: (key) => window.localStorage.getItem(key),
+    setItem: (key, value) => window.localStorage.setItem(key, value),
+    removeItem: (key) => window.localStorage.removeItem(key),
+  },
+  deleteDevice: deleteDeviceRecord,
+  revoke: revokePush,
+  permission: () => (typeof Notification === "undefined" ? "denied" : Notification.permission),
+});
+
+async function deleteDeviceRecord(id, signal) {
+  const headers = {};
+  const token = await getIdToken();
+  if (token) headers.Authorization = `Bearer ${token}`;
+  const appCheck = await getAppCheckToken();
+  if (appCheck) headers["x-firebase-appcheck"] = appCheck;
+  const resp = await fetch(`/api/v1/devices/${encodeURIComponent(id)}`, {
+    method: "DELETE",
+    headers,
+    signal,
+    // Lets the request finish if the page closes.
+    keepalive: true,
+  });
+  if (!resp.ok) throw new Error(`HTTP ${resp.status}`);
+}
+
+async function loadMessaging() {
+  const messagingMod = await import(`${FIREBASE_CDN}/firebase-messaging.js`);
+  if (!(await messagingMod.isSupported())) {
+    throw new Error("Firebase Cloud Messaging is not supported in this browser.");
+  }
+  state.messaging ||= messagingMod.getMessaging(state.app);
+  return messagingMod;
+}
+
+/** Waits for `work` for at most `ms`. False when it is still running. */
+async function endsWithin(work, ms) {
+  let timer;
+  const late = new Promise((resolve) => (timer = setTimeout(resolve, ms, false)));
+  const ended = await Promise.race([work.then(() => true), late]);
+  clearTimeout(timer);
+  return ended;
+}
+
+/** Makes this browser's push token useless. Does nothing without a push subscription. */
+async function revokePush() {
+  if (!("serviceWorker" in navigator)) return;
+  const registration = await navigator.serviceWorker.getRegistration("/");
+  const subscription = await registration?.pushManager?.getSubscription();
+  if (!subscription) return;
+
+  // At the server of FCM. It needs the network, so it gets a limit of its own.
+  const deleted = async () => {
+    if (!state.app || !state.config?.vapid_key || Notification.permission !== "granted") return;
+    const messagingMod = await loadMessaging();
+    // `deleteToken` acts on the registration that `getToken` was given.
+    await messagingMod.getToken(state.messaging, {
+      vapidKey: state.config.vapid_key,
+      serviceWorkerRegistration: registration,
+    });
+    await messagingMod.deleteToken(state.messaging);
+  };
+  const deletion = deleted().catch((err) =>
+    console.warn("[ember-bridge] deleteToken failed:", err?.message || err),
+  );
+  state.tokenDeletion = Promise.all([state.tokenDeletion, deletion]);
+  await endsWithin(deletion, 2000);
+  // Works offline.
+  const current = await registration.pushManager.getSubscription();
+  if (current && !(await current.unsubscribe())) {
+    throw new Error("The push subscription could not be removed.");
+  }
+}
 
 function toAuthUser(fbUser, isDemo = false) {
   if (!fbUser) return null;
@@ -32,6 +111,8 @@ function toAuthUser(fbUser, isDemo = false) {
 
 function notifyAuthListeners(user) {
   state.currentUser = user;
+  // Not awaited: the screen does not wait for the cleanup.
+  push.authChanged(user?.uid || null);
   for (const listener of state.authListeners) {
     try {
       listener(user);
@@ -280,6 +361,8 @@ async function setManualToken(token, displayName) {
 }
 
 async function signOut() {
+  // While the sign-in still works. It ends within a few seconds, also offline.
+  await push.signOut(state.currentUser?.uid || null);
   state.manualToken = null;
   try {
     window.sessionStorage?.removeItem(MANUAL_SESSION_KEY);
@@ -425,15 +508,15 @@ async function enablePush() {
     throw new Error("FCM VAPID key or Firebase app is not configured on this server.");
   }
 
-  const messagingMod = await import(`${FIREBASE_CDN}/firebase-messaging.js`);
-  const supported = await messagingMod.isSupported();
-  if (!supported) {
-    throw new Error("Firebase Cloud Messaging is not supported in this browser.");
+  const messagingMod = await loadMessaging();
+  // A cleanup in progress would revoke the new token.
+  await push.idle();
+  // A `deleteToken` that ends late would remove the new token.
+  if (!(await endsWithin(state.tokenDeletion, 5000))) {
+    throw new Error("The last sign-out is still finishing. Reload the page and try again.");
   }
-
-  if (!state.messaging) {
-    state.messaging = messagingMod.getMessaging(state.app);
-  }
+  const uid = state.currentUser?.uid;
+  if (!uid) throw new Error("Sign in first.");
   const token = await messagingMod.getToken(state.messaging, {
     vapidKey: state.config.vapid_key,
     serviceWorkerRegistration: registration,
@@ -441,7 +524,17 @@ async function enablePush() {
   if (!token) {
     throw new Error("Failed to obtain FCM registration token.");
   }
+  if (state.currentUser?.uid !== uid) {
+    await push.signOut(null);
+    throw new Error("The account changed.");
+  }
+  push.obtained(uid);
   return token;
+}
+
+/** Records the server id of this device's registration, for sign-out. */
+function pushRegistered(id) {
+  push.registered(state.currentUser?.uid, id);
 }
 
 window.__emberFirebase = {
@@ -455,5 +548,6 @@ window.__emberFirebase = {
   onAuthChange,
   subscribeCollection,
   enablePush,
+  pushRegistered,
   uploadArtifact,
 };

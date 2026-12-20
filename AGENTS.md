@@ -49,6 +49,7 @@ cargo clippy --workspace --all-targets --locked -- -D warnings
 cargo test --workspace --locked
 cargo check -p ember-domain --target wasm32-unknown-unknown
 bash -n scripts/dev-local.sh scripts/e2e-emulator.sh
+node --test examples/hub/tests/*.test.mjs
 ```
 
 The Rust version is pinned in `rust-toolchain.toml`.

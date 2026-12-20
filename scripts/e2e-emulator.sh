@@ -546,7 +546,7 @@ echo "PASS [Memories]: own and shared memories via ember CLI"
 (cd "${ROOT_DIR}" && cargo test -p ember-api --test api_contract --locked -- --ignored)
 echo "PASS [Memories]: access rules on Firestore"
 (cd "${ROOT_DIR}" && cargo test -p ember-infra --test firestore_database \
-  --test firestore_group_queries --locked -- --ignored)
+  --test firestore_group_queries --test firestore_devices --locked -- --ignored)
 echo "PASS [Database]: subcollections and collection group queries use the configured database"
 
 # -----------------------------------------------------------------------------

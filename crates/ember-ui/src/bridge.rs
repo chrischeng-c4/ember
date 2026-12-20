@@ -361,6 +361,14 @@ pub async fn enable_push() -> Result<String, String> {
     }
 }
 
+/// Tells the bridge the server id of this device's push registration, which sign-out deletes.
+pub fn push_registered(device_id: &str) {
+    #[cfg(target_arch = "wasm32")]
+    js::push_registered(device_id);
+    #[cfg(not(target_arch = "wasm32"))]
+    let _ = device_id;
+}
+
 /// Reads a query parameter from `window.location.search`.
 pub fn query_param(name: &str) -> Option<String> {
     #[cfg(target_arch = "wasm32")]
@@ -1144,6 +1152,14 @@ mod js {
         SubscriptionHandle {
             unsub,
             _closure: Some(closure),
+        }
+    }
+
+    pub(super) fn push_registered(device_id: &str) {
+        if let Some(bridge) = get_bridge()
+            && let Some(f) = get_fn(&bridge, "pushRegistered")
+        {
+            let _ = f.call1(&bridge, &JsValue::from_str(device_id));
         }
     }
 

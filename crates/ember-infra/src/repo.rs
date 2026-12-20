@@ -185,6 +185,8 @@ pub trait Repository: Send + Sync {
     // Devices
     // -------------------------------------------------------------------------
 
+    /// Saves `reg` and removes every other registration of its token, so that a
+    /// token belongs to at most one user.
     async fn upsert_device(
         &self,
         reg: DeviceRegistration,

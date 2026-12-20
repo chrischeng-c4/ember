@@ -196,7 +196,7 @@ impl PushNotifier for FcmNotifier {
                     warn!(
                         device_id = %device.id,
                         %status,
-                        body = %err_body,
+                        body = %err_body.replace(&device.fcm_token, "[token]"),
                         "FCM send rejected"
                     );
                 }
