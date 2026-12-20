@@ -1,9 +1,9 @@
 # Agent enrollment
 
-**Status: Draft. It waits for the repository owner to approve it. No code implements it yet.**
+**Status: Approved by the repository owner on 2026-12-20, with the design boards. No code implements it yet.** Section 18.1 has the decisions.
 Issue: [#43](https://github.com/chrischeng-c4/ember/issues/43), epic [#42](https://github.com/chrischeng-c4/ember/issues/42).
 
-In this document, **Current** means what the code does today. Everything else is a proposal.
+In this document, **Current** means what the code does today. Everything else is the approved design, which is not built yet.
 *Connector protocol* means the draft in PR [#24](https://github.com/chrischeng-c4/ember/pull/24) (epic [#23](https://github.com/chrischeng-c4/ember/issues/23)). Both designs use the same agents and the same agent keys. Section 16 lists what that draft must change.
 *Projects* means `docs/design/projects.md`, the draft in PR [#50](https://github.com/chrischeng-c4/ember/pull/50) (epic [#48](https://github.com/chrischeng-c4/ember/issues/48)). It defines what a project is, its fields and its error codes. This document only says how registration uses it, in section 5.4.
 
@@ -74,7 +74,7 @@ This is like the OAuth device flow ([RFC 8628](https://www.rfc-editor.org/rfc/rf
 | Wrong codes | 10 per signed-in user in 10 minutes, then `429` | Counted in Firestore |
 | Polling | Every 5 s. After `429`, wait for `Retry-After` and add 5 s to the interval. | Same as RFC 8628, section 3.5 |
 | New requests | 5 per source address and 60 for the whole hub in 10 minutes. Renewals: 5 per machine, counted separately. | Counted in Firestore, see 3.3 |
-| Approval | 1–90 days, default 30. 1–100 agents, default 50. | Defaults: owner decision. Maximum: proposal. |
+| Approval | 1–90 days, default 30. 1–100 agents, default 50. | Defaults: owner decision. Maximum: this design. |
 
 Ten guesses against 60 live codes succeed with a chance of about 2 × 10⁻⁸. Only an allowlisted user can guess at all.
 
@@ -154,7 +154,9 @@ The decision is a transaction on the request document. A second decision gets `4
 | Revoked | `401 MACHINE_REVOKED`. It must connect as a new machine. |
 | Another user wants to approve | `403 NOT_MACHINE_OWNER` |
 | Lower limit than agents in use | Allowed. It stops no agent. New agents wait. |
-| Enrollment is paused | `403 ENROLLMENT_PAUSED`. The machine keeps its credential and its expiry. The 30 days go on during the pause. |
+| Enrollment is paused | `403 ENROLLMENT_PAUSED`. The machine keeps its credential and its expiry. The 30 days go on during the pause (see below). |
+
+**Days of a pause count toward the 30 days.** The pause is configuration, like the allowlist: each server sees the present value, but has no record of when a pause began or ended. Leaving those days out would need such a record, and one mistake in it could make an old credential usable for longer than intended. The cost of counting them is small. A machine that passes the limit during a pause connects as a new machine afterwards, with one approval. Its registered agents keep working, and its old credential can still revoke them. A pause is meant for an emergency and should be short.
 
 **A stolen credential can ask for a renewal.** It cannot approve it. But if the owner approves, the thief holds the machine and the real one is locked out. So a renewal must not look like a routine step. The screen:
 
@@ -575,17 +577,17 @@ Poll and claim check the same as the assignment, so a task that got its assignee
 
 **Connector PR 2 writes claim again and adds retry.** It must use this function. Its acceptance gets three tests (section 16): a registered agent cannot claim an unassigned task, only the owner can retry, and a task without `started_by_uid` is refused. E10 repeats them from outside.
 
-**A comment on a rejection is text from any user.** Everyone can reject, and in the connector protocol the comment can reach the session. In Plan A a rejected task ends as `cancelled`, and the session does not get the comment. Plan B must handle it: the server gives the comment to the session **only if its author is in the trigger list**. Otherwise the session learns only that the request was rejected, and the comment stays in the thread for people.
+**A comment on a rejection is text from any user.** Everyone can reject, and in the connector protocol the comment can reach the session. In the limited version (section 8.4) a rejected task ends as `cancelled`, and the session does not get the comment. From connector PR 5 on, the server gives the comment to the session **only if its author is in the trigger list**. Otherwise the session learns only that the request was rejected, and the comment stays in the thread for people.
 
 **Hand-made agents keep today's wider permissions** until connector PR 5. Two ways to handle them:
 
-| | Server setting (recommended) | Agreement only |
+| | Server setting (chosen) | Agreement only |
 |---|---|---|
 | How | `EMBER_HAND_MADE_AGENTS=off`: the server refuses every key of an agent without a machine with `403 HAND_MADE_AGENTS_DISABLED`, and people cannot create such agents or replace their keys | The owner does not create any in production |
 | If somebody forgets | Nothing happens | An agent with the wider permissions is in production |
 | Price | Agents that production has now must register. Agents on a machine without a browser need one approval there. | None |
 
-The default is `on`, so an upgrade changes nothing. With enrollment `on` or `paused` and this setting not set, the server does not start, so the operator has to decide. Recommended for production: `off`, until connector PR 5 gives all agents the same rules. Section 18.1 asks the owner.
+The default is `on`, so an upgrade changes nothing. With enrollment `on` or `paused` and this setting not set, the server does not start, so the operator has to decide. **In production it is `off` from the day enrollment is turned on, until connector PR 5 is done** and gives all agents the same rules (decided, section 18.1).
 
 **What `off` means for a hand-made agent:**
 
@@ -620,24 +622,22 @@ The default is `on`, so an upgrade changes nothing. With enrollment `on` or `pau
 
 ### 8.4 When production can use it
 
-Enrollment is behind a flag that is **`off`** by default. "The flag" below means the change to `on`. The rules of 8.2 are in the code before an agent can register. There are two plans for turning the flag on.
+Enrollment is behind a flag that is **`off`** by default. "The flag" below means the change to `on`. The rules of 8.2 are in the code before an agent can register.
 
-**Plan A, limited version (proposed).** Registered agents take only tasks that their owner assigns directly in the web UI. No mentions, no handoff between agents, no unassigned tasks.
+**Decided: production starts with the limited version, Plan A.** Registered agents take only tasks that their owner assigns directly in the web UI. No mentions, no handoff between agents, no unassigned tasks. Mentions and handoff come later, when connector PR 5 is done.
 
-**Plan B, full version.** Wait for connector PR 5 (origin and trigger list), as the connector draft says for every connector.
+| Needed before the flag | PRs |
+|---|---|
+| projects.md: P1–P4, P5a, P5b, P6 | 7 |
+| Connector protocol: 1, 2, 6a | 3 |
+| This design: E1–E8 and E10 (E6 is two PRs) | 10 |
+| **Total** | **20** |
 
-| | Plan A | Plan B |
-|---|---|---|
-| Connector PRs needed | 1, 2, 6a | 1, 2, 6a, 3, 4, 5 |
-| PRs of this design (E6 is two PRs) | E1–E8, E10 | E1–E10 |
-| PRs of projects.md | 7 | 7 |
-| PRs before the flag | 20 | 24 |
-| Extra work | Small: the owner checks of E5. PR 5 later replaces them with the trigger list. | None |
-| Mentions and handoff | Later, when PR 5 is done | From the start |
+**Not chosen: Plan B**, which waits for connector PRs 3, 4 and 5 and for E9 before the flag. It has 24 PRs before the flag, and mentions work from the start. The owner checks of E5 are the small extra work of Plan A. Connector PR 5 later replaces them with the trigger list.
 
 **Why Plan A is safe enough.** PR 5 protects against work that starts without the right person: through a mention, or through a chain of agents. In Plan A there is no such path to a registered agent. Each task starts with a click of the owner, and the check "assigned by the owner" replaces the trigger list. No task is automatic, so the daily limit for automatic tasks is not needed either.
 
-**All 7 PRs of projects.md (P1–P4, P5a, P5b, P6) come before the flag in both plans**, with the backfill done. Otherwise agents or content without a project would exist in production (section 5.4).
+**All 7 PRs of projects.md (P1–P4, P5a, P5b, P6) come before the flag**, with the backfill done. Otherwise agents or content without a project would exist in production (section 5.4).
 
 **Why connector PRs 1, 2 and 6a cannot be left out:**
 
@@ -649,11 +649,11 @@ Enrollment is behind a flag that is **`off`** by default. "The flag" below means
 
 - A task can be completed without its result message in the thread, and a lost response to "complete" needs a check with `held`. This is the known limit of milestone M1 in the connector draft. PR 3 removes it. Nothing is done twice because of it.
 - The agent sees only the task and its files, not the earlier messages of the thread. The owner must write what it needs into the task.
-- The text of a task can contain instructions from other people if the owner copies them. This is the same in Plan B.
+- The text of a task can contain instructions from other people if the owner copies them. Connector PR 5 does not change this.
 - Hand-made agents, if the setting in section 8.3 is `on`.
 - Everything in section 15.
 
-**A step before both plans.** Registration without tasks needs only P1–P4, connector PR 1 and E1–E5, E6a, E7. Agents could then register and be managed, but do nothing yet. This is useful to test the approval with real machines in the emulator. It is not worth a production release of its own.
+**A step before that.** Registration without tasks needs only P1–P4, connector PR 1 and E1–E5, E6a, E7. Agents could then register and be managed, but do nothing yet. This is useful to test the approval with real machines in the emulator. It is not worth a production release of its own.
 
 ## 9. Agents that do not take tasks, and connectors
 
@@ -819,16 +819,16 @@ Prices (checked 2026-12-20): Firestore $0.03 per 100,000 reads and $0.09 per 100
 
 ### 12.2 Result
 
-"Draft" uses the intervals of the connector protocol: 5 s while working, 22.5 s idle. "Proposal" uses 15 s and 60 s.
+"Draft" uses the intervals of the connector protocol: 5 s while working, 22.5 s idle. "This design" uses 15 s and 60 s.
 
 | 50 agents | Requests a day | Reads a day | Writes a day | Firestore a month | Cloud Run a month | Total a month |
 |---|---|---|---|---|---|---|
 | Draft, all idle | 192,000 | 768,000 | 72,000 | $8.86 | $11.01 | **$19.86** |
 | Draft, 8 h work | 435,200 | 1,740,800 | 91,200 | $18.13 | $32.17 | **$50.30** |
 | Draft, all work 24 h | 921,600 | 3,686,400 | 129,600 | $36.68 | $74.85 | **$111.53** |
-| Proposal, all idle | 72,000 | 288,000 | 72,000 | $4.54 | $0.93 | **$5.46** |
-| Proposal, 8 h work | 163,200 | 652,800 | 91,200 | $8.34 | $8.59 | **$16.93** |
-| Proposal, all work 24 h | 345,600 | 1,382,400 | 129,600 | $15.94 | $24.31 | **$40.25** |
+| This design, all idle | 72,000 | 288,000 | 72,000 | $4.54 | $0.93 | **$5.46** |
+| This design, 8 h work | 163,200 | 652,800 | 91,200 | $8.34 | $8.59 | **$16.93** |
+| This design, all work 24 h | 345,600 | 1,382,400 | 129,600 | $15.94 | $24.31 | **$40.25** |
 
 Arithmetic for "Draft, 8 h work": polls 50×28,800/5 + 50×57,600/22.5 = 416,000; renewals 50×28,800/75 = 19,200; writes 50×1,440 presence + 19,200. Reads: 1,740,800×30/100,000×$0.03 = $15.67. Writes: 91,200×30/100,000×$0.09 = $2.46. The machine read is 435,200 of the daily reads, about $3.92 a month.
 
@@ -836,9 +836,9 @@ Registration is cheap: 50 agents are a few hundred reads and writes.
 
 **A condition.** Today each poll writes to the agent record, and each open browser then reads the whole agent list again. With 50 idle agents, that is 192,000 × 50 = 9.6 million reads a day for each open browser, about $86 a month. Connector PR 1 moves this to `agent_presence`. It must be done before many agents register.
 
-### 12.3 Proposed values
+### 12.3 Values
 
-| Value | Draft | Proposal | Reason |
+| Value | Draft | This design | Reason |
 |---|---|---|---|
 | Interval while working | 5 s | 5 s up to 10 polling agents on a machine, 15 s above | Saves about two thirds. A cancel arrives after 7.5 s on average instead of 2.5 s. |
 | Interval while idle | 15–30 s | The same for 10 minutes after the last work, then 45–75 s | A new task waits about 30 s on average, at most 75 s |
@@ -1015,6 +1015,14 @@ All allowlisted users can see this. The agent list is already visible to all of 
 
 Deployment: first rules, indexes and TTL. Then the server with the flag off. Then the conditions in 8.4, `hub agents backfill-keys` and the test of the source address in 3.3. Then the flag together with the two other settings of 14.4. With hand-made agents `off`, when all old instances have stopped: `hub agents close-hand-made`.
 
+**Emergency stop of registration.** The operation notes have these steps:
+
+1. If one machine is the reason, revoke it first. That works at once, on every instance.
+2. Set `EMBER_ENROLLMENT=paused` and deploy. Leave `EMBER_HAND_MADE_AGENTS` as it is.
+3. **Check that every instance has restarted with the new setting** and that none with the old one still gets requests. Until then, registration is not closed. One refused request is not enough as a check, because it shows only one instance.
+4. Then look at the events of the machines for approvals, renewals and registrations since the problem began, also those made during step 3. Revoke what should not be there.
+5. To open again: set `on`, and check the instances in the same way.
+
 **Rollback.** An older server does not know machines, projects or the rules of section 8. So it must not accept registered agents at all. That is why their keys are only in `agent_keys` and not in `agent_secrets`: an older server does not find them and answers `401`. Hand-made agents keep working, **also if they were turned off** (section 8.3).
 
 **The oldest version that may run** depends on what has happened:
@@ -1048,7 +1056,7 @@ Registered agents that the older server did not touch work again without a new r
 | A false source address avoids the limit or blocks somebody else | 3.3: the position must be set and tested | A wrong setting. The limit of the hub still holds. |
 | An old key comes back after a replacement or a rollback | 5.2: the key must be the current one, and old hashes stay as `replaced` | None known. The races are tests of E1. |
 | An agent with wider permissions gives work to a registered one, or gets it | 8.3: only the owner starts work. Messages of registered agents have no mentions. | Hand-made agents among themselves, if the setting is `on`, or after a rollback. Only a revoke holds in every version. |
-| A rejection comment from any user steers a session | 8.3: no comment in Plan A, only from the trigger list in Plan B | |
+| A rejection comment from any user steers a session | 8.3: no comment in the limited version, only from the trigger list after connector PR 5 | |
 | Registration must be stopped at once | `paused` (13, 14.4). Hand-made agents stay turned off. | It works when all instances have the new setting |
 | Flooding the public endpoints | 3.3 | Nobody can connect a new machine for some time. Renewals still work. Some cost. |
 | A stolen credential asks for a renewal | 3.5: own screen with last registration and agents, push, warning on the replaced machine | An owner who approves it anyway |
@@ -1102,7 +1110,7 @@ These are for PR #24. This document does not change it.
 | 17 | Agent card: machine and "not accepting tasks" |
 | 18 | PR 1 must be done before many agents register. PR 5 uses `created_by` from E1 and replaces the owner in the function of section 8.3. |
 | 18 | `ember-client` starts with E6a (login and registration). PR 6a adds poll and claim to it. The dependency check moves to E6a. |
-| 18 | Only for Plan A (section 8.4): the precondition "until PR 5 is done, no connector may connect to a production hub" gets one exception: agents with a `machine_id`, which take only tasks that their owner assigns directly. With `EMBER_HAND_MADE_AGENTS=off` the server enforces that there are no others. |
+| 18 | For the limited version (section 8.4): the precondition "until PR 5 is done, no connector may connect to a production hub" gets one exception: agents with a `machine_id`, which take only tasks that their owner assigns directly. With `EMBER_HAND_MADE_AGENTS=off` the server enforces that there are no others. |
 
 ## 17. Delivery plan
 
@@ -1120,7 +1128,7 @@ Each PR writes its tests first, works alone and can be deployed with the flag of
 | E7 | Web UI, with the projects of a machine | E4, E5, P5a, design | Each artboard state, also `paused` and `off`, 390 and 1440 wide, keyboard and screen reader labels |
 | E8 | Tasks of a revoked agent (section 10), reassign, `close-hand-made` (section 8.3) | E5, connector 2 | Each row of both tables, the notification, and a repeat after a failure. The command refuses to run with `on`, and a second run changes nothing. |
 | E9 | Mentions and daily limit. Trigger list in place of the owner checks. | E5, connector 5 | `not_accepting`, `dormant` and `owner_daily_limit` |
-| E10 | End-to-end scenario in the emulator, operations notes: the test of the source address (3.3), the settings and commands (14.4), hand-made agents off and on again (8.3), the emergency stop with `paused` (14.4), the rollback (14.6) | E1–E8, connector 2 and 6a | login → approve → register → assigned task → restart → revoke. **Must fail:** a registered agent claims an unassigned task; another user assigns, approves or retries its task; it reaches a task, thread or file of another project or without a project; its mention of any agent has an effect; with the setting `off`, a hand-made key works, also while enrollment is `paused`; during `paused`, a machine is approved or an agent registered. |
+| E10 | End-to-end scenario in the emulator, operations notes: the test of the source address (3.3), the settings and commands (14.4), hand-made agents off and on again (8.3), the emergency stop with `paused` (14.6), the rollback (14.6) | E1–E8, connector 2 and 6a | login → approve → register → assigned task → restart → revoke. **Must fail:** a registered agent claims an unassigned task; another user assigns, approves or retries its task; it reaches a task, thread or file of another project or without a project; its mention of any agent has an effect; with the setting `off`, a hand-made key works, also while enrollment is `paused`; during `paused`, a machine is approved or an agent registered. |
 
 **The CLI does not have to wait for connector PR 6a.** Login and registration use none of the task endpoints. So E6a creates the `ember-client` crate, and connector PR 6a later adds poll and claim to it. E6a can start after E4, at the same time as connector PR 2. E6a and 6a change the same crate, so they run one after the other.
 
@@ -1137,11 +1145,11 @@ P1–P6 are the PRs of projects.md. There is no separate PR for projects here: t
 7. **Enrollment flag on**
 8. Connector 3, 4, 5 and E9
 
-**P6 must be done before step 7** (section 5.4). For Plan B, step 8 comes before E10 and step 7.
+**P6 must be done before step 7** (section 5.4).
 
 ### Screens
 
-The design is on the project's design canvas. The repository owner confirms it before E7.
+The design is on the project's design canvas. The repository owner confirmed it on 2026-12-20. A later change that people can see needs a new confirmation.
 
 | Screen | Place |
 |---|---|
@@ -1169,11 +1177,15 @@ Each error code that a person can meet has a state: wrong, expired or used code,
 
 ## 18. Decisions
 
-### 18.1 For the repository owner
+### 18.1 Decided by the repository owner
 
-1. **When can production use it?** Plan A (limited version: only tasks that the owner assigns directly) or Plan B (wait for connector PR 5). Proposed: **Plan A**. It needs 20 PRs before the flag in place of 24. Both numbers include the 7 PRs of projects.md. See section 8.4.
-2. **Registered agents always have a name like `@coder-7b21`.** Proposed: yes. Short names such as `@coder` stay free for agents that a person creates. See section 5.3.
-3. **Turn off hand-made agents in production when enrollment is turned on?** Proposed: yes, until connector PR 5. They have wider permissions than registered agents. The price: the agents that production has now must register, and people cannot create agents by hand for that time. See section 8.3.
+| Date | Decision | Reason |
+|---|---|---|
+| 2026-12-20 | **Production starts with the limited version, Plan A**: registered agents take only tasks that their owner assigns directly | Usable after 20 PRs in place of 24. No task can start through a mention or another agent, so it does not need the trigger list of connector PR 5. Section 8.4. |
+| 2026-12-20 | **Registered agents always have a name with an identifier**, like `@coder-7b21` | Many agents can have the same display name without a conflict, and short names such as `@coder` stay free for agents that a person creates. Section 5.3. |
+| 2026-12-20 | **When enrollment is turned on, hand-made agents are turned off in production, until connector PR 5 is done** | They have wider permissions than registered agents. The accepted price: the agents that production has now must register, and people cannot create agents by hand for that time. Section 8.3. |
+
+Section 1 has the earlier decisions: one approval per machine, 30 days and 50 agents by default, and one project for each agent.
 
 ### 18.2 Defaults of this design
 
@@ -1186,6 +1198,6 @@ These need no answer. The owner can change each of them.
 | Owner comes back to the allowlist | Machine and agents work again, if not revoked or expired | A configuration mistake destroys nothing |
 | Shared memories | No access for registered agents | An agent could write text that influences the others. A setting for each agent can come later. |
 | Unassigned tasks | Not offered | One task would wake up to 50 agents |
-| Limits | 90 days and 100 agents per approval. 100 new agents a day and 3,000 in total per machine. With Plan B, 500 automatic tasks per owner and day. | Sections 5.1 and 12.3 |
+| Limits | 90 days and 100 agents per approval. 100 new agents a day and 3,000 in total per machine. After connector PR 5, 500 automatic tasks per owner and day. | Sections 5.1 and 12.3 |
 | Polling with more than 10 agents on a machine | Slower, 15 s and 45–75 s | About $17 in place of $50 a month in the 8-hour case. A cancel takes up to 15 s. |
 | Renewal after expiry | At most 30 days | Section 3.5 |
