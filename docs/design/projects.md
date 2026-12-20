@@ -1,6 +1,6 @@
 # Projects
 
-**Status: Approved by the repository owner on 2026-12-20, with the design. Implemented so far: P1 (section 13).**
+**Status: Approved by the repository owner on 2026-12-20, with the design. Implemented so far: P1 and P2 (section 13).**
 Issue: [#49](https://github.com/chrischeng-c4/ember/issues/49), epic [#48](https://github.com/chrischeng-c4/ember/issues/48).
 
 *Connector protocol* means the draft in PR [#24](https://github.com/chrischeng-c4/ember/pull/24) (epic [#23](https://github.com/chrischeng-c4/ember/issues/23)).
@@ -45,7 +45,7 @@ Not in version 1:
 | `archived_at`, `archived_by`, `cleanup_pending`, `archive_seq` | Section 9 |
 | `created_machines` | SHA-256 of the sorted, distinct `machine_ids` of the creation, only for recognizing a repeated request (section 12.2). With E2. |
 
-**Names.** The server removes spaces at both ends, control characters and characters that change the text direction, and normalizes to NFC. Then 1–64 Unicode scalar values must be left, else `400 INVALID_INPUT`. Chinese, emoji and joined emoji are allowed. Agent enrollment needs the same cleaning for names; both use one function, which P1 adds.
+**Names.** The server removes spaces at both ends, control characters and characters that change the text direction, and normalizes to NFC. Then 1–64 Unicode scalar values must be left, **and at least one of them must be visible**, else `400 INVALID_INPUT`. Not visible are spaces, the characters with the Unicode property `Default_Ignorable_Code_Point` (for example U+200B, U+2060 and U+3164), the interlinear annotation characters U+FFF9–U+FFFB and the empty Braille pattern U+2800. Such characters stay in a name that also has a visible one, so the zero width joiner and the variation selectors of an emoji are kept. Chinese, emoji and joined emoji are allowed. Agent enrollment needs the same cleaning for names; both use one function, which P1 adds.
 
 **Two projects may have the same name.** Nothing finds a project by name. When two active projects have the same name, the screens show the slug after it. The create dialog warns, but does not refuse.
 
@@ -60,6 +60,8 @@ Not in version 1:
 **Ids.** A client may send the `id` of a new project. It must be a UUID in the usual lower-case form with hyphens, else `400 INVALID_INPUT`. So it can never be `default`.
 
 **Limits.** 100 active projects and 500 in total. Over the limit: `409 PROJECT_LIMIT`. The numbers are in one document, `project_counters/hub`, with `active` and `total`. Create, archive and unarchive read and write it in their transaction. So two creations at the same moment meet in one document, and one of them is repeated with the new number. A count by query would depend on how the store treats new documents during a transaction. The backfill creates the document once (section 8.2). Without it, create, archive and unarchive answer `409 BACKFILL_REQUIRED`, so no second project can exist, and new content without a project goes to General.
+
+**`general` is taken too**: it is the slug of the default project, also before its document exists.
 
 **The default project** has the id `default`, the name "General" and the slug `general`. It always exists. People can rename it. They cannot archive it, because older clients put new content there (section 8.4). Until its document exists, the server behaves as if it did, with these values.
 
@@ -306,6 +308,12 @@ hub projects backfill
 hub projects backfill --check
 ```
 
+`hub` is the server's executable (`ember-hub`). Without arguments it starts the server as before. Unknown arguments are an error.
+
+- The exit code is `0` for success, `1` when something is left, a check fails or the store cannot be reached, and `2` for wrong arguments.
+- It needs a real database. With the in-memory store it refuses to run, so a job without the database settings cannot report success. A Cloud Run job (`CLOUD_RUN_JOB`) uses Firestore, like a service (`K_SERVICE`).
+- "Without the field" means: no `project_id`, or one that is `null` or empty.
+
 - It creates `projects/default` and its slug if they are missing.
 - **It creates `project_counters/hub` only if it does not exist**, before it ever writes `backfilled_at`. One transaction reads the counter and all projects, and creates the document from their number. An existing counter is never written, so a repeated run cannot overwrite the number of a creation or an archive at the same moment. While there is no counter, these are refused (section 2), so nothing can change between the count and the creation. Two runs at once: one creates it, the other finds it.
 - It adds `project_id: default` to each thread, task, agent and memory without the field. It writes **only this field** (field mask, and the document must exist), in batches. A change at the same moment is not lost.
@@ -327,8 +335,16 @@ hub projects backfill --check
 
 The content is neither read nor written, so ids, links and downloads do not change. The local store does the same with its files: it writes a new file and renames it.
 
+The bucket may delete old files by itself, so a file can disappear while the command runs:
+
+- A file that is deleted after it was listed, and before it is read or replaced, is skipped and counted. It is not a failure and does not affect `backfilled_at`.
+- The generation condition also means that a deleted metadata object is never created again.
+- Metadata without content is filled in like any other. Its download still answers `404`.
+- A replaced metadata object counts as new for an age-based deletion rule, so it can live longer than its content. That is harmless: the download answers `404`.
+- The command and the server are the same executable with the same settings, so it can run as a one-time job.
+
 - The command needs permission to list and to replace objects in the bucket. The server itself does not list, so the operator gives this permission to the identity that runs the command, not to the server.
-- **A file that cannot be changed**, for example because of a retention rule of the bucket or broken JSON, stays without the field. The command reports it. The operator can accept such files **one by one**: `--accept-files <path>` reads a list of ids, for example from `--list`.
+- **A file that cannot be changed**, for example because of a retention rule of the bucket or broken JSON, stays without the field. The command reports it. The operator can accept such files **one by one**: `--accept-files <path>` reads a list of ids, one on each line, for example the `file <id>` lines of `--list`. Empty lines and lines that start with `#` are ignored; any other line that is not a file id is an error, and nothing is written. It cannot be used with `--check` or `--dry-run`.
   - The command stores the SHA-256 of each accepted id in `project_counters/backfill`, at most 1,000. Later runs and `--check` use that list, so it has to be given only once.
   - A file that is left and **not** in the list is an error, also if the number is the same as before. So a new broken file cannot take the place of an accepted one.
   - An accepted id whose file can be changed by now is filled in like any other.
@@ -432,7 +448,7 @@ Running the backfill, the rules and the flags in production belongs to whoever d
 | To decide | Files that cannot be filled in: repair them, or accept them by id (section 8.2) | After the first backfill |
 | To watch | The warning of P6 at its start about the backfill. The server runs, but agents may miss content. | From P6 on |
 | Permission for the command | List, read and replace objects below `artifacts/` in the file bucket, and read and write Firestore. Not for the server. | Before the first backfill |
-| To check | Does the bucket have a retention rule or a hold that forbids replacing metadata objects? | Before the first backfill |
+| To check | Does the bucket have a retention rule or a hold that forbids replacing metadata objects? A rule that deletes old objects is fine (section 8.2). | Before the first backfill |
 | Rollback | The table of oldest versions in section 8.3 | From step 4 on |
 
 ## 9. Archive
