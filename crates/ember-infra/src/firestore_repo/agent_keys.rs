@@ -13,8 +13,8 @@ use super::{
     COL_AGENT_SECRETS, COL_AGENTS, FirestoreRepository, map_fs_err, read_in, retry_contention,
 };
 use crate::agent_keys::{
-    KeyWrite, active_key, adopt, adoption, end_keys, key_in_use, key_version, refusal, replace_key,
-    revoked_key, unknown_key,
+    KeyWrite, active_key, adopt, adoption, end_keys, is_repeat, key_in_use, key_version, refusal,
+    replace_key, revoked_key, unknown_key,
 };
 use crate::repo::KeyAdoption;
 
@@ -264,8 +264,7 @@ impl FirestoreRepository {
             let old: Option<AgentSecret> = read_in(tx_db, COL_AGENT_SECRETS, agent_id).await?;
             if let Some(key) = read_in::<AgentKey>(tx_db, COL_AGENT_KEYS, new_hash).await? {
                 // The same replacement again writes nothing.
-                let repeat = key.agent_id == agent.id && key.state == KeyState::Active;
-                return Ok(if repeat {
+                return Ok(if is_repeat(new_hash, &key, &agent, old.as_ref()) {
                     Ok((agent, None))
                 } else {
                     Err(key_in_use())
@@ -420,17 +419,42 @@ impl FirestoreRepository {
     }
 
     pub(super) async fn authenticate(&self, key_hash: &str) -> Result<AgentProfile, DomainError> {
-        let Some(key) = read_in::<AgentKey>(&self.db, COL_AGENT_KEYS, key_hash).await? else {
-            // An agent from before the key documents, or one that an older
-            // server made.
-            let secrets = Self::secrets_of_hash(&self.db, key_hash).await?;
-            let Some(secret) = secrets.first() else {
-                return Err(unknown_key());
-            };
-            return retry_contention(|| self.try_adopt_key(&secret.agent_id, key_hash, async {}))
-                .await?;
+        retry_contention(|| self.try_authenticate(key_hash)).await?
+    }
+
+    /// One attempt. After a lost transaction the next one reads the document
+    /// again: another request has likely added it, and then nothing is locked.
+    async fn try_authenticate(&self, key_hash: &str) -> Outcome {
+        if let Some(key) = read_in::<AgentKey>(&self.db, COL_AGENT_KEYS, key_hash).await? {
+            return Ok(self.judge(key_hash, &key).await);
+        }
+        // An agent from before the key documents, or one that an older server
+        // made.
+        let secrets = Self::secrets_of_hash(&self.db, key_hash).await?;
+        let Some(secret) = secrets.first() else {
+            return Ok(Err(unknown_key()));
         };
-        let (agent, check) = self.check_key(&self.db, key_hash, &key).await?;
+        let agent: Option<AgentProfile> = read_in(&self.db, COL_AGENTS, &secret.agent_id).await?;
+        // A key that is refused anyway, for example one that was revoked before
+        // the upgrade, locks nothing.
+        if let Err(refused) = adopt(key_hash, agent.as_ref(), Some(secret), None) {
+            return Ok(Err(refused));
+        }
+        // Transactions that add the same document abort each other until all
+        // give up. In one server they wait for their turn instead, and then
+        // find the document.
+        let turn = self.thread_turn(key_hash).await;
+        if let Some(key) = read_in::<AgentKey>(&self.db, COL_AGENT_KEYS, key_hash).await? {
+            drop(turn);
+            return Ok(self.judge(key_hash, &key).await);
+        }
+        self.try_adopt_key(&secret.agent_id, key_hash, async {})
+            .await
+    }
+
+    /// Whether a key that has a document may be used.
+    async fn judge(&self, key_hash: &str, key: &AgentKey) -> Result<AgentProfile, DomainError> {
+        let (agent, check) = self.check_key(&self.db, key_hash, key).await?;
         match check {
             KeyCheck::Accepted => agent.ok_or_else(unknown_key),
             KeyCheck::Unknown => Err(unknown_key()),

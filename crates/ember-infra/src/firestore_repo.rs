@@ -29,6 +29,7 @@ use ember_domain::{
 };
 use ember_domain::{PollState, may_take, run_of};
 
+use crate::log_redact::redact_hashes;
 use crate::projects::{
     ContentKind, ProjectStore, accepted_with, count_projects, default_project, no_free_slug,
     prepare_project, project_exists,
@@ -212,7 +213,8 @@ impl FirestoreRepository {
         }
     }
 
-    /// Waits until no other write of this thread runs in this server. The
+    /// Waits until no other write of this thread runs in this server. The first
+    /// request of an existing agent takes its turn here too, by key hash. The
     /// writes of a busy thread then do not abort each other until they give
     /// up; [`retry_contention`] is left for the writes of other servers.
     async fn thread_turn(&self, thread_id: &str) -> MutexGuard<'_, ()> {
@@ -888,12 +890,15 @@ fn map_fs_err(err: FirestoreError) -> DomainError {
     if let DomainError::NotFound(what) = &mut shown {
         "the requested item".clone_into(what);
     }
+    // The text of the store names documents, some of which are key hashes.
+    let text = err.to_string();
+    let text = redact_hashes(&text);
     match shown {
         // Expected under concurrent writes; the caller retries or reports it.
         DomainError::Conflict(_) | DomainError::NotFound(_) => {
-            tracing::debug!(error = %err, "store error");
+            tracing::debug!(error = %text, "store error");
         }
-        _ => tracing::warn!(error = %err, "store error"),
+        _ => tracing::warn!(error = %text, "store error"),
     }
     shown
 }

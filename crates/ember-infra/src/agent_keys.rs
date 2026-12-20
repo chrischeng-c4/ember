@@ -2,8 +2,8 @@
 //! (`docs/design/agent-enrollment.md`, section 5.2). They only read and write.
 
 use ember_domain::{
-    AgentKey, AgentProfile, AgentSecret, AgentStatus, DomainError, KeyState, is_registered_agent,
-    verify_hash_ct,
+    AgentKey, AgentProfile, AgentSecret, AgentStatus, DomainError, KeyCheck, KeyState,
+    check_agent_key, is_registered_agent, verify_hash_ct,
 };
 
 use crate::repo::KeyAdoption;
@@ -126,6 +126,18 @@ pub(crate) fn end_keys(
         });
     }
     writes
+}
+
+/// Whether a replacement with `key_hash`, whose document is `key`, has been
+/// done already: only if it is the present key of the agent.
+pub(crate) fn is_repeat(
+    key_hash: &str,
+    key: &AgentKey,
+    agent: &AgentProfile,
+    secret: Option<&AgentSecret>,
+) -> bool {
+    key.agent_id == agent.id
+        && check_agent_key(key_hash, key, Some(agent), secret) == KeyCheck::Accepted
 }
 
 /// Changes `agent` for a replacement with `secret`, or refuses it.

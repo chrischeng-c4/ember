@@ -10,6 +10,7 @@ use ember_domain::DomainError;
 use ember_infra::backfill::{
     Args, Options, Report, USAGE, backfill, parse_accept_list, parse_args,
 };
+use ember_infra::log_redact::RedactHashes;
 use ember_infra::{EmberRuntimeConfig, key_backfill, run_backfill};
 
 /// Runs the command of `args`: `0` on success, `1` on failure, `2` for wrong
@@ -40,7 +41,7 @@ pub async fn run(args: &[String]) -> ExitCode {
         .unwrap_or_else(|_| tracing_subscriber::EnvFilter::new("warn"));
     let _ = tracing_subscriber::fmt()
         .with_env_filter(filter)
-        .with_writer(std::io::stderr)
+        .with_writer(|| RedactHashes(std::io::stderr()))
         .try_init();
 
     let done = match command {

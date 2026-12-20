@@ -9,8 +9,8 @@ use ember_domain::{
 
 use super::StoreState;
 use crate::agent_keys::{
-    KeyWrite, active_key, adopt, adoption, end_keys, key_in_use, key_version, refusal, replace_key,
-    revoked_key, unknown_key,
+    KeyWrite, active_key, adopt, adoption, end_keys, is_repeat, key_in_use, key_version, refusal,
+    replace_key, revoked_key, unknown_key,
 };
 use crate::repo::KeyAdoption;
 
@@ -104,7 +104,8 @@ impl StoreState {
             .ok_or_else(|| DomainError::NotFound(format!("agent {agent_id}")))?;
         if let Some(key) = self.agent_keys.get(&new_secret.key_hash) {
             // The same replacement again writes nothing.
-            let repeat = key.agent_id == agent.id && key.state == KeyState::Active;
+            let old = self.agent_secrets.get(agent_id);
+            let repeat = is_repeat(&new_secret.key_hash, key, &agent, old);
             return if repeat { Ok(agent) } else { Err(key_in_use()) };
         }
         if self.holds_hash(&new_secret.key_hash, agent_id) {

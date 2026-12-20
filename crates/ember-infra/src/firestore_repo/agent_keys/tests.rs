@@ -361,22 +361,46 @@ async fn a_broken_agent_does_not_hold_up_itself_or_others() {
     assert_writable(&repo, COL_AGENT_SECRETS, &broken).await;
 }
 
-#[tokio::test]
-#[ignore = "needs the Firestore emulator"]
-async fn thirty_first_requests_at_once_all_succeed() {
+/// Thirty first requests of one agent, spread over `servers`. All succeed, and
+/// those that waited find the document and start no transaction of their own.
+async fn thirty_at_once(servers: usize, rounds: usize) {
     let repo = firestore().await;
-    for round in 0..10 {
+    for round in 0..rounds {
         let (id, key) = old_agent(&repo).await;
+        // Each has its own turns, as servers do.
+        let hubs: Vec<_> = (0..servers)
+            .map(|_| FirestoreRepository::from_db(repo.db.clone()))
+            .collect();
+        let (log, guard) = capture(false);
         let mut asked = tokio::task::JoinSet::new();
-        for _ in 0..30 {
-            let (repo, key) = (repo.clone(), key.clone());
-            asked.spawn(async move { repo.authenticate_agent_key(&key).await });
+        for n in 0..30 {
+            let (hub, key) = (hubs[n % servers].clone(), key.clone());
+            asked.spawn(async move { hub.authenticate_agent_key(&key).await });
         }
         for (n, outcome) in asked.join_all().await.into_iter().enumerate() {
             let agent = outcome.unwrap_or_else(|err| panic!("round {round}, {n}: {err}"));
             assert_eq!(agent.id, id);
         }
+        drop(guard);
+        // A few more than one for each server, if they collide.
+        let started = log.text().matches("new transaction").count();
+        assert!(
+            started >= 1 && started <= servers * 4,
+            "{started} transactions"
+        );
     }
+}
+
+#[tokio::test]
+#[ignore = "needs the Firestore emulator"]
+async fn thirty_first_requests_at_once_all_succeed() {
+    thirty_at_once(1, 10).await;
+}
+
+#[tokio::test]
+#[ignore = "needs the Firestore emulator"]
+async fn thirty_first_requests_to_three_servers_all_succeed() {
+    thirty_at_once(3, 10).await;
 }
 
 // Key hashes are not for the log.
