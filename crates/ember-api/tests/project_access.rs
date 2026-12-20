@@ -1249,6 +1249,8 @@ on_both_repositories!(
     a_task_takes_a_limited_number_of_files,
     a_memory_given_to_a_foreign_agent_stays_in_its_project,
     one_push_for_each_request,
+    an_id_that_names_no_agent_is_not_in_the_project,
+    every_project_id_in_a_body_is_checked,
 );
 
 async fn a_task_takes_a_limited_number_of_files(f: &Fixture) {
@@ -1329,6 +1331,97 @@ async fn one_push_for_each_request(f: &Fixture) {
         .await;
     assert_eq!(reply.status, StatusCode::OK, "{}", reply.body);
     assert_eq!(pushes().await, before + 1);
+}
+
+/// Ids that no store can hold as the id of a document.
+fn impossible_ids() -> Vec<String> {
+    let mut ids: Vec<String> = ["a/b", "a/b/c", ".", "..", "__agent__", "____"]
+        .map(str::to_owned)
+        .to_vec();
+    ids.push("x".repeat(1501));
+    ids
+}
+
+async fn an_id_that_names_no_agent_is_not_in_the_project(f: &Fixture) {
+    let messages = format!("/api/v1/threads/{}/messages", f.my_thread);
+    let thread = format!("/api/v1/threads/{}", f.my_thread);
+    for bad in impossible_ids() {
+        let before = f.stored().await;
+        let requests = [
+            (
+                Method::POST,
+                "/api/v1/tasks",
+                json!({"thread_id": f.my_thread, "title": "t", "assigned_agent_id": bad}),
+            ),
+            (
+                Method::POST,
+                "/api/v1/threads",
+                json!({"title": "t", "active_agent_id": bad}),
+            ),
+            (Method::PATCH, &thread, json!({"active_agent_id": bad})),
+            (
+                Method::POST,
+                &messages,
+                json!({"content": "x", "dispatch_task": {"assigned_agent_id": bad}}),
+            ),
+        ];
+        for (method, uri, body) in requests {
+            let reply = f
+                .send(method.clone(), uri, &f.person, Some(body.clone()))
+                .await;
+            assert_eq!(
+                (reply.status, reply.json()["code"].clone()),
+                (StatusCode::CONFLICT, json!("AGENT_NOT_IN_PROJECT")),
+                "{method} {uri} {body}"
+            );
+        }
+        assert_eq!(f.stored().await, before, "{bad} wrote something");
+
+        // The store answers the same, without the check of the API.
+        let mut task = f
+            .repo
+            .get_task(&f.task(&f.my_thread).await)
+            .await
+            .expect("task");
+        task.id = id();
+        task.assigned_agent_id = Some(bad.clone());
+        let refused = f.repo.create_task(task).await;
+        assert!(
+            matches!(refused, Err(DomainError::AgentNotInProject(_))),
+            "{bad}: {refused:?}"
+        );
+    }
+}
+
+async fn every_project_id_in_a_body_is_checked(f: &Fixture) {
+    let uri = format!("/api/v1/agent/threads/{}/messages", f.my_thread);
+    let send = |body: String| f.request(&Method::POST, &uri, &f.mine.key, &[], Some(body));
+    let deep = format!("{}{}", "[".repeat(5000), "]".repeat(5000));
+    let before = f.stored().await;
+    for body in [
+        format!(r#"{{"content":"x","project_id":"default","project_id":"{OTHER}"}}"#),
+        format!(r#"{{"content":"x","project_id":"{OTHER}","project_id":"default"}}"#),
+        format!(r#"{{"content":"x","extra":{deep},"project_id":"{OTHER}"}}"#),
+        format!(r#"{{"content":"x","project_id":"{OTHER}","extra":{deep}}}"#),
+        format!(r#"{{"content":"x","project_id":{deep}}}"#),
+    ] {
+        let start: String = body.chars().take(80).collect();
+        let reply = send(body).await;
+        assert_eq!(
+            (reply.status, reply.json()["code"].clone()),
+            (StatusCode::BAD_REQUEST, json!("INVALID_INPUT")),
+            "{start}"
+        );
+    }
+    assert_eq!(f.stored().await, before);
+
+    let body = format!(r#"{{"content":"x","project_id":"default","extra":{deep}}}"#);
+    assert_eq!(send(body).await.status, StatusCode::CREATED);
+
+    // A body that is not JSON gets the answer of the JSON reader, as before.
+    let reply = send(format!(r#"{{"project_id":"{OTHER}","#)).await;
+    assert_eq!(reply.status, StatusCode::BAD_REQUEST, "{}", reply.body);
+    assert!(!reply.body.contains("INVALID_INPUT"), "{}", reply.body);
 }
 
 // ---------------------------------------------------------------------------
@@ -1464,6 +1557,54 @@ async fn firestore_checks_the_assignee_inside_the_transaction() {
     holding.rollback().await.expect("release");
     creation.await.expect("join").expect("created");
     change.await.expect("join").expect("changed");
+}
+
+/// A creation that fails after it read the thread ends its transaction, so the
+/// thread stays open for new messages (`docs/design/firestore-contention.md`).
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "needs the Firestore emulator"]
+async fn firestore_a_failed_creation_leaves_no_lock() {
+    use std::time::Duration;
+
+    let (f, firestore) = Fixture::firestore().await;
+    let broken = id();
+    firestore
+        .db()
+        .fluent()
+        .update()
+        .in_col("agents")
+        .document_id(&broken)
+        .object(&json!({"id": broken}))
+        .execute::<Value>()
+        .await
+        .expect("broken agent");
+    let mut task = f
+        .repo
+        .get_task(&f.task(&f.my_thread).await)
+        .await
+        .expect("task");
+    task.id = id();
+    task.assigned_agent_id = Some(broken);
+    let failed = f.repo.create_task(task).await;
+    assert!(failed.is_err(), "{failed:?}");
+
+    let message = Message {
+        id: id(),
+        thread_id: f.my_thread.clone(),
+        role: MessageRole::Human,
+        author_id: PERSON.to_owned(),
+        author_name: PERSON.to_owned(),
+        mentions: Vec::new(),
+        content: "still open".to_owned(),
+        content_offloaded: false,
+        attachments: Vec::new(),
+        task_id: None,
+        created_at: Utc::now(),
+    };
+    tokio::time::timeout(Duration::from_secs(5), f.repo.append_message(message, &[]))
+        .await
+        .expect("the thread is locked")
+        .expect("message");
 }
 
 /// New agents cannot share a slug, but two creations at once can (projects
