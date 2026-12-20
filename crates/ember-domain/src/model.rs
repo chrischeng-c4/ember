@@ -34,6 +34,12 @@ pub struct AgentProfile {
     pub updated_at: DateTime<Utc>,
     #[serde(default)]
     pub revoked_at: Option<DateTime<Utc>>,
+    /// The newest mention that a poll has returned (connector protocol 7.2).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mentions_read_at: Option<DateTime<Utc>>,
+    /// Set only for a registered agent (agent enrollment, section 8.2).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub machine_id: Option<String>,
 }
 
 /// Private server-side credential record stored separately from `AgentProfile`.
@@ -520,6 +526,8 @@ mod tests {
             created_at: now,
             updated_at: now,
             revoked_at: None,
+            mentions_read_at: None,
+            machine_id: None,
         };
 
         let json = serde_json::to_string(&profile).expect("serialize AgentProfile");

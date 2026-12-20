@@ -181,6 +181,8 @@ pub struct SubscriptionHandle {
     unsub: Option<js_sys::Function>,
     #[cfg(target_arch = "wasm32")]
     _closure: Option<wasm_bindgen::closure::Closure<dyn FnMut()>>,
+    #[cfg(target_arch = "wasm32")]
+    _documents: Option<wasm_bindgen::closure::Closure<dyn FnMut(wasm_bindgen::JsValue)>>,
 }
 
 impl SubscriptionHandle {
@@ -191,6 +193,8 @@ impl SubscriptionHandle {
             unsub: None,
             #[cfg(target_arch = "wasm32")]
             _closure: None,
+            #[cfg(target_arch = "wasm32")]
+            _documents: None,
         }
     }
 
@@ -339,6 +343,24 @@ pub fn subscribe_collection(path: &str, callback: impl FnMut() + 'static) -> Sub
     #[cfg(target_arch = "wasm32")]
     {
         js::subscribe_collection(path, callback)
+    }
+    #[cfg(not(target_arch = "wasm32"))]
+    {
+        let _ = (path, callback);
+        SubscriptionHandle::empty()
+    }
+}
+
+/// Like [`subscribe_collection`], but hands over the documents that were added
+/// or changed, as id and fields, with times as RFC 3339 text. Nothing is loaded
+/// again.
+pub fn subscribe_documents(
+    path: &str,
+    callback: impl FnMut(Vec<(String, serde_json::Value)>) + 'static,
+) -> SubscriptionHandle {
+    #[cfg(target_arch = "wasm32")]
+    {
+        js::subscribe_documents(path, callback)
     }
     #[cfg(not(target_arch = "wasm32"))]
     {
@@ -1421,6 +1443,38 @@ mod js {
         SubscriptionHandle {
             unsub,
             _closure: Some(closure),
+            _documents: None,
+        }
+    }
+
+    pub(super) fn subscribe_documents(
+        path: &str,
+        mut callback: impl FnMut(Vec<(String, serde_json::Value)>) + 'static,
+    ) -> SubscriptionHandle {
+        let Some(bridge) = get_bridge() else {
+            return SubscriptionHandle::empty();
+        };
+        let Some(f) = get_fn(&bridge, "subscribeDocuments") else {
+            return SubscriptionHandle::empty();
+        };
+        let closure = Closure::<dyn FnMut(JsValue)>::new(move |json: JsValue| {
+            let text = json.as_string().unwrap_or_default();
+            if let Ok(changed) = serde_json::from_str(&text) {
+                callback(changed);
+            }
+        });
+        let unsub = f
+            .call2(
+                &bridge,
+                &JsValue::from_str(path),
+                closure.as_ref().unchecked_ref(),
+            )
+            .ok()
+            .and_then(|val| val.dyn_into::<Function>().ok());
+        SubscriptionHandle {
+            unsub,
+            _closure: None,
+            _documents: Some(closure),
         }
     }
 

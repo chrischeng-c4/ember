@@ -281,11 +281,10 @@ impl EmberRuntimeConfig {
         }
     }
 
-    /// The stores that `hub projects backfill` works on: those of the server.
-    /// Refuses the in-memory repository, where every check would succeed.
-    pub async fn build_backfill(
-        &self,
-    ) -> Result<(Arc<dyn ProjectStore>, Arc<dyn FileBackfill>), DomainError> {
+    /// The database that a command of the hub binary works on: that of the
+    /// server. Refuses the in-memory repository, where every check would
+    /// succeed.
+    pub async fn build_command_repo(&self) -> Result<FirestoreRepository, DomainError> {
         crate::install_crypto_provider();
         if self.use_in_memory_repo {
             return Err(DomainError::InvalidInput(
@@ -293,12 +292,19 @@ impl EmberRuntimeConfig {
                     .into(),
             ));
         }
-        let store = FirestoreRepository::connect(
+        FirestoreRepository::connect(
             self.project_id.clone(),
             &self.firestore_database,
             self.firestore_emulator_host.as_deref(),
         )
-        .await?;
+        .await
+    }
+
+    /// The stores that `hub projects backfill` works on: those of the server.
+    pub async fn build_backfill(
+        &self,
+    ) -> Result<(Arc<dyn ProjectStore>, Arc<dyn FileBackfill>), DomainError> {
+        let store = self.build_command_repo().await?;
         let files: Arc<dyn FileBackfill> = match &self.artifact_bucket {
             Some(bucket) => Arc::new(GcsArtifactStore::new(bucket.clone())),
             None => Arc::new(LocalArtifactStore::new(&self.local_data_dir)),

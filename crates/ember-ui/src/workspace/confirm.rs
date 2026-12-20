@@ -312,6 +312,8 @@ mod tests {
             created_at: Utc::now(),
             updated_at: Utc::now(),
             revoked_at: None,
+            mentions_read_at: None,
+            machine_id: None,
         }
     }
 

@@ -219,7 +219,8 @@ pub fn can_claim_task(task: &Task, agent_id: &str, now: DateTime<Utc>) -> Result
             if task.claimed_by_agent_id.as_deref() == Some(agent_id) {
                 return Ok(());
             }
-            if task.lease_expires_at.is_some_and(|exp| exp <= now) {
+            // Without a lease it counts as ended (connector protocol, 16.1).
+            if task.lease_expires_at.is_none_or(|exp| exp <= now) {
                 return Ok(());
             }
             Err(DomainError::Conflict(format!(
@@ -397,6 +398,10 @@ mod tests {
 
         // Running task with expired lease can be reclaimed by another agent.
         running.lease_expires_at = Some(now - Duration::seconds(1));
+        assert!(can_claim_task(&running, "agent-b", now).is_ok());
+
+        // A running task without a lease counts as one whose lease ended.
+        running.lease_expires_at = None;
         assert!(can_claim_task(&running, "agent-b", now).is_ok());
 
         // Non-claimable statuses return Conflict.

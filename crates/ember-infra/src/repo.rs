@@ -1,13 +1,27 @@
+use std::collections::HashMap;
+
 use async_trait::async_trait;
-use chrono::{DateTime, Utc};
+use chrono::{DateTime, SubsecRound, Utc};
 use ember_domain::{
-    AgentProfile, AgentScope, AgentSecret, AskApprovalRequest, CheckpointTaskRequest,
-    CompleteTaskRequest, DecideApprovalRequest, DeviceRegistration, DomainError, FailTaskRequest,
-    MemoryActor, MemoryEntry, MemoryQuery, Message, Task, TaskStatus, Thread, UpdateThreadRequest,
-    same_project,
+    AgentPresence, AgentProfile, AgentScope, AgentSecret, AskApprovalRequest,
+    CheckpointTaskRequest, CompleteTaskRequest, DecideApprovalRequest, DeviceRegistration,
+    DomainError, FailTaskRequest, MemoryActor, MemoryEntry, MemoryQuery, Message, Task, TaskRun,
+    TaskStatus, Thread, UpdateThreadRequest,
 };
 
 use crate::projects::ProjectStore;
+use ember_domain::run_of;
+
+/// The most tasks that one poll returns.
+pub const POLL_TASK_LIMIT: usize = 10;
+
+/// What a poll found.
+#[derive(Debug, Default)]
+pub struct Polled {
+    pub tasks: Vec<Task>,
+    /// The documents that the store read for it.
+    pub documents_read: usize,
+}
 
 /// Persistence boundary for all Ember entities.
 ///
@@ -54,11 +68,25 @@ pub trait Repository: ProjectStore {
         now: DateTime<Utc>,
     ) -> Result<AgentProfile, DomainError>;
 
-    async fn touch_agent_poll(
+    /// Moves the mention cursor of an agent, and writes nothing else of it.
+    async fn mark_mentions_read(
         &self,
         agent_id: &str,
-        now: DateTime<Utc>,
-    ) -> Result<AgentProfile, DomainError>;
+        read_up_to: DateTime<Utc>,
+    ) -> Result<(), DomainError>;
+
+    async fn put_presence(
+        &self,
+        agent_id: &str,
+        presence: AgentPresence,
+    ) -> Result<(), DomainError>;
+
+    async fn get_presence(&self, agent_id: &str) -> Result<Option<AgentPresence>, DomainError>;
+
+    /// Keyed by agent id.
+    async fn list_presence(&self) -> Result<HashMap<String, AgentPresence>, DomainError>;
+
+    async fn get_task_run(&self, task_id: &str) -> Result<Option<TaskRun>, DomainError>;
 
     // -------------------------------------------------------------------------
     // Threads & Messages
@@ -125,11 +153,12 @@ pub trait Repository: ProjectStore {
         thread_id: Option<&str>,
     ) -> Result<Vec<Task>, DomainError>;
 
+    /// The tasks that `agent` can claim, found through the run records.
     async fn poll_claimable_tasks(
         &self,
-        agent: AgentScope<'_>,
+        agent: &AgentProfile,
         now: DateTime<Utc>,
-    ) -> Result<Vec<Task>, DomainError>;
+    ) -> Result<Polled, DomainError>;
 
     async fn claim_task(
         &self,
@@ -314,20 +343,37 @@ pub(crate) fn filter_memories(
     matched
 }
 
-/// Shared helper to determine whether a task is claimable by `agent_id` at `now`
-/// during polling (`Queued`, or `Running` with expired lease).
-pub(crate) fn is_poll_claimable(task: &Task, agent: AgentScope<'_>, now: DateTime<Utc>) -> bool {
-    if !same_project(&task.project_id, agent.project_id) {
-        return false;
+/// The `claimable_at` that the run record of `task` should have, given what it
+/// says now (connector protocol, 16.1). The poll and `backfill-runs` both use
+/// it, so that neither undoes the other. `record_lease` is that of a claim of a
+/// later version.
+pub(crate) fn claimable_at_of(
+    task: &Task,
+    record: Option<&TaskRun>,
+    record_lease: Option<DateTime<Utc>>,
+    now: DateTime<Utc>,
+) -> Option<DateTime<Utc>> {
+    let of_task = run_of(task, &[]).claimable_at;
+    if task.status != TaskStatus::Running {
+        return of_task;
     }
-    if let Some(assigned) = task.assigned_agent_id.as_deref()
-        && assigned != agent.id
-    {
-        return false;
-    }
+    record_lease
+        .or(of_task)
+        // Without a lease, what was set before: else each run would move it.
+        .or_else(|| {
+            record
+                .filter(|record| record.status == TaskStatus::Running)
+                .and_then(|record| record.claimable_at)
+        })
+        .or_else(|| Some(now.trunc_subsecs(6)))
+}
+
+/// Whether a task that an agent may take can be claimed at `now`: it is queued,
+/// or its lease has ended. A running task without a lease counts as ended.
+pub(crate) fn is_claimable_at(task: &Task, now: DateTime<Utc>) -> bool {
     match task.status {
         TaskStatus::Queued => true,
-        TaskStatus::Running => task.lease_expires_at.is_some_and(|exp| exp <= now),
+        TaskStatus::Running => task.lease_expires_at.is_none_or(|exp| exp <= now),
         TaskStatus::WaitingApproval
         | TaskStatus::Completed
         | TaskStatus::Failed

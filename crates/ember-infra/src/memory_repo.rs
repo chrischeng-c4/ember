@@ -4,25 +4,28 @@ use std::sync::Arc;
 use async_trait::async_trait;
 use chrono::{DateTime, Duration, Utc};
 use ember_domain::{
-    AgentProfile, AgentScope, AgentSecret, AgentStatus, ApprovalDecision, ApprovalRequest,
-    AskApprovalRequest, CheckpointTaskRequest, CompleteTaskRequest, DecideApprovalRequest,
-    DeviceRegistration, DomainError, FailTaskRequest, MemoryActor, MemoryEntry, MemoryQuery,
-    Message, Task, TaskStatus, Thread, UpdateThreadRequest, authorize_memory_delete,
-    authorize_memory_put, authorize_memory_update, can_claim_task, clamp_lease_secs,
-    ensure_assignable, ensure_running_by, same_project, truncate_fcm_text, validate_next_step,
-    verify_hash_ct,
+    AgentPresence, AgentProfile, AgentScope, AgentSecret, AgentStatus, ApprovalDecision,
+    ApprovalRequest, AskApprovalRequest, CheckpointTaskRequest, CompleteTaskRequest,
+    DecideApprovalRequest, DeviceRegistration, DomainError, FailTaskRequest, MemoryActor,
+    MemoryEntry, MemoryQuery, Message, Task, TaskRun, TaskStatus, Thread, UpdateThreadRequest,
+    authorize_memory_delete, authorize_memory_put, authorize_memory_update, can_claim_task,
+    clamp_lease_secs, ensure_assignable, ensure_running_by, same_project, truncate_fcm_text,
+    validate_next_step, verify_hash_ct,
 };
 use tokio::sync::RwLock;
 
 use std::collections::BTreeSet;
 
-use ember_domain::{DEFAULT_PROJECT_ID, NewProject, Project, ProjectCounter};
+use ember_domain::{DEFAULT_PROJECT_ID, NewProject, Project, ProjectCounter, may_take, run_of};
 
 use crate::projects::{
     ContentKind, ProjectStore, accepted_with, count_projects, default_project, no_free_slug,
     prepare_project, project_exists,
 };
-use crate::repo::{Repository, apply_thread_update, filter_memories, is_poll_claimable};
+use crate::repo::{
+    POLL_TASK_LIMIT, Polled, Repository, apply_thread_update, claimable_at_of, filter_memories,
+    is_claimable_at,
+};
 
 const PREVIEW_MAX_BYTES: usize = 160;
 
@@ -40,6 +43,26 @@ struct StoreState {
     project_slugs: HashSet<String>,
     project_counter: Option<ProjectCounter>,
     accepted_files: BTreeSet<String>,
+    task_runs: HashMap<String, TaskRun>,
+    presence: HashMap<String, AgentPresence>,
+}
+
+impl InMemoryRepository {
+    /// Stores a project as it is. No endpoint archives a project yet, so tests
+    /// put one here.
+    pub async fn insert_project(&self, project: Project) {
+        let mut state = self.state.write().await;
+        state.projects.insert(project.id.clone(), project);
+    }
+}
+
+impl StoreState {
+    /// Writes the run record of a task, under the lock of the write of the task.
+    fn index(&mut self, task: &Task) {
+        let agents: Vec<AgentProfile> = self.agents.values().cloned().collect();
+        self.task_runs
+            .insert(task.id.clone(), run_of(task, &agents));
+    }
 }
 
 /// Thread-safe in-memory [`Repository`] for local development and unit tests.
@@ -174,19 +197,40 @@ impl Repository for InMemoryRepository {
         Ok(updated)
     }
 
-    async fn touch_agent_poll(
+    async fn mark_mentions_read(
         &self,
         agent_id: &str,
-        now: DateTime<Utc>,
-    ) -> Result<AgentProfile, DomainError> {
+        read_up_to: DateTime<Utc>,
+    ) -> Result<(), DomainError> {
         let mut state = self.state.write().await;
-        let profile = state
+        let agent = state
             .agents
             .get_mut(agent_id)
             .ok_or_else(|| DomainError::NotFound(format!("agent {agent_id}")))?;
-        profile.last_polled_at = Some(now);
-        profile.updated_at = now;
-        Ok(profile.clone())
+        agent.mentions_read_at = Some(read_up_to);
+        Ok(())
+    }
+
+    async fn put_presence(
+        &self,
+        agent_id: &str,
+        presence: AgentPresence,
+    ) -> Result<(), DomainError> {
+        let mut state = self.state.write().await;
+        state.presence.insert(agent_id.to_owned(), presence);
+        Ok(())
+    }
+
+    async fn get_presence(&self, agent_id: &str) -> Result<Option<AgentPresence>, DomainError> {
+        Ok(self.state.read().await.presence.get(agent_id).copied())
+    }
+
+    async fn list_presence(&self) -> Result<HashMap<String, AgentPresence>, DomainError> {
+        Ok(self.state.read().await.presence.clone())
+    }
+
+    async fn get_task_run(&self, task_id: &str) -> Result<Option<TaskRun>, DomainError> {
+        Ok(self.state.read().await.task_runs.get(task_id).cloned())
     }
 
     async fn create_thread(&self, thread: Thread) -> Result<Thread, DomainError> {
@@ -366,6 +410,7 @@ impl Repository for InMemoryRepository {
             )));
         }
         state.tasks.insert(task.id.clone(), task.clone());
+        state.index(&task);
         Ok(task)
     }
 
@@ -399,18 +444,45 @@ impl Repository for InMemoryRepository {
 
     async fn poll_claimable_tasks(
         &self,
-        agent: AgentScope<'_>,
+        agent: &AgentProfile,
         now: DateTime<Utc>,
-    ) -> Result<Vec<Task>, DomainError> {
-        let state = self.state.read().await;
-        let mut tasks: Vec<Task> = state
-            .tasks
-            .values()
-            .filter(|t| is_poll_claimable(t, agent, now))
-            .cloned()
+    ) -> Result<Polled, DomainError> {
+        let mut state = self.state.write().await;
+        let mut offered: Vec<(DateTime<Utc>, String)> = state
+            .task_runs
+            .iter()
+            .filter(|(_, run)| run.poll_keys.contains(&agent.id))
+            .filter_map(|(id, run)| Some((run.claimable_at.filter(|at| *at <= now)?, id.clone())))
             .collect();
-        tasks.sort_by_key(|a| a.created_at);
-        Ok(tasks)
+        offered.sort();
+        offered.truncate(POLL_TASK_LIMIT);
+        let mut polled = Polled {
+            // The records and their tasks. A query costs one read at least.
+            documents_read: offered.len().max(1) + offered.len(),
+            tasks: Vec::new(),
+        };
+        for (_, id) in offered {
+            let state = &mut *state;
+            match state.tasks.get(&id) {
+                Some(task) if may_take(task, agent) => {
+                    if is_claimable_at(task, now) {
+                        polled.tasks.push(task.clone());
+                    }
+                    // A record that says something else would be found again.
+                    if let Some(run) = state.task_runs.get_mut(&id) {
+                        run.claimable_at = claimable_at_of(task, Some(run), None, now);
+                        run.status = task.status;
+                    }
+                }
+                _ => {
+                    if let Some(run) = state.task_runs.get_mut(&id) {
+                        run.poll_keys.retain(|key| key != &agent.id);
+                    }
+                }
+            }
+        }
+        polled.tasks.sort_by_key(|a| a.created_at);
+        Ok(polled)
     }
 
     async fn claim_task(
@@ -432,7 +504,9 @@ impl Repository for InMemoryRepository {
         task.claimed_by_agent_id = Some(agent.id.to_owned());
         task.lease_expires_at = Some(now + Duration::seconds(clamped as i64));
         task.updated_at = now;
-        Ok(task.clone())
+        let task = task.clone();
+        state.index(&task);
+        Ok(task)
     }
 
     async fn checkpoint_task(
@@ -457,7 +531,9 @@ impl Repository for InMemoryRepository {
         let lease = clamp_lease_secs(req.lease_secs);
         task.lease_expires_at = Some(now + Duration::seconds(lease as i64));
         task.updated_at = now;
-        Ok(task.clone())
+        let task = task.clone();
+        state.index(&task);
+        Ok(task)
     }
 
     async fn request_task_approval(
@@ -483,7 +559,9 @@ impl Repository for InMemoryRepository {
             requested_at: now,
         });
         task.updated_at = now;
-        Ok(task.clone())
+        let task = task.clone();
+        state.index(&task);
+        Ok(task)
     }
 
     async fn decide_task_approval(
@@ -522,7 +600,9 @@ impl Repository for InMemoryRepository {
         task.claimed_by_agent_id = None;
         task.lease_expires_at = None;
         task.updated_at = now;
-        Ok(task.clone())
+        let task = task.clone();
+        state.index(&task);
+        Ok(task)
     }
 
     async fn complete_task(
@@ -544,7 +624,9 @@ impl Repository for InMemoryRepository {
         task.artifact_ids = req.artifact_ids;
         task.lease_expires_at = None;
         task.updated_at = now;
-        Ok(task.clone())
+        let task = task.clone();
+        state.index(&task);
+        Ok(task)
     }
 
     async fn fail_task(
@@ -565,7 +647,9 @@ impl Repository for InMemoryRepository {
         task.error_msg = Some(req.error_msg);
         task.lease_expires_at = None;
         task.updated_at = now;
-        Ok(task.clone())
+        let task = task.clone();
+        state.index(&task);
+        Ok(task)
     }
 
     async fn cancel_task(&self, task_id: &str, now: DateTime<Utc>) -> Result<Task, DomainError> {
@@ -584,7 +668,9 @@ impl Repository for InMemoryRepository {
         task.claimed_by_agent_id = None;
         task.lease_expires_at = None;
         task.updated_at = now;
-        Ok(task.clone())
+        let task = task.clone();
+        state.index(&task);
+        Ok(task)
     }
 
     async fn put_memory(
@@ -847,6 +933,14 @@ mod tests {
         }
     }
 
+    fn sample_agent(id: &str) -> AgentProfile {
+        serde_json::from_value(json!({
+            "id": id, "name": id, "slug": id, "status": "active", "key_prefix": "emb_",
+            "created_at": Utc::now(), "updated_at": Utc::now(),
+        }))
+        .expect("agent")
+    }
+
     fn general(id: &str) -> AgentScope<'_> {
         AgentScope {
             id,
@@ -935,6 +1029,17 @@ mod tests {
     async fn approval_resume_and_rejection_flows() {
         let repo = InMemoryRepository::new();
         let now = Utc::now();
+        for id in ["agent-a", "agent-b"] {
+            let (_, key_prefix, key_hash) = generate_api_key();
+            let secret = AgentSecret {
+                agent_id: id.into(),
+                key_hash,
+                key_prefix,
+                created_at: now,
+                revoked_at: None,
+            };
+            repo.create_agent(sample_agent(id), secret).await.unwrap();
+        }
         repo.create_task(sample_task("task-approve", "thread-1", 5, None))
             .await
             .unwrap();
@@ -977,15 +1082,15 @@ mod tests {
 
         // agent-a sees it in poll_claimable_tasks; agent-b does not.
         let for_a = repo
-            .poll_claimable_tasks(general("agent-a"), now + Duration::seconds(3))
+            .poll_claimable_tasks(&sample_agent("agent-a"), now + Duration::seconds(3))
             .await
             .unwrap();
-        assert_eq!(for_a.len(), 1);
+        assert_eq!(for_a.tasks.len(), 1);
         let for_b = repo
-            .poll_claimable_tasks(general("agent-b"), now + Duration::seconds(3))
+            .poll_claimable_tasks(&sample_agent("agent-b"), now + Duration::seconds(3))
             .await
             .unwrap();
-        assert!(for_b.is_empty());
+        assert!(for_b.tasks.is_empty());
 
         // Rejection path transitions to Cancelled.
         repo.create_task(sample_task("task-reject", "thread-1", 5, None))
@@ -1061,6 +1166,8 @@ mod tests {
             created_at: now,
             updated_at: now,
             revoked_at: None,
+            mentions_read_at: None,
+            machine_id: None,
         };
         let secret = AgentSecret {
             agent_id: "agent-1".into(),
@@ -1148,5 +1255,68 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(hits.len(), 1);
+    }
+
+    async fn polled(repo: &InMemoryRepository, id: &str, now: DateTime<Utc>) -> Vec<String> {
+        let agent = repo.get_agent(id).await.unwrap();
+        let found = repo.poll_claimable_tasks(&agent, now).await.unwrap();
+        found.tasks.into_iter().map(|t| t.id).collect()
+    }
+
+    /// Ten records that offer what cannot be claimed do not hide the task behind
+    /// them for longer than one poll. The tasks are changed as an older version
+    /// would: without their records.
+    #[tokio::test]
+    async fn stale_records_do_not_block_the_tasks_behind_them() {
+        let repo = InMemoryRepository::new();
+        for id in ["agent-a", "agent-b"] {
+            let (_, _, hash) = generate_api_key();
+            let secret = AgentSecret {
+                agent_id: id.into(),
+                key_hash: hash,
+                key_prefix: "emb_".into(),
+                created_at: Utc::now(),
+                revoked_at: None,
+            };
+            repo.create_agent(sample_agent(id), secret).await.unwrap();
+        }
+        let stale: Vec<String> = (0..POLL_TASK_LIMIT).map(|i| format!("s{i}")).collect();
+        for id in stale.iter().map(String::as_str).chain(["behind"]) {
+            repo.create_task(sample_task(id, "thread-1", 5, None))
+                .await
+                .unwrap();
+        }
+        let now = Utc::now() + Duration::seconds(1);
+        let lease = now + Duration::seconds(600);
+        for id in &stale {
+            let mut state = repo.state.write().await;
+            let task = state.tasks.get_mut(id).unwrap();
+            task.status = TaskStatus::Running;
+            task.claimed_by_agent_id = Some("agent-b".into());
+            task.lease_expires_at = Some(lease);
+        }
+
+        assert!(polled(&repo, "agent-a", now).await.is_empty());
+        assert_eq!(polled(&repo, "agent-a", now).await, ["behind"]);
+        repo.claim_task("behind", general("agent-a"), 3600, now)
+            .await
+            .unwrap();
+        let mut found = polled(&repo, "agent-a", lease + Duration::seconds(1)).await;
+        found.sort();
+        assert_eq!(found, stale);
+
+        // A running task without a lease can be claimed again.
+        repo.state
+            .write()
+            .await
+            .tasks
+            .get_mut("s0")
+            .unwrap()
+            .lease_expires_at = None;
+        let found = polled(&repo, "agent-a", lease + Duration::seconds(2)).await;
+        assert!(found.contains(&"s0".to_owned()), "{found:?}");
+        repo.claim_task("s0", general("agent-a"), 60, now)
+            .await
+            .unwrap();
     }
 }

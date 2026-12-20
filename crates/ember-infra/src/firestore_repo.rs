@@ -1,22 +1,23 @@
 use async_trait::async_trait;
 use chrono::{DateTime, Duration, Utc};
 use ember_domain::{
-    AgentProfile, AgentScope, AgentSecret, AgentStatus, ApprovalDecision, ApprovalRequest,
-    AskApprovalRequest, CheckpointTaskRequest, CompleteTaskRequest, DecideApprovalRequest,
-    DeviceRegistration, DomainError, FailTaskRequest, MemoryActor, MemoryEntry, MemoryQuery,
-    Message, Task, TaskStatus, Thread, UpdateThreadRequest, authorize_memory_delete,
-    authorize_memory_put, authorize_memory_update, can_claim_task, clamp_lease_secs,
-    device_id_for_token, ensure_running_by, truncate_fcm_text, validate_next_step, verify_hash_ct,
+    AgentPresence, AgentProfile, AgentScope, AgentSecret, AgentStatus, ApprovalDecision,
+    ApprovalRequest, AskApprovalRequest, CheckpointTaskRequest, CompleteTaskRequest,
+    DecideApprovalRequest, DeviceRegistration, DomainError, FailTaskRequest, MemoryActor,
+    MemoryEntry, MemoryQuery, Message, Task, TaskRun, TaskStatus, Thread, UpdateThreadRequest,
+    authorize_memory_delete, authorize_memory_put, authorize_memory_update, can_claim_task,
+    clamp_lease_secs, device_id_for_token, ensure_running_by, truncate_fcm_text,
+    validate_next_step, verify_hash_ct,
 };
 use firestore::errors::FirestoreError;
 use firestore::{
     FirestoreConsistencySelector, FirestoreDb, FirestoreDbOptions, FirestoreQueryCollection,
-    FirestoreQueryDirection, FirestoreTransaction, FirestoreWritePrecondition,
+    FirestoreQueryDirection, FirestoreTimestamp, FirestoreTransaction, FirestoreWritePrecondition,
 };
 use gcloud_sdk::{ExternalJwtFunctionSource, SecretValue, Token, TokenSourceType};
 use uuid::Uuid;
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::hash::{DefaultHasher, Hash, Hasher};
 use std::sync::Arc;
 
@@ -26,18 +27,25 @@ use ember_domain::{
     DEFAULT_PROJECT_ID, NewProject, Project, ProjectCounter, can_be_document_id, ensure_assignable,
     same_project,
 };
+use ember_domain::{PollState, may_take, run_of};
 
 use crate::projects::{
     ContentKind, ProjectStore, accepted_with, count_projects, default_project, no_free_slug,
     prepare_project, project_exists,
 };
-use crate::repo::{Repository, apply_thread_update, filter_memories, is_poll_claimable};
+use crate::repo::{
+    POLL_TASK_LIMIT, Polled, Repository, apply_thread_update, claimable_at_of, filter_memories,
+    is_claimable_at,
+};
 
 const COL_AGENTS: &str = "agents";
 const COL_AGENT_SECRETS: &str = "agent_secrets";
 const COL_THREADS: &str = "threads";
 const COL_MESSAGES: &str = "messages";
 const COL_TASKS: &str = "tasks";
+/// The index of each task for the poll. Only the server reads or writes it.
+const COL_TASK_RUNS: &str = "task_runs";
+const COL_AGENT_PRESENCE: &str = "agent_presence";
 const COL_MEMORIES: &str = "memories";
 const COL_USERS: &str = "users";
 const COL_DEVICES: &str = "devices";
@@ -233,7 +241,7 @@ impl FirestoreRepository {
         &self,
         task_id: &str,
         agent: Option<AgentScope<'_>>,
-    ) -> Result<(FirestoreTransaction<'_>, Task), DomainError> {
+    ) -> Result<(FirestoreTransaction<'_>, FirestoreDb, Task), DomainError> {
         let checked = |found: Option<Task>| {
             let task = found.ok_or_else(|| DomainError::NotFound(format!("task {task_id}")))?;
             if let Some(agent) = agent {
@@ -246,7 +254,7 @@ impl FirestoreRepository {
         }
         let (tx, tx_db) = self.begin_tx().await?;
         match read_in(&tx_db, COL_TASKS, task_id).await.and_then(checked) {
-            Ok(task) => Ok((tx, task)),
+            Ok(task) => Ok((tx, tx_db, task)),
             Err(err) => {
                 let _ = tx.rollback().await;
                 Err(err)
@@ -812,6 +820,8 @@ impl FirestoreRepository {
             }
         }
         self.stage_new(tx, COL_TASKS, &task.id, &task)?;
+        let agents = self.agents_for(tx_db, &task).await?;
+        self.stage_run(tx, &task.id, &run_of(&task, &agents))?;
         Ok(Ok(Staged::New(task)))
     }
 
@@ -1161,26 +1171,72 @@ impl Repository for FirestoreRepository {
         retry_contention(|| self.try_revoke_agent(agent_id, now)).await?
     }
 
-    async fn touch_agent_poll(
+    async fn mark_mentions_read(
         &self,
         agent_id: &str,
-        now: DateTime<Utc>,
-    ) -> Result<AgentProfile, DomainError> {
-        let mut profile = self.get_agent(agent_id).await?;
-        profile.last_polled_at = Some(now);
-        profile.updated_at = now;
-        // Only these two fields: the rest of what was read may be stale by now.
+        read_up_to: DateTime<Utc>,
+    ) -> Result<(), DomainError> {
+        // Only this field: the rest of the record may have changed since the poll.
         self.db
             .fluent()
             .update()
-            .fields(["last_polled_at", "updated_at"])
+            .fields(["mentions_read_at"])
             .in_col(COL_AGENTS)
             .precondition(FirestoreWritePrecondition::Exists(true))
             .document_id(agent_id)
-            .object(&profile)
-            .execute::<AgentProfile>()
+            .object(&MentionCursor {
+                mentions_read_at: read_up_to,
+            })
+            .execute::<serde_json::Value>()
             .await
+            .map(drop)
             .map_err(map_fs_err)
+    }
+
+    async fn put_presence(
+        &self,
+        agent_id: &str,
+        presence: AgentPresence,
+    ) -> Result<(), DomainError> {
+        // A field of the mask that is absent is removed; other fields stay.
+        self.db
+            .fluent()
+            .update()
+            .fields(["last_seen_at", "state", "slots"])
+            .in_col(COL_AGENT_PRESENCE)
+            .document_id(agent_id)
+            .object(&StoredPresence::from(presence))
+            .execute::<StoredPresence>()
+            .await
+            .map(drop)
+            .map_err(map_fs_err)
+    }
+
+    async fn get_presence(&self, agent_id: &str) -> Result<Option<AgentPresence>, DomainError> {
+        let stored: Option<StoredPresence> =
+            read_in(&self.db, COL_AGENT_PRESENCE, agent_id).await?;
+        Ok(stored.map(Into::into))
+    }
+
+    async fn list_presence(&self) -> Result<HashMap<String, AgentPresence>, DomainError> {
+        let stored: Vec<StoredPresence> = self
+            .db
+            .fluent()
+            .select()
+            .from(COL_AGENT_PRESENCE)
+            .obj()
+            .query()
+            .await
+            .map_err(map_fs_err)?;
+        Ok(stored
+            .into_iter()
+            .filter_map(|doc| Some((doc.id.clone()?, doc.into())))
+            .collect())
+    }
+
+    async fn get_task_run(&self, task_id: &str) -> Result<Option<TaskRun>, DomainError> {
+        let stored: Option<StoredRun> = read_in(&self.db, COL_TASK_RUNS, task_id).await?;
+        Ok(stored.map(|stored| stored.run()))
     }
 
     // -------------------------------------------------------------------------
@@ -1369,24 +1425,50 @@ impl Repository for FirestoreRepository {
 
     async fn poll_claimable_tasks(
         &self,
-        agent: AgentScope<'_>,
+        agent: &AgentProfile,
         now: DateTime<Utc>,
-    ) -> Result<Vec<Task>, DomainError> {
-        let tasks: Vec<Task> = self
+    ) -> Result<Polled, DomainError> {
+        let records: Vec<StoredRun> = self
             .db
             .fluent()
             .select()
-            .from(COL_TASKS)
+            .from(COL_TASK_RUNS)
+            .filter(|q| {
+                q.for_all([
+                    q.field("poll_keys").array_contains(&agent.id),
+                    q.field("claimable_at")
+                        .less_than_or_equal(FirestoreTimestamp(now)),
+                ])
+            })
+            .order_by([("claimable_at", FirestoreQueryDirection::Ascending)])
+            .limit(POLL_TASK_LIMIT as u32)
             .obj()
             .query()
             .await
             .map_err(map_fs_err)?;
-        let mut claimable: Vec<Task> = tasks
-            .into_iter()
-            .filter(|t| is_poll_claimable(t, agent, now))
-            .collect();
-        claimable.sort_by_key(|a| a.created_at);
-        Ok(claimable)
+        // A query costs one read at least.
+        let mut polled = Polled {
+            documents_read: records.len().max(1),
+            tasks: Vec::new(),
+        };
+        for record in records {
+            let Some(id) = record.id.as_deref() else {
+                continue;
+            };
+            polled.documents_read += 1;
+            // The record only finds the task, which says what is true.
+            match read_in::<Task>(&self.db, COL_TASKS, id).await? {
+                Some(task) if may_take(&task, agent) => {
+                    self.correct_record(id, &record, &task, now).await;
+                    if is_claimable_at(&task, now) {
+                        polled.tasks.push(task);
+                    }
+                }
+                _ => self.drop_poll_key(id, &record, &agent.id).await,
+            }
+        }
+        polled.tasks.sort_by_key(|a| a.created_at);
+        Ok(polled)
     }
 
     async fn claim_task(
@@ -1396,7 +1478,7 @@ impl Repository for FirestoreRepository {
         lease_secs: u64,
         now: DateTime<Utc>,
     ) -> Result<Task, DomainError> {
-        let (mut tx, mut task) = self.begin_task_tx(task_id, Some(agent)).await?;
+        let (tx, tx_db, mut task) = self.begin_task_tx(task_id, Some(agent)).await?;
 
         if let Err(err) = can_claim_task(&task, agent.id, now) {
             let _ = tx.rollback().await;
@@ -1409,21 +1491,7 @@ impl Repository for FirestoreRepository {
         task.lease_expires_at = Some(now + Duration::seconds(clamped as i64));
         task.updated_at = now;
 
-        if let Err(err) = self
-            .db
-            .fluent()
-            .update()
-            .in_col(COL_TASKS)
-            .document_id(task_id)
-            .object(&task)
-            .add_to_transaction(&mut tx)
-        {
-            let _ = tx.rollback().await;
-            return Err(map_fs_err(err));
-        }
-
-        tx.commit().await.map_err(map_fs_err)?;
-        Ok(task)
+        self.commit_task(tx, &tx_db, task).await
     }
 
     async fn checkpoint_task(
@@ -1433,7 +1501,7 @@ impl Repository for FirestoreRepository {
         req: CheckpointTaskRequest,
         now: DateTime<Utc>,
     ) -> Result<Task, DomainError> {
-        let (mut tx, mut task) = self.begin_task_tx(task_id, Some(agent)).await?;
+        let (tx, tx_db, mut task) = self.begin_task_tx(task_id, Some(agent)).await?;
 
         if let Err(err) = ensure_running_by(&task, agent.id) {
             let _ = tx.rollback().await;
@@ -1455,21 +1523,7 @@ impl Repository for FirestoreRepository {
         task.lease_expires_at = Some(now + Duration::seconds(lease as i64));
         task.updated_at = now;
 
-        if let Err(err) = self
-            .db
-            .fluent()
-            .update()
-            .in_col(COL_TASKS)
-            .document_id(task_id)
-            .object(&task)
-            .add_to_transaction(&mut tx)
-        {
-            let _ = tx.rollback().await;
-            return Err(map_fs_err(err));
-        }
-
-        tx.commit().await.map_err(map_fs_err)?;
-        Ok(task)
+        self.commit_task(tx, &tx_db, task).await
     }
 
     async fn request_task_approval(
@@ -1479,7 +1533,7 @@ impl Repository for FirestoreRepository {
         req: AskApprovalRequest,
         now: DateTime<Utc>,
     ) -> Result<Task, DomainError> {
-        let (mut tx, mut task) = self.begin_task_tx(task_id, Some(agent)).await?;
+        let (tx, tx_db, mut task) = self.begin_task_tx(task_id, Some(agent)).await?;
 
         if let Err(err) = ensure_running_by(&task, agent.id) {
             let _ = tx.rollback().await;
@@ -1496,21 +1550,7 @@ impl Repository for FirestoreRepository {
         });
         task.updated_at = now;
 
-        if let Err(err) = self
-            .db
-            .fluent()
-            .update()
-            .in_col(COL_TASKS)
-            .document_id(task_id)
-            .object(&task)
-            .add_to_transaction(&mut tx)
-        {
-            let _ = tx.rollback().await;
-            return Err(map_fs_err(err));
-        }
-
-        tx.commit().await.map_err(map_fs_err)?;
-        Ok(task)
+        self.commit_task(tx, &tx_db, task).await
     }
 
     async fn decide_task_approval(
@@ -1520,7 +1560,7 @@ impl Repository for FirestoreRepository {
         req: DecideApprovalRequest,
         now: DateTime<Utc>,
     ) -> Result<Task, DomainError> {
-        let (mut tx, mut task) = self.begin_task_tx(task_id, None).await?;
+        let (tx, tx_db, mut task) = self.begin_task_tx(task_id, None).await?;
 
         if task.status != TaskStatus::WaitingApproval {
             let _ = tx.rollback().await;
@@ -1549,21 +1589,7 @@ impl Repository for FirestoreRepository {
         task.lease_expires_at = None;
         task.updated_at = now;
 
-        if let Err(err) = self
-            .db
-            .fluent()
-            .update()
-            .in_col(COL_TASKS)
-            .document_id(task_id)
-            .object(&task)
-            .add_to_transaction(&mut tx)
-        {
-            let _ = tx.rollback().await;
-            return Err(map_fs_err(err));
-        }
-
-        tx.commit().await.map_err(map_fs_err)?;
-        Ok(task)
+        self.commit_task(tx, &tx_db, task).await
     }
 
     async fn complete_task(
@@ -1573,7 +1599,7 @@ impl Repository for FirestoreRepository {
         req: CompleteTaskRequest,
         now: DateTime<Utc>,
     ) -> Result<Task, DomainError> {
-        let (mut tx, mut task) = self.begin_task_tx(task_id, Some(agent)).await?;
+        let (tx, tx_db, mut task) = self.begin_task_tx(task_id, Some(agent)).await?;
 
         if let Err(err) = ensure_running_by(&task, agent.id) {
             let _ = tx.rollback().await;
@@ -1586,21 +1612,7 @@ impl Repository for FirestoreRepository {
         task.lease_expires_at = None;
         task.updated_at = now;
 
-        if let Err(err) = self
-            .db
-            .fluent()
-            .update()
-            .in_col(COL_TASKS)
-            .document_id(task_id)
-            .object(&task)
-            .add_to_transaction(&mut tx)
-        {
-            let _ = tx.rollback().await;
-            return Err(map_fs_err(err));
-        }
-
-        tx.commit().await.map_err(map_fs_err)?;
-        Ok(task)
+        self.commit_task(tx, &tx_db, task).await
     }
 
     async fn fail_task(
@@ -1610,7 +1622,7 @@ impl Repository for FirestoreRepository {
         req: FailTaskRequest,
         now: DateTime<Utc>,
     ) -> Result<Task, DomainError> {
-        let (mut tx, mut task) = self.begin_task_tx(task_id, Some(agent)).await?;
+        let (tx, tx_db, mut task) = self.begin_task_tx(task_id, Some(agent)).await?;
 
         if let Err(err) = ensure_running_by(&task, agent.id) {
             let _ = tx.rollback().await;
@@ -1622,25 +1634,11 @@ impl Repository for FirestoreRepository {
         task.lease_expires_at = None;
         task.updated_at = now;
 
-        if let Err(err) = self
-            .db
-            .fluent()
-            .update()
-            .in_col(COL_TASKS)
-            .document_id(task_id)
-            .object(&task)
-            .add_to_transaction(&mut tx)
-        {
-            let _ = tx.rollback().await;
-            return Err(map_fs_err(err));
-        }
-
-        tx.commit().await.map_err(map_fs_err)?;
-        Ok(task)
+        self.commit_task(tx, &tx_db, task).await
     }
 
     async fn cancel_task(&self, task_id: &str, now: DateTime<Utc>) -> Result<Task, DomainError> {
-        let (mut tx, mut task) = self.begin_task_tx(task_id, None).await?;
+        let (tx, tx_db, mut task) = self.begin_task_tx(task_id, None).await?;
 
         if task.status.is_terminal() {
             let _ = tx.rollback().await;
@@ -1655,21 +1653,7 @@ impl Repository for FirestoreRepository {
         task.lease_expires_at = None;
         task.updated_at = now;
 
-        if let Err(err) = self
-            .db
-            .fluent()
-            .update()
-            .in_col(COL_TASKS)
-            .document_id(task_id)
-            .object(&task)
-            .add_to_transaction(&mut tx)
-        {
-            let _ = tx.rollback().await;
-            return Err(map_fs_err(err));
-        }
-
-        tx.commit().await.map_err(map_fs_err)?;
-        Ok(task)
+        self.commit_task(tx, &tx_db, task).await
     }
 
     // -------------------------------------------------------------------------
@@ -1771,6 +1755,229 @@ impl Repository for FirestoreRepository {
             outcome = outcome.and(self.delete_device(&dev.uid, &dev.id).await);
         }
         outcome
+    }
+}
+
+/// The fields of a run record that follow from its task. A write changes only
+/// these: a later version keeps the claim of a run in the same document.
+const RUN_FIELDS: [&str; 4] = ["project_id", "status", "poll_keys", "claimable_at"];
+
+#[derive(serde::Serialize, serde::Deserialize)]
+struct StoredRun {
+    #[serde(default, rename = "_firestore_id", skip_serializing)]
+    id: Option<String>,
+    #[serde(default, rename = "_firestore_updated", skip_serializing)]
+    stored_at: Option<DateTime<Utc>>,
+    project_id: String,
+    status: TaskStatus,
+    #[serde(default)]
+    poll_keys: Vec<String>,
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        with = "firestore::serialize_as_optional_timestamp"
+    )]
+    claimable_at: Option<DateTime<Utc>>,
+    /// Of a claim of a later version. Never written here.
+    #[serde(
+        default,
+        skip_serializing,
+        with = "firestore::serialize_as_optional_timestamp"
+    )]
+    lease_expires_at: Option<DateTime<Utc>>,
+}
+
+impl From<&TaskRun> for StoredRun {
+    fn from(run: &TaskRun) -> Self {
+        Self {
+            id: None,
+            stored_at: None,
+            project_id: run.project_id.clone(),
+            status: run.status,
+            poll_keys: run.poll_keys.clone(),
+            claimable_at: run.claimable_at,
+            lease_expires_at: None,
+        }
+    }
+}
+
+impl StoredRun {
+    fn run(&self) -> TaskRun {
+        TaskRun {
+            project_id: self.project_id.clone(),
+            status: self.status,
+            poll_keys: self.poll_keys.clone(),
+            claimable_at: self.claimable_at,
+        }
+    }
+}
+
+#[derive(serde::Serialize, serde::Deserialize)]
+struct StoredPresence {
+    #[serde(default, rename = "_firestore_id", skip_serializing)]
+    id: Option<String>,
+    #[serde(with = "firestore::serialize_as_timestamp")]
+    last_seen_at: DateTime<Utc>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    state: Option<PollState>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    slots: Option<u8>,
+}
+
+impl From<AgentPresence> for StoredPresence {
+    fn from(presence: AgentPresence) -> Self {
+        Self {
+            id: None,
+            last_seen_at: presence.last_seen_at,
+            state: presence.state,
+            slots: presence.slots,
+        }
+    }
+}
+
+impl From<StoredPresence> for AgentPresence {
+    fn from(stored: StoredPresence) -> Self {
+        Self {
+            last_seen_at: stored.last_seen_at,
+            state: stored.state,
+            slots: stored.slots,
+        }
+    }
+}
+
+#[derive(serde::Serialize, serde::Deserialize)]
+struct MentionCursor {
+    mentions_read_at: DateTime<Utc>,
+}
+
+impl FirestoreRepository {
+    /// The agents that could be in the `poll_keys` of `task`, read in the
+    /// transaction of `tx_db`.
+    async fn agents_for(
+        &self,
+        tx_db: &FirestoreDb,
+        task: &Task,
+    ) -> Result<Vec<AgentProfile>, DomainError> {
+        if task.status.is_terminal() {
+            return Ok(Vec::new());
+        }
+        match task.assigned_agent_id.as_deref() {
+            Some(id) if can_be_document_id(id) => {
+                Ok(read_in(tx_db, COL_AGENTS, id).await?.into_iter().collect())
+            }
+            Some(_) => Ok(Vec::new()),
+            // By status alone: an agent from before projects has no field.
+            None => tx_db
+                .fluent()
+                .select()
+                .from(COL_AGENTS)
+                .filter(|q| q.field("status").eq("active"))
+                .obj()
+                .query()
+                .await
+                .map_err(map_fs_err),
+        }
+    }
+
+    fn stage_run(
+        &self,
+        tx: &mut FirestoreTransaction<'_>,
+        task_id: &str,
+        run: &TaskRun,
+    ) -> Result<(), DomainError> {
+        self.db
+            .fluent()
+            .update()
+            .fields(RUN_FIELDS)
+            .in_col(COL_TASK_RUNS)
+            .document_id(task_id)
+            .object(&StoredRun::from(run))
+            .add_to_transaction(tx)
+            .map(drop)
+            .map_err(map_fs_err)
+    }
+
+    async fn stage_task_write(
+        &self,
+        tx: &mut FirestoreTransaction<'_>,
+        tx_db: &FirestoreDb,
+        task: &Task,
+    ) -> Result<(), DomainError> {
+        let agents = self.agents_for(tx_db, task).await?;
+        self.db
+            .fluent()
+            .update()
+            .in_col(COL_TASKS)
+            .document_id(&task.id)
+            .object(task)
+            .add_to_transaction(tx)
+            .map_err(map_fs_err)?;
+        self.stage_run(tx, &task.id, &run_of(task, &agents))
+    }
+
+    /// The one way a changed task is stored: with its run record, in the
+    /// transaction that read it. Ends the transaction.
+    async fn commit_task(
+        &self,
+        mut tx: FirestoreTransaction<'_>,
+        tx_db: &FirestoreDb,
+        task: Task,
+    ) -> Result<Task, DomainError> {
+        if let Err(err) = self.stage_task_write(&mut tx, tx_db, &task).await {
+            let _ = tx.rollback().await;
+            return Err(err);
+        }
+        tx.commit().await.map_err(map_fs_err)?;
+        Ok(task)
+    }
+
+    /// Takes an agent that may not take the task out of its record, so that the
+    /// record is in the way only once.
+    async fn drop_poll_key(&self, task_id: &str, record: &StoredRun, agent_id: &str) {
+        let mut run = record.run();
+        run.poll_keys.retain(|key| key != agent_id);
+        self.repair_run(task_id, record, &["poll_keys"], &run).await;
+    }
+
+    /// Writes the status and `claimable_at` that follow from `task`, if the
+    /// record says something else. Else a task that cannot be claimed yet would
+    /// stay in front of those that can.
+    async fn correct_record(
+        &self,
+        task_id: &str,
+        record: &StoredRun,
+        task: &Task,
+        now: DateTime<Utc>,
+    ) {
+        let mut run = record.run();
+        run.claimable_at = claimable_at_of(task, Some(&run), record.lease_expires_at, now);
+        run.status = task.status;
+        if run != record.run() {
+            self.repair_run(task_id, record, &["status", "claimable_at"], &run)
+                .await;
+        }
+    }
+
+    /// Writes `fields` of a record that has not changed since it was read.
+    async fn repair_run(&self, task_id: &str, record: &StoredRun, fields: &[&str], run: &TaskRun) {
+        let Ok(unchanged) = unchanged_since(record.stored_at) else {
+            return;
+        };
+        let written = self
+            .db
+            .fluent()
+            .update()
+            .fields(fields.iter().copied())
+            .in_col(COL_TASK_RUNS)
+            .precondition(unchanged)
+            .document_id(task_id)
+            .object(&StoredRun::from(run))
+            .execute::<serde_json::Value>()
+            .await;
+        if let Err(err) = written {
+            // The next poll tries again.
+            tracing::debug!(error = %err, "a run record was not repaired");
+        }
     }
 }
 
@@ -2179,6 +2386,10 @@ impl ProjectStore for FirestoreRepository {
 }
 
 #[cfg(test)]
+#[path = "firestore_repo/run_write_tests.rs"]
+mod run_write_tests;
+
+#[cfg(test)]
 #[path = "firestore_repo/backfill_write_tests.rs"]
 mod backfill_write_tests;
 
@@ -2355,5 +2566,135 @@ mod tests {
         };
         let (first, second) = tokio::join!(writer(0), writer(1));
         assert_eq!((first, second), (Ok(()), Ok(())));
+    }
+}
+
+/// What `backfill-runs` did with one task.
+#[derive(Debug, Default)]
+pub(crate) struct RunStep {
+    pub(crate) created: bool,
+    pub(crate) changed: bool,
+    /// Of the task, if there is one.
+    pub(crate) status: Option<TaskStatus>,
+}
+
+/// The statuses that have work left.
+const OPEN_STATUSES: [&str; 3] = ["queued", "running", "waiting_approval"];
+
+/// The run record to write, if the stored one does not follow from the task.
+/// `None` also for an ended task that never had one.
+fn backfilled(
+    task: &Task,
+    stored: Option<&StoredRun>,
+    agents: &[AgentProfile],
+    now: DateTime<Utc>,
+) -> Option<TaskRun> {
+    if stored.is_none() && task.status.is_terminal() {
+        return None;
+    }
+    let mut run = run_of(task, agents);
+    run.claimable_at = claimable_at_of(
+        task,
+        stored.map(StoredRun::run).as_ref(),
+        stored.and_then(|stored| stored.lease_expires_at),
+        now,
+    );
+    (stored.map(StoredRun::run).as_ref() != Some(&run)).then_some(run)
+}
+
+fn run_step(task: Option<&Task>, stored: bool, run: Option<&TaskRun>) -> RunStep {
+    RunStep {
+        created: run.is_some() && !stored,
+        changed: run.is_some() && stored,
+        status: task.map(|task| task.status),
+    }
+}
+
+impl FirestoreRepository {
+    /// Every task that is open, and every task whose record says it is.
+    pub(crate) async fn open_task_ids(&self) -> Result<BTreeSet<String>, DomainError> {
+        let mut ids = BTreeSet::new();
+        for collection in [COL_TASKS, COL_TASK_RUNS] {
+            let documents = self
+                .db
+                .fluent()
+                .select()
+                .fields(["status"])
+                .from(collection)
+                .filter(|q| q.field("status").is_in(OPEN_STATUSES.to_vec()))
+                .query()
+                .await
+                .map_err(map_fs_err)?;
+            ids.extend(
+                documents
+                    .iter()
+                    .filter_map(|d| d.name.rsplit_once('/'))
+                    .map(|(_, id)| id.to_owned()),
+            );
+        }
+        Ok(ids)
+    }
+
+    /// What [`Self::backfill_run`] would write, without writing it.
+    pub(crate) async fn plan_run(
+        &self,
+        task_id: &str,
+        now: DateTime<Utc>,
+    ) -> Result<RunStep, DomainError> {
+        let task: Option<Task> = read_in(&self.db, COL_TASKS, task_id).await?;
+        let stored: Option<StoredRun> = read_in(&self.db, COL_TASK_RUNS, task_id).await?;
+        let Some(task) = task else {
+            return Ok(RunStep::default());
+        };
+        let agents = self.agents_for(&self.db, &task).await?;
+        let run = backfilled(&task, stored.as_ref(), &agents, now);
+        Ok(run_step(Some(&task), stored.is_some(), run.as_ref()))
+    }
+
+    /// Brings the run record of one task in step with it.
+    pub(crate) async fn backfill_run(
+        &self,
+        task_id: &str,
+        now: DateTime<Utc>,
+    ) -> Result<RunStep, DomainError> {
+        retry_contention(|| self.try_backfill_run(task_id, now, async {})).await
+    }
+
+    /// One transaction of [`Self::backfill_run`], which reads the task and the
+    /// record. `between` runs after the reads and before the write.
+    pub(crate) async fn try_backfill_run(
+        &self,
+        task_id: &str,
+        now: DateTime<Utc>,
+        between: impl Future<Output = ()>,
+    ) -> Result<RunStep, DomainError> {
+        let (mut tx, tx_db) = self.begin_tx().await?;
+        let staged = async {
+            let task: Option<Task> = read_in(&tx_db, COL_TASKS, task_id).await?;
+            let stored: Option<StoredRun> = read_in(&tx_db, COL_TASK_RUNS, task_id).await?;
+            let agents = match &task {
+                Some(task) => self.agents_for(&tx_db, task).await?,
+                None => Vec::new(),
+            };
+            between.await;
+            let run = task
+                .as_ref()
+                .and_then(|task| backfilled(task, stored.as_ref(), &agents, now));
+            if let Some(run) = &run {
+                self.stage_run(&mut tx, task_id, run)?;
+            }
+            Ok::<_, DomainError>(run_step(task.as_ref(), stored.is_some(), run.as_ref()))
+        }
+        .await;
+        match staged {
+            Ok(step) if step.created || step.changed => {
+                tx.commit().await.map_err(map_fs_err)?;
+                Ok(step)
+            }
+            ended => {
+                let _ = tx.rollback().await;
+                ended
+            }
+        }
     }
 }

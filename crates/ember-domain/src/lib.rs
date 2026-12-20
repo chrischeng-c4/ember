@@ -3,6 +3,7 @@ pub mod error;
 pub mod model;
 pub mod project;
 pub mod rules;
+pub mod run;
 
 pub use api_key::{
     API_KEY_PREFIX, device_id_for_token, extract_prefix, generate_api_key, hash_api_key,
@@ -23,3 +24,4 @@ pub use rules::{
     parse_mentions, should_offload_content, slugify_agent_name, truncate_fcm_text,
     validate_next_step,
 };
+pub use run::{AgentPresence, PollState, TaskRun, may_take, run_of};

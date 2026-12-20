@@ -1,22 +1,29 @@
-//! `ember-hub projects backfill`: a one-time job with the settings of the
-//! server. See `docs/design/projects.md`, section 8.2.
+//! One-time jobs with the settings of the server: `ember-hub projects backfill`
+//! (`docs/design/projects.md`, section 8.2) and `ember-hub tasks backfill-runs`
+//! (`docs/design/agent-connector-protocol.md`, section 16.1).
 
 use std::process::ExitCode;
 
 use chrono::Utc;
 use ember_domain::DomainError;
-use ember_infra::EmberRuntimeConfig;
 use ember_infra::backfill::{
     Args, Options, Report, USAGE, backfill, parse_accept_list, parse_args,
 };
+use ember_infra::{EmberRuntimeConfig, run_backfill};
 
 /// Runs the command of `args`: `0` on success, `1` on failure, `2` for wrong
 /// arguments.
 pub async fn run(args: &[String]) -> ExitCode {
-    let args = match parse_args(args) {
-        Ok(args) => args,
+    let command = match args.split_first() {
+        Some((first, rest)) if first == "tasks" => {
+            run_backfill::parse_args(rest).map(|dry_run| Command::Runs { dry_run })
+        }
+        _ => parse_args(args).map(Command::Projects),
+    };
+    let command = match command {
+        Ok(command) => command,
         Err(problem) => {
-            eprintln!("{problem}\n{USAGE}");
+            eprintln!("{problem}\n{USAGE}\n{}", run_backfill::USAGE);
             return ExitCode::from(2);
         }
     };
@@ -28,24 +35,43 @@ pub async fn run(args: &[String]) -> ExitCode {
         .with_writer(std::io::stderr)
         .try_init();
 
-    match execute(&args).await {
-        Ok(report) => {
-            print!("{}", report.render(args.list));
-            for failure in &report.failures {
-                eprintln!("failed: {failure}");
-            }
-            if report.success() {
-                println!("result: success");
-                ExitCode::SUCCESS
-            } else {
-                ExitCode::FAILURE
-            }
+    let done = match command {
+        Command::Projects(args) => projects_backfill(&args).await,
+        Command::Runs { dry_run } => backfill_runs(dry_run).await,
+    };
+    match done {
+        Ok(true) => {
+            println!("result: success");
+            ExitCode::SUCCESS
         }
+        Ok(false) => ExitCode::FAILURE,
         Err(err) => {
             eprintln!("failed: {err}");
             ExitCode::FAILURE
         }
     }
+}
+
+enum Command {
+    Projects(Args),
+    Runs { dry_run: bool },
+}
+
+/// Prints the report. `false` if something is left.
+async fn projects_backfill(args: &Args) -> Result<bool, DomainError> {
+    let report = execute(args).await?;
+    print!("{}", report.render(args.list));
+    for failure in &report.failures {
+        eprintln!("failed: {failure}");
+    }
+    Ok(report.success())
+}
+
+async fn backfill_runs(dry_run: bool) -> Result<bool, DomainError> {
+    let repo = EmberRuntimeConfig::from_env()?.build_command_repo().await?;
+    let report = run_backfill::backfill_runs(&repo, dry_run, Utc::now()).await?;
+    print!("{}", report.render());
+    Ok(true)
 }
 
 async fn execute(args: &Args) -> Result<Report, DomainError> {

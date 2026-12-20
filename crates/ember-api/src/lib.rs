@@ -6,6 +6,7 @@ pub mod handlers_agent;
 pub mod handlers_human;
 pub mod handlers_shared;
 mod input;
+mod presence;
 pub mod router;
 pub mod state;
 

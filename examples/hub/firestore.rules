@@ -32,6 +32,14 @@ rules_version = '2';
 //   - Public-to-workspace agent metadata and configuration (no secrets).
 //   - Access: Allowlisted humans read-only; all client writes denied.
 //
+// Collection: agent_presence/{agentId}
+//   - When an agent last polled, and what it said about itself.
+//   - Access: Allowlisted humans read-only; all client writes denied.
+//
+// Collection: task_runs/{taskId}
+//   - Which agents a poll offers each task to (server only).
+//   - Access: Backend Service Account ONLY (`allow read, write: if false;`).
+//
 // Collection: threads/{threadId}
 //   - Conversation threads shared between the two allowlisted humans & agents.
 //   - Access: Allowlisted humans read-only; all client writes denied.
@@ -99,6 +107,17 @@ service cloud.firestore {
     match /agents/{agentId} {
       allow read: if isAllowedHuman();
       allow write: if false;
+    }
+
+    // When each agent was last seen. The browser listens to it for the cards.
+    match /agent_presence/{agentId} {
+      allow read: if isAllowedHuman();
+      allow write: if false;
+    }
+
+    // The index of the tasks for the poll of the agents.
+    match /task_runs/{taskId} {
+      allow read, write: if false;
     }
 
     match /threads/{threadId} {

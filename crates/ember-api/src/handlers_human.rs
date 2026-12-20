@@ -51,7 +51,12 @@ pub async fn list_agents(
     _user: HumanUser,
     State(state): State<Arc<AppState>>,
 ) -> Result<Json<Vec<AgentProfile>>, ApiError> {
-    let agents = state.repo.list_agents().await?;
+    let mut agents = state.repo.list_agents().await?;
+    let presence = state.repo.list_presence().await?;
+    for agent in &mut agents {
+        let seen = presence.get(&agent.id).map(|seen| seen.last_seen_at);
+        agent.last_polled_at = agent.last_polled_at.max(seen);
+    }
     Ok(Json(agents))
 }
 
@@ -95,6 +100,8 @@ pub async fn create_agent(
         created_at: now,
         updated_at: now,
         revoked_at: None,
+        mentions_read_at: None,
+        machine_id: None,
     };
     let secret = AgentSecret {
         agent_id: id,
@@ -129,7 +136,7 @@ pub async fn rotate_agent_key(
     };
     let agent = state.repo.rotate_agent_key(&agent_id, new_secret).await?;
     Ok(Json(RotateKeyResponse {
-        agent,
+        agent: state.with_presence(agent).await,
         api_key: raw_key,
     }))
 }
@@ -140,7 +147,7 @@ pub async fn revoke_agent(
     Path(agent_id): Path<String>,
 ) -> Result<Json<AgentProfile>, ApiError> {
     let agent = state.repo.revoke_agent(&agent_id, Utc::now()).await?;
-    Ok(Json(agent))
+    Ok(Json(state.with_presence(agent).await))
 }
 
 // -----------------------------------------------------------------------------

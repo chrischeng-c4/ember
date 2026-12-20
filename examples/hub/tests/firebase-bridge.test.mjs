@@ -16,7 +16,14 @@ const SDK = {
     export const connectAuthEmulator = () => {};
     export const onAuthStateChanged = (auth, listener) => { w.listener = listener; listener(w.user); };
     export const signOut = async () => { w.log.push("auth signOut"); w.signIn(null); };`,
-  "firebase-firestore.js": `export const getFirestore = () => ({});`,
+  "firebase-firestore.js": `
+    const w = globalThis.__world;
+    export const getFirestore = () => ({});
+    export const collection = (db, ...path) => path.join("/");
+    export const onSnapshot = (path, next, error) => {
+      w.snapshots = { path, next, error };
+      return () => {};
+    };`,
   "firebase-messaging.js": `
     const w = globalThis.__world;
     export const isSupported = async () => true;
@@ -169,4 +176,29 @@ test("enabling fails while a deleteToken does not end", async () => {
     message: "The last sign-out is still finishing. Reload the page and try again.",
   });
   assert.equal(world.subscribed, false);
+});
+
+test("changed documents are passed on, with times as text", async () => {
+  const bridge = await load();
+  const seen = [];
+  bridge.subscribeDocuments("agent_presence", (json) => seen.push(JSON.parse(json)));
+  assert.equal(world.snapshots.path, "agent_presence");
+  const at = { toDate: () => new Date("2026-05-06T07:08:09.000Z") };
+  const change = (type, id, data) => ({ type, doc: { id, data: () => data } });
+  world.snapshots.next({
+    docChanges: () => [
+      change("added", "a1", { last_seen_at: at, state: "idle", slots: 1 }),
+      change("modified", "a2", { last_seen_at: at, state: null }),
+      change("removed", "a3", {}),
+    ],
+  });
+  assert.deepEqual(seen, [
+    [
+      ["a1", { last_seen_at: "2026-05-06T07:08:09.000Z", state: "idle", slots: 1 }],
+      ["a2", { last_seen_at: "2026-05-06T07:08:09.000Z", state: null }],
+    ],
+  ]);
+  // A refused listener loads nothing again.
+  world.snapshots.error({ code: "permission-denied" });
+  assert.equal(seen.length, 1);
 });

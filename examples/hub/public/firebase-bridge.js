@@ -493,6 +493,49 @@ function subscribeCollection(path, callback) {
   }
 }
 
+/** A field as text: a Firestore time becomes RFC 3339. */
+function plainValue(value) {
+  return typeof value?.toDate === "function" ? value.toDate().toISOString() : value;
+}
+
+/**
+ * Passes the added and changed documents of a collection to `callback`, as JSON
+ * `[[id, fields], …]`. Nothing is loaded again, also not when access is gone:
+ * the other listeners see to that.
+ */
+function subscribeDocuments(path, callback) {
+  if (!state.db || !state.firestoreMod || typeof callback !== "function") {
+    return () => {};
+  }
+  try {
+    const colRef = state.firestoreMod.collection(state.db, path);
+    return state.firestoreMod.onSnapshot(
+      colRef,
+      (snapshot) => {
+        const changed = snapshot
+          .docChanges()
+          .filter((change) => change.type !== "removed")
+          .map((change) => [
+            change.doc.id,
+            Object.fromEntries(
+              Object.entries(change.doc.data()).map(([key, value]) => [key, plainValue(value)]),
+            ),
+          ]);
+        if (changed.length === 0) return;
+        try {
+          callback(JSON.stringify(changed));
+        } catch (err) {
+          console.warn("[ember-bridge] snapshot callback error:", err);
+        }
+      },
+      (err) => console.debug(`[ember-bridge] snapshot(${path}) inactive:`, err?.message || err),
+    );
+  } catch (err) {
+    console.debug(`[ember-bridge] subscribeDocuments(${path}) skipped:`, err);
+    return () => {};
+  }
+}
+
 async function enablePush() {
   await init();
   if (typeof Notification === "undefined" || !("serviceWorker" in navigator)) {
@@ -547,6 +590,7 @@ window.__emberFirebase = {
   getAppCheckToken,
   onAuthChange,
   subscribeCollection,
+  subscribeDocuments,
   enablePush,
   pushRegistered,
   uploadArtifact,

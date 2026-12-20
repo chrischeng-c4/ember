@@ -349,6 +349,15 @@ assert_rules 403 "allowed UID cannot write" -X PATCH \
   -H "Authorization: Bearer $(rules_token demo-user-a)" -H "Content-Type: application/json" \
   -d '{"fields":{}}' "${FS_DOCS_URL}/agents/${AGENT1_ID}"
 
+# A browser listens to agent_presence, and never touches task_runs.
+BROWSER_AUTH="Authorization: Bearer $(rules_token demo-user-a)"
+assert_rules 200 "allowed UID reads presence" -H "${BROWSER_AUTH}" "${FS_DOCS_URL}/agent_presence"
+assert_rules 403 "signed out cannot read presence" "${FS_DOCS_URL}/agent_presence"
+assert_rules 403 "allowed UID cannot write presence" -X PATCH -H "${BROWSER_AUTH}" \
+  -H "Content-Type: application/json" -d '{"fields":{}}' "${FS_DOCS_URL}/agent_presence/${AGENT1_ID}"
+assert_rules 403 "allowed UID cannot read run records" -H "${BROWSER_AUTH}" "${FS_DOCS_URL}/task_runs"
+assert_rules 403 "allowed UID cannot write run records" -X PATCH -H "${BROWSER_AUTH}" \
+  -H "Content-Type: application/json" -d '{"fields":{}}' "${FS_DOCS_URL}/task_runs/any"
 # -----------------------------------------------------------------------------
 # Scenario 4: Thread creation & message with @mention + task dispatch
 # -----------------------------------------------------------------------------
@@ -403,7 +412,13 @@ fi
 AGENTS_AFTER_POLL="$(curl -fsS -H "Authorization: Bearer ${ALLOWED_TOKEN}" "${HUB_URL}/api/v1/agents")"
 echo "${AGENTS_AFTER_POLL}" | jq -e --arg id "${AGENT1_ID}" \
   '.[] | select(.id == $id) | .last_polled_at != null' >/dev/null
-echo "PASS [ember poll]: received task_id=${TASK_ID} and updated last_polled_at"
+echo "PASS [ember poll]: received task_id=${TASK_ID}; the agent list shows it as seen"
+# The poll time is in agent_presence, not in the agent record.
+curl -fsS -H "Authorization: Bearer owner" "${FS_DOCS_URL}/agent_presence/${AGENT1_ID}" |
+  jq -e '.fields.last_seen_at.timestampValue != null' >/dev/null
+curl -fsS -H "Authorization: Bearer owner" "${FS_DOCS_URL}/agents/${AGENT1_ID}" |
+  jq -e '.fields.last_polled_at.stringValue == null' >/dev/null
+echo "PASS [ember poll]: presence written, agent record without a poll time"
 
 echo "${POLL_JSON}" | jq -e --arg tid "${THREAD_ID}" \
   '.unread_mentions | length == 1 and .[0].thread_id == $tid' >/dev/null ||
@@ -547,8 +562,10 @@ echo "PASS [Memories]: own and shared memories via ember CLI"
 echo "PASS [Memories]: access rules on Firestore"
 (cd "${ROOT_DIR}" && cargo test -p ember-infra --test firestore_database \
   --test firestore_group_queries --test firestore_devices --test project_ids \
-  --test firestore_multi_doc_writes --test backfill --locked -- --ignored)
+  --test firestore_multi_doc_writes --test backfill --test task_runs --test backfill_runs \
+  --locked -- --ignored)
 (cd "${ROOT_DIR}" && cargo test -p ember-infra --lib backfill_write --locked -- --ignored)
+(cd "${ROOT_DIR}" && cargo test -p ember-infra --lib run_write --locked -- --ignored)
 (cd "${ROOT_DIR}" && cargo test -p ember-hub --test backfill_command --locked -- --ignored)
 echo "PASS [Database]: subcollections and collection group queries use the configured database"
 echo "PASS [Projects]: every write keeps project_id on Firestore"
@@ -573,6 +590,25 @@ backfill --check >/dev/null
 curl -fsS -H "Authorization: Bearer owner" "${FS_DOCS_URL}/threads/${THREAD_ID}" |
   jq -e '.fields.project_id.stringValue == "default" and .fields.title.stringValue != null' >/dev/null
 echo "PASS [Backfill]: dry run, run and check with the hub executable"
+
+# A task as from before run records, then the one-time job that writes them.
+runs() {
+  (cd "${ROOT_DIR}" && "${EMBER_HUB}" tasks backfill-runs "$@")
+}
+curl -fsS -X DELETE -H "Authorization: Bearer owner" "${FS_DOCS_URL}/task_runs/${RACE_TASK_ID}" >/dev/null
+runs --dry-run >"${TMP_DIR}/runs.log" 2>&1 && grep -qx "run records to create: 1" "${TMP_DIR}/runs.log" ||
+  { echo "FAIL [backfill-runs --dry-run]: $(cat "${TMP_DIR}/runs.log")" >&2; exit 1; }
+assert_status "404" "$(curl -s -o /dev/null -w '%{http_code}' -H "Authorization: Bearer owner" \
+  "${FS_DOCS_URL}/task_runs/${RACE_TASK_ID}")" "a dry run writes no record"
+runs >"${TMP_DIR}/runs.log" 2>&1 && grep -qx "run records created: 1" "${TMP_DIR}/runs.log" &&
+  grep -qx "result: success" "${TMP_DIR}/runs.log" ||
+  { echo "FAIL [backfill-runs]: $(cat "${TMP_DIR}/runs.log")" >&2; exit 1; }
+runs >"${TMP_DIR}/runs.log" 2>&1 && grep -qx "run records created: 0" "${TMP_DIR}/runs.log" &&
+  grep -qx "run records changed: 0" "${TMP_DIR}/runs.log" ||
+  { echo "FAIL [backfill-runs again]: $(cat "${TMP_DIR}/runs.log")" >&2; exit 1; }
+curl -fsS -H "Authorization: Bearer owner" "${FS_DOCS_URL}/task_runs/${RACE_TASK_ID}" |
+  jq -e '.fields.claimable_at.timestampValue != null and .fields.status.stringValue == "running"' >/dev/null
+echo "PASS [backfill-runs]: dry run, run and run again with the hub executable"
 
 # An agent of a second project. No endpoint creates a project yet, so the agent
 # is moved there in the store. Neither agent reaches what is in the other project.

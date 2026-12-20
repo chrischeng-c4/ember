@@ -41,3 +41,17 @@ fn the_token_query_has_a_field_override_that_keeps_the_defaults() {
         assert!(indexes.contains(&expected), "missing {expected}");
     }
 }
+
+/// The query of the poll (connector protocol, section 15).
+#[test]
+fn the_poll_query_has_a_composite_index() {
+    let expected = json!({
+        "collectionGroup": "task_runs",
+        "queryScope": "COLLECTION",
+        "fields": [
+            {"fieldPath": "poll_keys", "arrayConfig": "CONTAINS"},
+            {"fieldPath": "claimable_at", "order": "ASCENDING"},
+        ],
+    });
+    assert!(config()["indexes"].as_array().unwrap().contains(&expected));
+}

@@ -6,10 +6,10 @@ use axum::extract::{Path, Query, State};
 use axum::http::StatusCode;
 use chrono::{DateTime, Utc};
 use ember_domain::{
-    AgentMe, AgentScope, AskApprovalRequest, AttachmentRef, CheckpointTaskRequest,
+    AgentMe, AgentPresence, AgentScope, AskApprovalRequest, AttachmentRef, CheckpointTaskRequest,
     ClaimTaskRequest, CompleteTaskRequest, DomainError, FailTaskRequest, Message, MessageRole,
-    PollResponse, PostMessageRequest, RESERVED_AGENT_SLUGS, Task, clamp_lease_secs, same_project,
-    task_artifact_ids,
+    PollResponse, PollState, PostMessageRequest, ProjectStatus, RESERVED_AGENT_SLUGS, Task,
+    clamp_lease_secs, same_project, task_artifact_ids,
 };
 use ember_infra::PushEvent;
 use serde::Deserialize;
@@ -67,22 +67,78 @@ async fn unread_mentions(
     Ok(messages)
 }
 
+/// What a connector says in a poll (connector protocol, section 7.2). A CLI
+/// command says nothing.
+#[derive(Debug, Default, Deserialize)]
+pub struct PollQuery {
+    #[serde(default)]
+    pub state: Option<String>,
+    #[serde(default)]
+    pub slots: Option<String>,
+}
+
+fn poll_query(query: PollQuery) -> Result<(Option<PollState>, Option<u8>), DomainError> {
+    let state = match query.state.as_deref() {
+        None => None,
+        Some("idle") => Some(PollState::Idle),
+        Some("busy") => Some(PollState::Busy),
+        Some("no_session") => Some(PollState::NoSession),
+        Some(_) => {
+            return Err(DomainError::InvalidInput(
+                "state must be idle, busy or no_session".into(),
+            ));
+        }
+    };
+    let slots = match query.slots.as_deref() {
+        None => None,
+        Some("0") => Some(0),
+        Some("1") => Some(1),
+        Some(_) => return Err(DomainError::InvalidInput("slots must be 0 or 1".into())),
+    };
+    Ok((state, slots))
+}
+
 pub async fn agent_poll(
-    AuthedAgent(agent): AuthedAgent,
+    AuthedAgent(mut agent): AuthedAgent,
     State(state): State<Arc<AppState>>,
+    Query(query): Query<PollQuery>,
 ) -> Result<Json<PollResponse>, ApiError> {
     let now = Utc::now();
-    let prev_last_polled_at = agent.last_polled_at;
-    let scope = AgentScope::from(&agent);
-    // Before the poll time moves, so that a failure loses no mention.
+    let (poll_state, slots) = poll_query(query)?;
     let project = state.project_summary(&agent.project_id).await?;
-
-    let updated_agent = state.repo.touch_agent_poll(&agent.id, now).await?;
-    let tasks = state.repo.poll_claimable_tasks(scope, now).await?;
-    let unread_mentions = unread_mentions(&state, scope, &agent.slug, prev_last_polled_at).await?;
+    let archived = project
+        .as_ref()
+        .is_some_and(|p| p.status == ProjectStatus::Archived);
+    let tasks = if slots == Some(0) || archived {
+        Vec::new()
+    } else {
+        state.repo.poll_claimable_tasks(&agent, now).await?.tasks
+    };
+    // A registered agent gets no mentions.
+    let unread_mentions = if agent.machine_id.is_some() {
+        Vec::new()
+    } else {
+        // The later one: a record from before the cursor has only the poll
+        // time, and an older version, after a rollback, moves only that.
+        let since = agent.mentions_read_at.max(agent.last_polled_at);
+        unread_mentions(&state, AgentScope::from(&agent), &agent.slug, since).await?
+    };
+    let presence = AgentPresence {
+        last_seen_at: now,
+        state: poll_state,
+        slots,
+    };
+    state.seen(&agent.id, presence).await;
+    // Last, so that a failure above loses no mention. Only a response with a
+    // message moves the cursor: an idle poll does not write the agent.
+    if let Some(newest) = unread_mentions.iter().map(|m| m.created_at).max() {
+        state.repo.mark_mentions_read(&agent.id, newest).await?;
+        agent.mentions_read_at = Some(newest);
+    }
+    agent.last_polled_at = Some(now);
 
     Ok(Json(PollResponse {
-        agent: updated_agent,
+        agent,
         tasks,
         unread_mentions,
         server_time: now,

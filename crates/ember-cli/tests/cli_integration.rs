@@ -91,6 +91,8 @@ fn sample_agent() -> AgentProfile {
         created_at: now,
         updated_at: now,
         revoked_at: None,
+        mentions_read_at: None,
+        machine_id: None,
     }
 }
 
