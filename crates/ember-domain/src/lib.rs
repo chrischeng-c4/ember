@@ -3,7 +3,10 @@ pub mod error;
 pub mod model;
 pub mod rules;
 
-pub use api_key::{API_KEY_PREFIX, extract_prefix, generate_api_key, hash_api_key, verify_hash_ct};
+pub use api_key::{
+    API_KEY_PREFIX, device_id_for_token, extract_prefix, generate_api_key, hash_api_key,
+    verify_hash_ct,
+};
 pub use error::{ApiErrorBody, DomainError};
 pub use model::*;
 pub use rules::{

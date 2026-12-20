@@ -174,7 +174,10 @@ fn trigger_enable_push(state: WorkspaceState) {
                 };
                 match bridge::api_post::<_, serde_json::Value>("/api/v1/devices", &req).await {
                     _ if !same() => {}
-                    Ok(_) => {
+                    Ok(device) => {
+                        if let Some(id) = device["id"].as_str() {
+                            bridge::push_registered(id);
+                        }
                         state.push_enabled.1.set(true);
                         state.set_notice("Push notifications enabled for this device.");
                     }

@@ -9,10 +9,11 @@ use ember_domain::{
     AgentProfile, AgentSecret, AgentStatus, ClientConfig, CreateAgentRequest, CreateAgentResponse,
     CreateTaskRequest, CreateThreadRequest, DecideApprovalRequest, DeviceRegistration, DomainError,
     MeResponse, Message, MessageRole, PostMessageRequest, RegisterDeviceRequest, RotateKeyResponse,
-    Task, TaskStatus, Thread, ThreadStatus, UpdateThreadRequest, clamp_max_steps, generate_api_key,
-    parse_mentions, slugify_agent_name, truncate_fcm_text,
+    Task, TaskStatus, Thread, ThreadStatus, UpdateThreadRequest, clamp_max_steps,
+    device_id_for_token, generate_api_key, parse_mentions, slugify_agent_name, truncate_fcm_text,
 };
 use serde::Deserialize;
+use serde_json::{Value, json};
 use uuid::Uuid;
 
 use crate::auth::HumanUser;
@@ -497,14 +498,14 @@ pub async fn register_device(
     user: HumanUser,
     State(state): State<Arc<AppState>>,
     Json(req): Json<RegisterDeviceRequest>,
-) -> Result<(StatusCode, Json<DeviceRegistration>), ApiError> {
+) -> Result<(StatusCode, Json<Value>), ApiError> {
     let token = req.fcm_token.trim();
     if token.is_empty() {
         return Err(DomainError::InvalidInput("fcm_token must not be empty".into()).into());
     }
 
     let reg = DeviceRegistration {
-        id: Uuid::new_v4().to_string(),
+        id: device_id_for_token(token),
         uid: user.uid().to_owned(),
         fcm_token: token.to_owned(),
         platform: req.platform,
@@ -512,7 +513,15 @@ pub async fn register_device(
         last_seen_at: Utc::now(),
     };
     let saved = state.repo.upsert_device(reg).await?;
-    Ok((StatusCode::CREATED, Json(saved)))
+    // The token stays on the server.
+    let reply = json!({
+        "id": saved.id,
+        "uid": saved.uid,
+        "platform": saved.platform,
+        "user_agent": saved.user_agent,
+        "last_seen_at": saved.last_seen_at,
+    });
+    Ok((StatusCode::CREATED, Json(reply)))
 }
 
 pub async fn delete_device(

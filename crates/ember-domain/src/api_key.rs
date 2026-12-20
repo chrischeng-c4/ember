@@ -33,6 +33,11 @@ pub fn hash_api_key(raw: &str) -> String {
     encode_hex_lower(&digest)
 }
 
+/// The id of the registration of an FCM token: one token, one id.
+pub fn device_id_for_token(fcm_token: &str) -> String {
+    encode_hex_lower(&Sha256::digest(fcm_token.as_bytes()))
+}
+
 /// Validates the `emb_<8hex>_<32hex>` format and extracts the `emb_<8hex>` prefix.
 pub fn extract_prefix(raw: &str) -> Option<String> {
     let rest = raw.strip_prefix(API_KEY_PREFIX)?;
