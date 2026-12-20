@@ -626,6 +626,7 @@ Changes in existing endpoints:
 | `POST /tasks/{id}/reject`, and `decide` with a rejection | No change. Allowed in an archived project, like cancel (section 9). | — |
 | `POST /tasks/{id}/cancel`, `/agents/{id}/revoke` | No change | — |
 | `POST /agents` | A name that gives a reserved word: `400 INVALID_INPUT` (section 6) | P3 |
+| `POST /agents` | Takes `project_id`. Without it and with two active projects: `409 PROJECT_NOT_CHOSEN`. In an archived project: `409 PROJECT_ARCHIVED`. | P4 |
 | `POST /agents/{id}/rotate-key` | No change. The agent keeps its project. | — |
 | `/me`, `/config`, `/devices`, `POST /threads/{id}/read` | No change. Read marks also work in an archived project. | — |
 | Agent endpoints | Section 4.2 | P3 |
