@@ -3,15 +3,17 @@ use std::sync::{Arc, Mutex, PoisonError};
 use std::time::{Duration, Instant};
 
 use ember_domain::{
-    ArtifactMeta, AttachmentRef, ClientConfig, DEFAULT_PROJECT_ID, DomainError, ProjectSummary,
-    can_be_document_id, ensure_assignable, mention_candidates, mentioned_in_project, same_project,
-    should_offload_content,
+    AgentPresence, AgentProfile, ArtifactMeta, AttachmentRef, ClientConfig, DEFAULT_PROJECT_ID,
+    DomainError, ProjectSummary, can_be_document_id, ensure_assignable, mention_candidates,
+    mentioned_in_project, same_project, should_offload_content,
 };
 use ember_infra::{
     AgentAuth, ArtifactStore, EmberInfra, EmberRuntimeConfig, HumanAuth, PushEvent, PushNotifier,
     Repository,
 };
 use tracing::warn;
+
+use crate::presence::PresenceThrottle;
 
 const OFFLOAD_PREVIEW_BYTES: usize = 4096;
 /// How old the copy of a project may be (`docs/design/projects.md`, section 9).
@@ -28,6 +30,7 @@ pub struct AppState {
     pub agent_auth: AgentAuth,
     pub client_config: ClientConfig,
     projects: Mutex<HashMap<String, (Instant, Option<ProjectSummary>)>>,
+    presence_written: PresenceThrottle,
 }
 
 impl AppState {
@@ -42,6 +45,7 @@ impl AppState {
             agent_auth: infra.agent_auth,
             client_config: infra.client_config,
             projects: Mutex::default(),
+            presence_written: PresenceThrottle::default(),
         }
     }
 
@@ -70,6 +74,34 @@ impl AppState {
             .unwrap_or_else(PoisonError::into_inner)
             .insert(id.to_owned(), (Instant::now(), project.clone()));
         Ok(project)
+    }
+
+    /// Records a poll in `agent_presence`, at most every 45 seconds while it
+    /// says the same. A failure only delays what people see.
+    pub(crate) async fn seen(&self, agent_id: &str, presence: AgentPresence) {
+        let AgentPresence { state, slots, .. } = presence;
+        if !self
+            .presence_written
+            .due(agent_id, state, slots, Instant::now())
+        {
+            return;
+        }
+        if let Err(err) = self.repo.put_presence(agent_id, presence).await {
+            warn!(%err, "presence was not written");
+            self.presence_written.forget(agent_id);
+        }
+    }
+
+    /// `agent` as people see it: last polled when it was last seen. Without a
+    /// presence document, or if it cannot be read, the stored time: the change
+    /// that returns the agent has been made.
+    pub(crate) async fn with_presence(&self, mut agent: AgentProfile) -> AgentProfile {
+        match self.repo.get_presence(&agent.id).await {
+            Ok(Some(presence)) => agent.last_polled_at = Some(presence.last_seen_at),
+            Ok(None) => {}
+            Err(err) => warn!(%err, "presence was not read"),
+        }
+        agent
     }
 
     /// The metadata of a file of `project_id`, without its content. `None` if

@@ -276,10 +276,10 @@ async fn a_poll_returns_at_most_ten_tasks(repo: &dyn Repository) {
 /// `finished` ended tasks and two open ones: what one poll reads.
 async fn reads_with_finished_tasks(repo: std::sync::Arc<dyn Repository>, finished: usize) -> usize {
     let (a, _, _) = seed(repo.as_ref()).await;
-    let ids_of_finished: Vec<String> = (0..finished).map(|i| format!("done-{i}")).collect();
-    for batch in ids_of_finished.chunks(50) {
+    for start in (0..finished).step_by(50) {
         let mut writes = JoinSet::new();
-        for id in batch.to_vec() {
+        for i in start..finished.min(start + 50) {
+            let id = format!("done-{i}");
             let repo = repo.clone();
             writes.spawn(async move {
                 create(repo.as_ref(), &id, Some("a")).await;

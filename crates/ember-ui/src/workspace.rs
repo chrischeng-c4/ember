@@ -28,6 +28,8 @@ pub use shell::{count_pending_approvals, count_unread_threads};
 pub use state::{MemoryScopeFilter, Tab, TaskFilter};
 
 use access::{check_access, focus_title, recheck, render_access};
+#[cfg(target_arch = "wasm32")]
+use agents::apply_presence;
 use agents::{load_agents, reset_agents};
 use auth::render_auth_gate;
 use confirm::reset_confirm;
@@ -203,6 +205,10 @@ fn start_live(state: WorkspaceState) {
         bridge::subscribe_collection("threads", move || load_threads(state)),
         bridge::subscribe_collection("tasks", move || load_tasks(state)),
         bridge::subscribe_collection("agents", move || load_agents(state)),
+        // Changes often: its documents are used as they come.
+        bridge::subscribe_documents("agent_presence", move |changed| {
+            apply_presence(state, changed);
+        }),
         bridge::subscribe_collection("memories", move || load_memories(state)),
     ]);
     #[cfg(not(target_arch = "wasm32"))]

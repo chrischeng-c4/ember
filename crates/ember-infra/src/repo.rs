@@ -6,7 +6,7 @@ use ember_domain::{
     AgentPresence, AgentProfile, AgentScope, AgentSecret, AskApprovalRequest,
     CheckpointTaskRequest, CompleteTaskRequest, DecideApprovalRequest, DeviceRegistration,
     DomainError, FailTaskRequest, MemoryActor, MemoryEntry, MemoryQuery, Message, Task, TaskRun,
-    TaskStatus, Thread, UpdateThreadRequest, same_project,
+    TaskStatus, Thread, UpdateThreadRequest,
 };
 
 use crate::projects::ProjectStore;
@@ -342,17 +342,9 @@ pub(crate) fn filter_memories(
     matched
 }
 
-/// Shared helper to determine whether a task is claimable by `agent_id` at `now`
-/// during polling (`Queued`, or `Running` with expired lease).
-pub(crate) fn is_poll_claimable(task: &Task, agent: AgentScope<'_>, now: DateTime<Utc>) -> bool {
-    if !same_project(&task.project_id, agent.project_id) {
-        return false;
-    }
-    if let Some(assigned) = task.assigned_agent_id.as_deref()
-        && assigned != agent.id
-    {
-        return false;
-    }
+/// Whether a task that an agent may take can be claimed at `now`: it is queued,
+/// or its lease has ended.
+pub(crate) fn is_claimable_at(task: &Task, now: DateTime<Utc>) -> bool {
     match task.status {
         TaskStatus::Queued => true,
         TaskStatus::Running => task.lease_expires_at.is_some_and(|exp| exp <= now),

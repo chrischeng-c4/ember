@@ -16,13 +16,15 @@ use tokio::sync::RwLock;
 
 use std::collections::BTreeSet;
 
-use ember_domain::{DEFAULT_PROJECT_ID, NewProject, Project, ProjectCounter};
+use ember_domain::{DEFAULT_PROJECT_ID, NewProject, Project, ProjectCounter, may_take, run_of};
 
 use crate::projects::{
     ContentKind, ProjectStore, accepted_with, count_projects, default_project, no_free_slug,
     prepare_project, project_exists,
 };
-use crate::repo::{Polled, Repository, apply_thread_update, filter_memories};
+use crate::repo::{
+    POLL_TASK_LIMIT, Polled, Repository, apply_thread_update, filter_memories, is_claimable_at,
+};
 
 const PREVIEW_MAX_BYTES: usize = 160;
 
@@ -40,6 +42,17 @@ struct StoreState {
     project_slugs: HashSet<String>,
     project_counter: Option<ProjectCounter>,
     accepted_files: BTreeSet<String>,
+    task_runs: HashMap<String, TaskRun>,
+    presence: HashMap<String, AgentPresence>,
+}
+
+impl StoreState {
+    /// Writes the run record of a task, under the lock of the write of the task.
+    fn index(&mut self, task: &Task) {
+        let agents: Vec<AgentProfile> = self.agents.values().cloned().collect();
+        self.task_runs
+            .insert(task.id.clone(), run_of(task, &agents));
+    }
 }
 
 /// Thread-safe in-memory [`Repository`] for local development and unit tests.
@@ -176,30 +189,38 @@ impl Repository for InMemoryRepository {
 
     async fn mark_mentions_read(
         &self,
-        _agent_id: &str,
-        _read_up_to: DateTime<Utc>,
+        agent_id: &str,
+        read_up_to: DateTime<Utc>,
     ) -> Result<(), DomainError> {
+        let mut state = self.state.write().await;
+        let agent = state
+            .agents
+            .get_mut(agent_id)
+            .ok_or_else(|| DomainError::NotFound(format!("agent {agent_id}")))?;
+        agent.mentions_read_at = Some(read_up_to);
         Ok(())
     }
 
     async fn put_presence(
         &self,
-        _agent_id: &str,
-        _presence: AgentPresence,
+        agent_id: &str,
+        presence: AgentPresence,
     ) -> Result<(), DomainError> {
+        let mut state = self.state.write().await;
+        state.presence.insert(agent_id.to_owned(), presence);
         Ok(())
     }
 
-    async fn get_presence(&self, _agent_id: &str) -> Result<Option<AgentPresence>, DomainError> {
-        Ok(None)
+    async fn get_presence(&self, agent_id: &str) -> Result<Option<AgentPresence>, DomainError> {
+        Ok(self.state.read().await.presence.get(agent_id).copied())
     }
 
     async fn list_presence(&self) -> Result<HashMap<String, AgentPresence>, DomainError> {
-        Ok(HashMap::new())
+        Ok(self.state.read().await.presence.clone())
     }
 
-    async fn get_task_run(&self, _task_id: &str) -> Result<Option<TaskRun>, DomainError> {
-        Ok(None)
+    async fn get_task_run(&self, task_id: &str) -> Result<Option<TaskRun>, DomainError> {
+        Ok(self.state.read().await.task_runs.get(task_id).cloned())
     }
 
     async fn create_thread(&self, thread: Thread) -> Result<Thread, DomainError> {
@@ -379,6 +400,7 @@ impl Repository for InMemoryRepository {
             )));
         }
         state.tasks.insert(task.id.clone(), task.clone());
+        state.index(&task);
         Ok(task)
     }
 
@@ -412,10 +434,39 @@ impl Repository for InMemoryRepository {
 
     async fn poll_claimable_tasks(
         &self,
-        _agent: &AgentProfile,
-        _now: DateTime<Utc>,
+        agent: &AgentProfile,
+        now: DateTime<Utc>,
     ) -> Result<Polled, DomainError> {
-        Ok(Polled::default())
+        let mut state = self.state.write().await;
+        let mut offered: Vec<(DateTime<Utc>, String)> = state
+            .task_runs
+            .iter()
+            .filter(|(_, run)| run.poll_keys.contains(&agent.id))
+            .filter_map(|(id, run)| Some((run.claimable_at.filter(|at| *at <= now)?, id.clone())))
+            .collect();
+        offered.sort();
+        offered.truncate(POLL_TASK_LIMIT);
+        let mut polled = Polled {
+            // The records and their tasks. A query costs one read at least.
+            documents_read: offered.len().max(1) + offered.len(),
+            tasks: Vec::new(),
+        };
+        for (_, id) in offered {
+            match state.tasks.get(&id) {
+                Some(task) if may_take(task, agent) => {
+                    if is_claimable_at(task, now) {
+                        polled.tasks.push(task.clone());
+                    }
+                }
+                _ => {
+                    if let Some(run) = state.task_runs.get_mut(&id) {
+                        run.poll_keys.retain(|key| key != &agent.id);
+                    }
+                }
+            }
+        }
+        polled.tasks.sort_by_key(|a| a.created_at);
+        Ok(polled)
     }
 
     async fn claim_task(
@@ -437,7 +488,9 @@ impl Repository for InMemoryRepository {
         task.claimed_by_agent_id = Some(agent.id.to_owned());
         task.lease_expires_at = Some(now + Duration::seconds(clamped as i64));
         task.updated_at = now;
-        Ok(task.clone())
+        let task = task.clone();
+        state.index(&task);
+        Ok(task)
     }
 
     async fn checkpoint_task(
@@ -462,7 +515,9 @@ impl Repository for InMemoryRepository {
         let lease = clamp_lease_secs(req.lease_secs);
         task.lease_expires_at = Some(now + Duration::seconds(lease as i64));
         task.updated_at = now;
-        Ok(task.clone())
+        let task = task.clone();
+        state.index(&task);
+        Ok(task)
     }
 
     async fn request_task_approval(
@@ -488,7 +543,9 @@ impl Repository for InMemoryRepository {
             requested_at: now,
         });
         task.updated_at = now;
-        Ok(task.clone())
+        let task = task.clone();
+        state.index(&task);
+        Ok(task)
     }
 
     async fn decide_task_approval(
@@ -527,7 +584,9 @@ impl Repository for InMemoryRepository {
         task.claimed_by_agent_id = None;
         task.lease_expires_at = None;
         task.updated_at = now;
-        Ok(task.clone())
+        let task = task.clone();
+        state.index(&task);
+        Ok(task)
     }
 
     async fn complete_task(
@@ -549,7 +608,9 @@ impl Repository for InMemoryRepository {
         task.artifact_ids = req.artifact_ids;
         task.lease_expires_at = None;
         task.updated_at = now;
-        Ok(task.clone())
+        let task = task.clone();
+        state.index(&task);
+        Ok(task)
     }
 
     async fn fail_task(
@@ -570,7 +631,9 @@ impl Repository for InMemoryRepository {
         task.error_msg = Some(req.error_msg);
         task.lease_expires_at = None;
         task.updated_at = now;
-        Ok(task.clone())
+        let task = task.clone();
+        state.index(&task);
+        Ok(task)
     }
 
     async fn cancel_task(&self, task_id: &str, now: DateTime<Utc>) -> Result<Task, DomainError> {
@@ -589,7 +652,9 @@ impl Repository for InMemoryRepository {
         task.claimed_by_agent_id = None;
         task.lease_expires_at = None;
         task.updated_at = now;
-        Ok(task.clone())
+        let task = task.clone();
+        state.index(&task);
+        Ok(task)
     }
 
     async fn put_memory(

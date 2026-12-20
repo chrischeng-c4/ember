@@ -1,6 +1,20 @@
 {
   "indexes": [
     {
+      "collectionGroup": "task_runs",
+      "queryScope": "COLLECTION",
+      "fields": [
+        {
+          "fieldPath": "poll_keys",
+          "arrayConfig": "CONTAINS"
+        },
+        {
+          "fieldPath": "claimable_at",
+          "order": "ASCENDING"
+        }
+      ]
+    },
+    {
       "collectionGroup": "tasks",
       "queryScope": "COLLECTION",
       "fields": [

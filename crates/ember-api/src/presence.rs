@@ -1,5 +1,7 @@
 //! When a poll writes `agent_presence` (connector protocol, section 12).
 
+use std::collections::HashMap;
+use std::sync::{Mutex, PoisonError};
 use std::time::{Duration, Instant};
 
 use ember_domain::PollState;
@@ -7,24 +9,49 @@ use ember_domain::PollState;
 /// How long an unchanged presence is not written again.
 pub(crate) const PRESENCE_AGE: Duration = Duration::from_secs(45);
 
-/// The last write of each agent, in this instance.
+struct Written {
+    at: Instant,
+    state: Option<PollState>,
+    slots: Option<u8>,
+}
+
+/// The last write of each agent, in this instance. After a restart, or with
+/// several instances, there are a few more writes.
 #[derive(Default)]
-pub(crate) struct PresenceThrottle;
+pub(crate) struct PresenceThrottle(Mutex<HashMap<String, Written>>);
 
 impl PresenceThrottle {
     /// Whether to write now. It counts as written from here on.
     pub(crate) fn due(
         &self,
-        _agent_id: &str,
-        _state: Option<PollState>,
-        _slots: Option<u8>,
-        _now: Instant,
+        agent_id: &str,
+        state: Option<PollState>,
+        slots: Option<u8>,
+        now: Instant,
     ) -> bool {
-        false
+        let mut written = self.0.lock().unwrap_or_else(PoisonError::into_inner);
+        let fresh = written.get(agent_id).is_some_and(|last| {
+            (last.state, last.slots) == (state, slots)
+                && now.saturating_duration_since(last.at) < PRESENCE_AGE
+        });
+        if !fresh {
+            let next = Written {
+                at: now,
+                state,
+                slots,
+            };
+            written.insert(agent_id.to_owned(), next);
+        }
+        !fresh
     }
 
     /// The write failed: the next poll writes.
-    pub(crate) fn forget(&self, _agent_id: &str) {}
+    pub(crate) fn forget(&self, agent_id: &str) {
+        self.0
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .remove(agent_id);
+    }
 }
 
 #[cfg(test)]

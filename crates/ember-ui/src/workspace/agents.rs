@@ -1,5 +1,8 @@
 //! Agents screen.
 
+use std::collections::BTreeMap;
+
+use chrono::{DateTime, Utc};
 use ember_domain::{AgentProfile, AgentStatus, CreateAgentRequest, CreateAgentResponse};
 use weave::{View, el, view};
 use weave_surface::{
@@ -60,7 +63,26 @@ fn apply_agents(state: WorkspaceState, seq: u64, reply: Result<Vec<AgentProfile>
 }
 
 /// Takes the times of changed `agent_presence` documents. No list is loaded.
-pub(super) fn apply_presence(_state: WorkspaceState, _changed: Vec<(String, serde_json::Value)>) {}
+#[cfg_attr(not(target_arch = "wasm32"), allow(dead_code))] // Called in the browser.
+pub(super) fn apply_presence(state: WorkspaceState, changed: Vec<(String, serde_json::Value)>) {
+    let mut seen = state.agent_presence.0.get_untracked();
+    let mut moved = false;
+    for (id, document) in changed {
+        let Some(at) = document["last_seen_at"]
+            .as_str()
+            .and_then(|at| at.parse::<DateTime<Utc>>().ok())
+        else {
+            continue;
+        };
+        if seen.get(&id).is_none_or(|old| *old < at) {
+            seen.insert(id, at);
+            moved = true;
+        }
+    }
+    if moved {
+        state.agent_presence.1.set(seen);
+    }
+}
 
 /// Forgets what belongs to the user who signs out.
 pub(super) fn reset_agents(state: WorkspaceState) {
@@ -72,6 +94,7 @@ pub(super) fn reset_agents(state: WorkspaceState) {
         .set(state.agents_requested.0.get_untracked());
     state.agents_loaded.1.set(false);
     state.agents_failed.1.set(false);
+    state.agent_presence.1.set(BTreeMap::new());
     state.issued_key.1.set(None);
     state.copy_result.1.set(None);
     state.agent_creating.1.set(false);
@@ -425,7 +448,13 @@ fn render_agent_cards(state: WorkspaceState) -> View {
             .0
             .get()
             .into_iter()
-            .map(|agent| render_agent_card(state, agent))
+            .map(|agent| {
+                let seen = state
+                    .agent_presence
+                    .0
+                    .with(|all| all.get(&agent.id).copied());
+                render_agent_card(state, agent, seen)
+            })
             .collect(),
     )
 }
@@ -459,7 +488,12 @@ fn ask_button(
         .into()
 }
 
-fn render_agent_card(state: WorkspaceState, agent: AgentProfile) -> View {
+/// `seen` is from `agent_presence`; the list may be newer or older than it.
+fn render_agent_card(
+    state: WorkspaceState,
+    agent: AgentProfile,
+    seen: Option<DateTime<Utc>>,
+) -> View {
     let active = agent.status == AgentStatus::Active;
     let (status_label, status_class) = if active {
         ("Active", "ember-tag ember-tag-ok")
@@ -473,7 +507,7 @@ fn render_agent_card(state: WorkspaceState, agent: AgentProfile) -> View {
     } else {
         View::Empty
     };
-    let polled = agent.last_polled_at.map_or_else(
+    let polled = seen.max(agent.last_polled_at).map_or_else(
         || view! { <>"Never polled"</> },
         |ts| view! { <>"Last polled: "{time_view(ts)}</> },
     );
@@ -514,7 +548,6 @@ fn render_agent_card(state: WorkspaceState, agent: AgentProfile) -> View {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use chrono::Utc;
 
     fn html(view: View) -> String {
         weave::render(view).html
@@ -741,7 +774,7 @@ mod tests {
         let state = WorkspaceState::new();
         let mut polled = agent("a1", "Bot", AgentStatus::Active);
         polled.last_polled_at = Some(polled.created_at);
-        let out = html(render_agent_card(state, polled));
+        let out = html(render_agent_card(state, polled, None));
         assert!(out.contains("Last polled: <time "), "{out}");
         assert_eq!(out.matches("<time ").count(), 2, "{out}");
         assert!(!out.contains("UTC"), "{out}");
