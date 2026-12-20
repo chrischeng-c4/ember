@@ -1,6 +1,6 @@
 # Projects
 
-**Status: Approved by the repository owner on 2026-12-20, with the design. Implemented so far: P1 and P2 (section 13).**
+**Status: Approved by the repository owner on 2026-12-20, with the design. Implemented so far: P1, P2 and P3 (section 13).**
 Issue: [#49](https://github.com/chrischeng-c4/ember/issues/49), epic [#48](https://github.com/chrischeng-c4/ember/issues/48).
 
 *Connector protocol* means the approved design in [agent-connector-protocol.md](agent-connector-protocol.md) (epic [#23](https://github.com/chrischeng-c4/ember/issues/23)).
@@ -101,6 +101,12 @@ The server checks these for people and for agents:
 
 For the `400` cases, "does not exist" and "is in another project" have the same response. The attachment rule is for messages of people and of agents. P3 brings both.
 
+The two `409` rows treat an agent that does not exist like one of another project: it is not in the project.
+
+A completed task keeps each id of `artifact_ids` once. More than 100 ids get `400 INVALID_INPUT`: no file is looked up and nothing is written.
+
+A person can change the scope of a memory to an agent of another project. The request is accepted and the memory keeps its project, so that agent does not see it. This is the same as writing a memory for an agent that does not exist.
+
 **When a person names a project that does not exist**, in a path, a body, a header or a filter, the answer is `404 NOT_FOUND`. For new content in an archived project it is `409 PROJECT_ARCHIVED`.
 
 ### 3.3 No moving in version 1
@@ -141,7 +147,7 @@ The connector protocol and agent enrollment have more rules: trigger list, owner
 | `GET /agent/poll`, `unread_mentions` | Only messages in threads of `P`, see 4.3 | Left out |
 | `POST /agent/tasks/{id}/claim` | Task in `P`, in the transaction | `404 NOT_FOUND` |
 | `…/checkpoint`, `…/ask-approval`, `…/complete`, `…/fail` | Task in `P`, in the transaction | `404 NOT_FOUND` |
-| `…/complete` with `artifact_ids` | Each file in `P` | `400 INVALID_INPUT` |
+| `…/complete` with `artifact_ids` | Repeated ids count once. At most 100 ids, checked after the project of the task and before any file is looked up. Each file in `P` | `400 INVALID_INPUT` |
 | `…/complete` with `post_to_thread=true` | This also posts a message: the thread is the one of the task, `mentions` follows section 4.3, and a long text is stored as a file of the thread's project | The client names no thread, so there is no such case |
 | `POST /agent/threads/{id}/messages` | Thread in `P` | `404 NOT_FOUND` |
 | The same, `task_id` | A task of this thread | `400 INVALID_INPUT` |
@@ -153,6 +159,8 @@ The connector protocol and agent enrollment have more rules: trigger list, owner
 | `POST /memories` without `id` | — | The server writes `P` |
 | `POST /memories` with `id` | Updates a memory that the agent can see. It no longer creates one. | `404 NOT_FOUND` |
 | `DELETE /memories/{id}` | Memory in `P`, then today's rules | `404 NOT_FOUND` |
+
+`GET /agent/poll` has the same `project` object, so that `ember poll` can show it (section 12.4).
 
 The second paths of the same actions (`/agents/me…`, `/tasks/{id}/claim` and so on) use the same handlers. Every path exists below `/api/v1` and below `/api`. The route tests run with both.
 `GET /projects`, `/threads`, `/tasks`, `/agents` stay closed to agents.
@@ -420,6 +428,10 @@ So a missing project means General only for people, and only while there is noth
 | Agent: any request with a `project_id` other than its own | The field was ignored | `400 INVALID_INPUT` |
 | Person: `POST /agents` with a name that gives a reserved word | `201` | `400 INVALID_INPUT` (section 6) |
 | A mention of an existing agent whose slug is a reserved word | Reached the agent | No effect (section 6) |
+| Person: a message with an attachment that is not a stored file of the thread's project | Accepted | `400 INVALID_INPUT` (section 3.2) |
+| Person or agent: a memory whose `source_thread_id` is not a thread of the memory's project | Accepted | `400 INVALID_INPUT` (section 3.2) |
+| Person: a task or a thread for an agent that does not exist | Accepted | `409 AGENT_NOT_IN_PROJECT` (section 3.2) |
+| Agent: `…/complete` with `artifact_ids` that are not stored files of its project, or more than 100 different ones | Accepted | `400 INVALID_INPUT` (sections 3.2 and 4.2) |
 
 From P4 on, a script that acts as a person and creates content must send a project as soon as there are two active ones. The release notes of P3 and P4 list these points.
 

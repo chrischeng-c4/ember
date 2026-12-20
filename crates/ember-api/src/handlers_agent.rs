@@ -1,13 +1,15 @@
+use std::collections::HashMap;
 use std::sync::Arc;
 
 use axum::Json;
 use axum::extract::{Path, Query, State};
 use axum::http::StatusCode;
-use chrono::Utc;
+use chrono::{DateTime, Utc};
 use ember_domain::{
-    AgentProfile, AskApprovalRequest, AttachmentRef, CheckpointTaskRequest, ClaimTaskRequest,
-    CompleteTaskRequest, DomainError, FailTaskRequest, Message, MessageRole, PollResponse,
-    PostMessageRequest, Task, clamp_lease_secs, parse_mentions,
+    AgentMe, AgentScope, AskApprovalRequest, AttachmentRef, CheckpointTaskRequest,
+    ClaimTaskRequest, CompleteTaskRequest, DomainError, FailTaskRequest, Message, MessageRole,
+    PollResponse, PostMessageRequest, RESERVED_AGENT_SLUGS, Task, clamp_lease_secs, same_project,
+    task_artifact_ids,
 };
 use ember_infra::PushEvent;
 use serde::Deserialize;
@@ -15,12 +17,54 @@ use uuid::Uuid;
 
 use crate::auth::AuthedAgent;
 use crate::error::ApiError;
+use crate::input::{Body, OptionalBody};
 use crate::state::AppState;
 
 const POLL_MENTIONS_LIMIT: usize = 50;
 
-pub async fn agent_me(AuthedAgent(agent): AuthedAgent) -> Json<AgentProfile> {
-    Json(agent)
+pub async fn agent_me(
+    AuthedAgent(agent): AuthedAgent,
+    State(state): State<Arc<AppState>>,
+) -> Result<Json<AgentMe>, ApiError> {
+    let project = state.project_summary(&agent.project_id).await?;
+    Ok(Json(AgentMe { agent, project }))
+}
+
+/// Messages that call this agent, only from threads of its project.
+async fn unread_mentions(
+    state: &AppState,
+    agent: AgentScope<'_>,
+    slug: &str,
+    since: Option<DateTime<Utc>>,
+) -> Result<Vec<Message>, DomainError> {
+    // A reserved word calls nobody, also not an agent that has it.
+    if RESERVED_AGENT_SLUGS.contains(&slug) {
+        return Ok(Vec::new());
+    }
+    let found = state
+        .repo
+        .list_recent_mentions(slug, since, POLL_MENTIONS_LIMIT)
+        .await?;
+    let mut own_threads: HashMap<String, bool> = HashMap::new();
+    let mut messages = Vec::with_capacity(found.len());
+    for message in found {
+        let own = match own_threads.get(&message.thread_id) {
+            Some(own) => *own,
+            None => {
+                let own = match state.repo.get_thread(&message.thread_id).await {
+                    Ok(thread) => same_project(&thread.project_id, agent.project_id),
+                    Err(DomainError::NotFound(_)) => false,
+                    Err(err) => return Err(err),
+                };
+                own_threads.insert(message.thread_id.clone(), own);
+                own
+            }
+        };
+        if own {
+            messages.push(message);
+        }
+    }
+    Ok(messages)
 }
 
 pub async fn agent_poll(
@@ -29,19 +73,20 @@ pub async fn agent_poll(
 ) -> Result<Json<PollResponse>, ApiError> {
     let now = Utc::now();
     let prev_last_polled_at = agent.last_polled_at;
+    let scope = AgentScope::from(&agent);
+    // Before the poll time moves, so that a failure loses no mention.
+    let project = state.project_summary(&agent.project_id).await?;
 
     let updated_agent = state.repo.touch_agent_poll(&agent.id, now).await?;
-    let tasks = state.repo.poll_claimable_tasks(&agent.id, now).await?;
-    let unread_mentions = state
-        .repo
-        .list_recent_mentions(&agent.slug, prev_last_polled_at, POLL_MENTIONS_LIMIT)
-        .await?;
+    let tasks = state.repo.poll_claimable_tasks(scope, now).await?;
+    let unread_mentions = unread_mentions(&state, scope, &agent.slug, prev_last_polled_at).await?;
 
     Ok(Json(PollResponse {
         agent: updated_agent,
         tasks,
         unread_mentions,
         server_time: now,
+        project,
     }))
 }
 
@@ -49,13 +94,13 @@ pub async fn claim_task(
     AuthedAgent(agent): AuthedAgent,
     State(state): State<Arc<AppState>>,
     Path(task_id): Path<String>,
-    body: Option<Json<ClaimTaskRequest>>,
+    OptionalBody(body): OptionalBody<ClaimTaskRequest>,
 ) -> Result<Json<Task>, ApiError> {
-    let req = body.map(|Json(v)| v).unwrap_or_default();
+    let req = body.unwrap_or_default();
     let lease_secs = clamp_lease_secs(req.lease_secs);
     let task = state
         .repo
-        .claim_task(&task_id, &agent.id, lease_secs, Utc::now())
+        .claim_task(&task_id, (&agent).into(), lease_secs, Utc::now())
         .await?;
     Ok(Json(task))
 }
@@ -64,11 +109,11 @@ pub async fn checkpoint_task(
     AuthedAgent(agent): AuthedAgent,
     State(state): State<Arc<AppState>>,
     Path(task_id): Path<String>,
-    Json(req): Json<CheckpointTaskRequest>,
+    Body(req): Body<CheckpointTaskRequest>,
 ) -> Result<Json<Task>, ApiError> {
     let task = state
         .repo
-        .checkpoint_task(&task_id, &agent.id, req, Utc::now())
+        .checkpoint_task(&task_id, (&agent).into(), req, Utc::now())
         .await?;
     Ok(Json(task))
 }
@@ -77,12 +122,12 @@ pub async fn ask_approval(
     AuthedAgent(agent): AuthedAgent,
     State(state): State<Arc<AppState>>,
     Path(task_id): Path<String>,
-    Json(req): Json<AskApprovalRequest>,
+    Body(req): Body<AskApprovalRequest>,
 ) -> Result<Json<Task>, ApiError> {
     let summary = req.summary.clone();
     let task = state
         .repo
-        .request_task_approval(&task_id, &agent.id, req, Utc::now())
+        .request_task_approval(&task_id, (&agent).into(), req, Utc::now())
         .await?;
 
     let uids = state
@@ -115,14 +160,26 @@ pub async fn complete_task(
     State(state): State<Arc<AppState>>,
     Path(task_id): Path<String>,
     Query(query): Query<CompleteTaskQuery>,
-    Json(req): Json<CompleteTaskRequest>,
+    Body(mut req): Body<CompleteTaskRequest>,
 ) -> Result<Json<Task>, ApiError> {
     let now = Utc::now();
     let summary = req.result_summary.clone();
-    let task = state
-        .repo
-        .complete_task(&task_id, &agent.id, req, now)
-        .await?;
+    let scope = AgentScope::from(&agent);
+    if !req.artifact_ids.is_empty() {
+        // The task comes first, so that a foreign one is reported as missing.
+        scope.ensure_task(&state.repo.get_task(&task_id).await?)?;
+        req.artifact_ids = task_artifact_ids(std::mem::take(&mut req.artifact_ids))?;
+        for artifact_id in &req.artifact_ids {
+            let file = state.file_in_project(artifact_id, scope.project_id).await?;
+            if file.is_none() {
+                return Err(DomainError::InvalidInput(
+                    "artifact_ids must be stored files of this project".into(),
+                )
+                .into());
+            }
+        }
+    }
+    let task = state.repo.complete_task(&task_id, scope, req, now).await?;
 
     let uids = state
         .notification_uids_for_thread(&task.thread_id, None)
@@ -139,14 +196,25 @@ pub async fn complete_task(
             role: MessageRole::Agent,
             author_id: agent.id.clone(),
             author_name: agent.name.clone(),
-            mentions: parse_mentions(&summary),
+            // The task is completed already: a failed lookup only loses the mentions.
+            mentions: state
+                .mentions_in(&summary, &task.project_id)
+                .await
+                .inspect_err(|err| tracing::warn!(%err, "mentions were not looked up"))
+                .unwrap_or_default()
+                .into_iter()
+                .map(|(slug, _)| slug)
+                .collect(),
             content,
             content_offloaded,
             attachments,
             task_id: Some(task.id.clone()),
             created_at: Utc::now(),
         };
-        let _ = state.repo.append_message(msg, &uids).await;
+        let _ = state
+            .repo
+            .append_message_in(&agent.project_id, msg, &uids)
+            .await;
     }
 
     state
@@ -169,12 +237,12 @@ pub async fn fail_task(
     AuthedAgent(agent): AuthedAgent,
     State(state): State<Arc<AppState>>,
     Path(task_id): Path<String>,
-    Json(req): Json<FailTaskRequest>,
+    Body(req): Body<FailTaskRequest>,
 ) -> Result<Json<Task>, ApiError> {
     let error_msg = req.error_msg.clone();
     let task = state
         .repo
-        .fail_task(&task_id, &agent.id, req, Utc::now())
+        .fail_task(&task_id, (&agent).into(), req, Utc::now())
         .await?;
 
     let uids = state
@@ -203,9 +271,12 @@ async fn check_message_task(
     agent_id: &str,
     thread_id: &str,
     task_id: &str,
+    project_id: &str,
 ) -> Result<(), DomainError> {
     let task = match state.repo.get_task(task_id).await {
-        Ok(task) if task.thread_id == thread_id => task,
+        Ok(task) if task.thread_id == thread_id && same_project(&task.project_id, project_id) => {
+            task
+        }
         Ok(_) | Err(DomainError::NotFound(_)) => {
             return Err(DomainError::InvalidInput(
                 "task_id is not a task of this thread".into(),
@@ -226,11 +297,12 @@ async fn check_message_task(
 
 const MAX_ATTACHMENTS: usize = 20;
 
-/// Each attachment must name a stored artifact, and is described by what is
-/// stored, not by what the agent sent.
+/// Each attachment must name a stored artifact of the project, and is described
+/// by what is stored, not by what the agent sent.
 async fn stored_attachments(
     state: &AppState,
     requested: Vec<AttachmentRef>,
+    project_id: &str,
 ) -> Result<Vec<AttachmentRef>, DomainError> {
     if requested.len() > MAX_ATTACHMENTS {
         return Err(DomainError::InvalidInput(format!(
@@ -244,14 +316,13 @@ async fn stored_attachments(
             stored.push(read.clone());
             continue;
         }
-        let meta = match state.artifacts.meta(&attachment.artifact_id).await {
-            Ok(meta) => meta,
-            Err(DomainError::NotFound(_)) => {
-                return Err(DomainError::InvalidInput(
-                    "attachment is not a stored artifact".into(),
-                ));
-            }
-            Err(err) => return Err(err),
+        let Some(meta) = state
+            .file_in_project(&attachment.artifact_id, project_id)
+            .await?
+        else {
+            return Err(DomainError::InvalidInput(
+                "attachment is not a stored artifact".into(),
+            ));
         };
         stored.push(AttachmentRef {
             artifact_id: meta.id,
@@ -268,7 +339,7 @@ pub async fn post_agent_message(
     AuthedAgent(agent): AuthedAgent,
     State(state): State<Arc<AppState>>,
     Path(thread_id): Path<String>,
-    Json(req): Json<PostMessageRequest>,
+    Body(req): Body<PostMessageRequest>,
 ) -> Result<(StatusCode, Json<Message>), ApiError> {
     if req.content.trim().is_empty() && req.attachments.is_empty() {
         return Err(
@@ -277,12 +348,20 @@ pub async fn post_agent_message(
     }
 
     let thread = state.repo.get_thread(&thread_id).await?;
-    if let Some(task_id) = req.task_id.as_deref() {
-        check_message_task(&state, &agent.id, &thread_id, task_id).await?;
+    if !same_project(&thread.project_id, &agent.project_id) {
+        return Err(DomainError::NotFound(format!("thread {thread_id}")).into());
     }
-    let attachments = stored_attachments(&state, req.attachments).await?;
+    if let Some(task_id) = req.task_id.as_deref() {
+        check_message_task(&state, &agent.id, &thread_id, task_id, &thread.project_id).await?;
+    }
+    let attachments = stored_attachments(&state, req.attachments, &thread.project_id).await?;
 
-    let mentions = parse_mentions(&req.content);
+    let mentions = state
+        .mentions_in(&req.content, &thread.project_id)
+        .await?
+        .into_iter()
+        .map(|(slug, _)| slug)
+        .collect();
     let (content, content_offloaded, attachments) = state
         .maybe_offload_message(&req.content, attachments, &agent.id, &thread.project_id)
         .await?;
@@ -302,7 +381,10 @@ pub async fn post_agent_message(
         created_at: Utc::now(),
     };
 
-    let saved = state.repo.append_message(msg, &unread_uids).await?;
+    let saved = state
+        .repo
+        .append_message_in(&agent.project_id, msg, &unread_uids)
+        .await?;
 
     state
         .notify_best_effort(

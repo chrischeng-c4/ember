@@ -1160,10 +1160,13 @@ async fn memory_agent_write_rules(h: TestHarness) {
     let shared = put_ok(&h, ka, None, json!("shared"), "shared-a").await;
     put_ok(&h, ka, Some(&shared.id), json!("shared"), "shared-a2").await;
 
-    // Never into another agent's scope, whether or not the id exists.
-    for id in [None, Some(own.id.as_str()), Some("unused-id")] {
-        let (status, _) = put(&h, kb, id, own_scope(&a), "intrude").await;
-        assert_eq!(status, StatusCode::FORBIDDEN, "{id:?}");
+    // Never into another agent's scope. By id, an agent only changes what it
+    // can see (projects section 4.2), and it cannot choose the id of a new one.
+    let (status, _) = put(&h, kb, None, own_scope(&a), "intrude").await;
+    assert_eq!(status, StatusCode::FORBIDDEN);
+    for id in [own.id.as_str(), "unused-id"] {
+        let (status, _) = put(&h, kb, Some(id), own_scope(&a), "intrude").await;
+        assert_eq!(status, StatusCode::NOT_FOUND, "{id}");
     }
     let (status, _) = put(&h, ka, Some(&own.id), own_scope(&b), "give-away").await;
     assert_eq!(status, StatusCode::FORBIDDEN);
@@ -1172,7 +1175,7 @@ async fn memory_agent_write_rules(h: TestHarness) {
     // and the answer does not describe it.
     for scope in [own_scope(&b), json!("shared")] {
         let (status, body) = put(&h, kb, Some(&own.id), scope, "takeover").await;
-        assert_eq!(status, StatusCode::CONFLICT);
+        assert_eq!(status, StatusCode::NOT_FOUND);
         let text = String::from_utf8_lossy(&body);
         assert!(
             !text.contains(&a.agent.id) && !text.contains("own-a"),
@@ -1265,49 +1268,20 @@ async fn memory_human_access(h: TestHarness) {
 
 async fn memory_same_id_race(h: TestHarness) {
     let a = new_agent(&h, "Alpha").await;
-    let b = new_agent(&h, "Beta").await;
+    let (key, human) = (&a.api_key, &h.allowed_token);
     for round in 0..20 {
-        let shared = round % 2 == 1;
-        let id = format!("race-{round}");
-        let request = |agent: &CreateAgentResponse| {
-            let scope = if shared {
-                json!("shared")
-            } else {
-                own_scope(agent)
-            };
-            let body = json!({ "id": id, "scope": scope, "title": agent.agent.id, "summary": "s" });
-            let (app, key) = (h.app.clone(), agent.api_key.clone());
-            tokio::spawn(async move {
-                send_json(
-                    &app,
-                    Method::POST,
-                    "/api/v1/memories",
-                    Some(&key),
-                    Some(body),
-                )
-                .await
-                .0
-            })
-        };
-        let (first, second) = (request(&a), request(&b));
-        let (first, second) = (first.await.unwrap(), second.await.unwrap());
+        let note = put_ok(&h, key, None, own_scope(&a), &format!("note {round}")).await;
+        let change = put(&h, key, Some(&note.id), own_scope(&a), "changed");
+        let removal = delete(&h, human, &note.id);
+        let ((changed, _), (removed, _)) = tokio::join!(change, removal);
 
-        let lost = if shared {
-            StatusCode::FORBIDDEN
-        } else {
-            StatusCode::CONFLICT
-        };
-        let winner = match (first, second) {
-            (StatusCode::CREATED, other) if other == lost => &a,
-            (other, StatusCode::CREATED) if other == lost => &b,
-            outcome => panic!("round {round}: {outcome:?}"),
-        };
-        let uri = "/api/v1/memories";
-        let (_, body) = send_json(&h.app, Method::GET, uri, Some(&h.allowed_token), None).await;
-        let entries: Vec<MemoryEntry> = parse_json(&body);
-        let stored = entries.iter().find(|e| e.id == id).expect("stored entry");
-        assert_eq!(stored.created_by, winner.agent.id);
-        assert_eq!(stored.title, winner.agent.id);
+        // The change came first, or it finds nothing: it never creates.
+        assert!(
+            matches!(changed, StatusCode::CREATED | StatusCode::NOT_FOUND),
+            "round {round}: {changed}"
+        );
+        assert_eq!(removed, StatusCode::NO_CONTENT, "round {round}");
+        assert!(titles(&h, human, "").await.is_empty(), "round {round}");
     }
 }
 
@@ -1976,11 +1950,11 @@ async fn every_new_file_stores_its_project(h: TestHarness, stored: Stored) {
         file_project(&h, file.as_str().expect("an offloaded file"))
     };
 
-    // The thread decides: the person has no project, the agent is in General.
+    // The thread decides: the person has no project.
     for (bearer, uri) in [
         (&human, format!("/api/v1/threads/{atlas_thread}/messages")),
         (
-            &general.api_key,
+            &atlas.api_key,
             format!("/api/v1/agent/threads/{atlas_thread}/messages"),
         ),
     ] {
@@ -1992,18 +1966,11 @@ async fn every_new_file_stores_its_project(h: TestHarness, stored: Stored) {
     let task = created(&h, &human, "/api/v1/tasks", body).await;
     let task_id = id_of(&task);
     let uri = format!("/api/v1/agent/tasks/{task_id}/claim");
-    let (status, _) = send_json(&h.app, Method::POST, &uri, Some(&general.api_key), None).await;
+    let (status, _) = send_json(&h.app, Method::POST, &uri, Some(&atlas.api_key), None).await;
     assert_eq!(status, StatusCode::OK);
     let uri = format!("/api/v1/agent/tasks/{task_id}/complete?post_to_thread=true");
     let body = json!({"result_summary": long});
-    let (status, _) = send_json(
-        &h.app,
-        Method::POST,
-        &uri,
-        Some(&general.api_key),
-        Some(body),
-    )
-    .await;
+    let (status, _) = send_json(&h.app, Method::POST, &uri, Some(&atlas.api_key), Some(body)).await;
     assert_eq!(status, StatusCode::OK);
     let uri = format!("/api/v1/threads/{atlas_thread}/messages");
     let (_, reply) = send_json(&h.app, Method::GET, &uri, Some(&human), None).await;

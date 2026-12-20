@@ -1,11 +1,13 @@
 //! Projects. See `docs/design/projects.md`.
 
 use chrono::{DateTime, Utc};
-use serde::{Deserialize, Serialize};
+use serde::{Deserialize, Deserializer, Serialize};
+use std::collections::HashSet;
 use unicode_normalization::UnicodeNormalization;
 
 use crate::error::DomainError;
-use crate::rules::slugify_agent_name;
+use crate::model::{AgentProfile, Task};
+use crate::rules::{parse_mentions, slugify_agent_name};
 
 /// The id of the project "General". It never changes.
 pub const DEFAULT_PROJECT_ID: &str = "default";
@@ -19,6 +21,163 @@ const RESERVED_PROJECT_SLUGS: [&str; 3] = ["all", "default", "general"];
 /// reading: code that creates something must name its project.
 pub(crate) fn default_project_id() -> String {
     DEFAULT_PROJECT_ID.to_owned()
+}
+
+/// Reads a stored `project_id` that may also be `null` or empty.
+pub(crate) fn stored_project_id<'de, D: Deserializer<'de>>(
+    deserializer: D,
+) -> Result<String, D::Error> {
+    Ok(Option::<String>::deserialize(deserializer)?
+        .filter(|id| !id.is_empty())
+        .unwrap_or_else(default_project_id))
+}
+
+/// Whether two stored `project_id` values name the same project. Every check of
+/// a project uses this one function.
+///
+/// Until P6 a missing or empty one means General (section 8.3). From then on it
+/// is equal to nothing.
+pub fn same_project(one: &str, other: &str) -> bool {
+    fn until_p6(id: &str) -> &str {
+        if id.is_empty() {
+            DEFAULT_PROJECT_ID
+        } else {
+            id
+        }
+    }
+    until_p6(one) == until_p6(other)
+}
+
+/// An agent as the access rules see it: who it is and its one project.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct AgentScope<'a> {
+    pub id: &'a str,
+    pub project_id: &'a str,
+}
+
+impl<'a> From<&'a AgentProfile> for AgentScope<'a> {
+    fn from(agent: &'a AgentProfile) -> Self {
+        Self {
+            id: &agent.id,
+            project_id: &agent.project_id,
+        }
+    }
+}
+
+impl AgentScope<'_> {
+    /// Refuses a task of another project exactly like one that does not exist.
+    pub fn ensure_task(&self, task: &Task) -> Result<(), DomainError> {
+        if same_project(&task.project_id, self.project_id) {
+            Ok(())
+        } else {
+            Err(DomainError::NotFound(format!("task {}", task.id)))
+        }
+    }
+}
+
+/// Whether a store can have a document with this id. No agent has another one.
+pub fn can_be_document_id(id: &str) -> bool {
+    !id.is_empty()
+        && id.len() <= 1500
+        && !id.contains('/')
+        && id != "."
+        && id != ".."
+        && !(id.len() >= 4 && id.starts_with("__") && id.ends_with("__"))
+}
+
+/// Refuses to assign work in `project_id` to an agent of another project, or
+/// to one that does not exist.
+pub fn ensure_assignable(
+    agent: Option<&AgentProfile>,
+    project_id: &str,
+) -> Result<(), DomainError> {
+    if agent.is_some_and(|agent| same_project(&agent.project_id, project_id)) {
+        Ok(())
+    } else {
+        Err(DomainError::AgentNotInProject(
+            "this agent is not in the project of the thread".into(),
+        ))
+    }
+}
+
+/// The files of a completed task: each id once, in the order given.
+pub fn task_artifact_ids(ids: Vec<String>) -> Result<Vec<String>, DomainError> {
+    let mut seen = HashSet::new();
+    let ids: Vec<String> = ids
+        .into_iter()
+        .filter(|id| seen.insert(id.clone()))
+        .collect();
+    if ids.len() > MAX_TASK_ARTIFACTS {
+        return Err(DomainError::InvalidInput(format!(
+            "a task takes at most {MAX_TASK_ARTIFACTS} artifact_ids"
+        )));
+    }
+    Ok(ids)
+}
+
+/// What an agent learns about its own project.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ProjectSummary {
+    pub id: String,
+    pub name: String,
+    pub slug: String,
+    pub status: ProjectStatus,
+}
+
+impl ProjectSummary {
+    /// General, as it is before its document exists.
+    pub fn general() -> Self {
+        Self {
+            id: DEFAULT_PROJECT_ID.into(),
+            name: "General".into(),
+            slug: "general".into(),
+            status: ProjectStatus::Active,
+        }
+    }
+}
+
+impl From<Project> for ProjectSummary {
+    fn from(project: Project) -> Self {
+        Self {
+            id: project.id,
+            name: project.name,
+            slug: project.slug,
+            status: project.status,
+        }
+    }
+}
+
+/// At most this many different slugs of one text are looked up.
+const MAX_MENTION_LOOKUPS: usize = 20;
+/// How many files a completed task can name, after repeats are removed.
+pub const MAX_TASK_ARTIFACTS: usize = 100;
+
+/// The slugs of `content` that can call an agent: without the reserved words,
+/// and at most 20.
+pub fn mention_candidates(content: &str) -> Vec<String> {
+    parse_mentions(content)
+        .into_iter()
+        .filter(|slug| !RESERVED_AGENT_SLUGS.contains(&slug.as_str()))
+        .take(MAX_MENTION_LOOKUPS)
+        .collect()
+}
+
+/// The `candidates` that name an agent of `project_id`, in their order, each
+/// with that agent's id. `found` are the agents that have one of the slugs.
+pub fn mentioned_in_project(
+    candidates: Vec<String>,
+    found: &[AgentProfile],
+    project_id: &str,
+) -> Vec<(String, String)> {
+    candidates
+        .into_iter()
+        .filter_map(|slug| {
+            let agent = found
+                .iter()
+                .find(|a| a.slug == slug && same_project(&a.project_id, project_id))?;
+            Some((slug, agent.id.clone()))
+        })
+        .collect()
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]

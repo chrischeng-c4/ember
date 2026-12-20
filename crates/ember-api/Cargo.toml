@@ -14,7 +14,7 @@ weave-firebase = { workspace = true, features = ["ssr"] }
 axum.workspace = true
 chrono.workspace = true
 serde.workspace = true
-serde_json.workspace = true
+serde_json = { workspace = true, features = ["raw_value"] }
 tower-http.workspace = true
 tracing.workspace = true
 uuid.workspace = true
@@ -24,3 +24,4 @@ async-trait.workspace = true
 tokio.workspace = true
 tower = { workspace = true, features = ["util"] }
 base64 = "0.23"
+firestore = "0.47"

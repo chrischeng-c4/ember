@@ -1,6 +1,8 @@
 use std::path::Path;
 
-use ember_domain::{AgentProfile, ArtifactMeta, MemoryEntry, Message, PollResponse, Task};
+use ember_domain::{
+    AgentMe, ArtifactMeta, MemoryEntry, Message, PollResponse, ProjectStatus, ProjectSummary, Task,
+};
 use serde::Serialize;
 
 use crate::error::CliError;
@@ -29,10 +31,19 @@ pub fn format_init(path: &Path, url: &str, json: bool) -> Result<String, CliErro
     ))
 }
 
-pub fn format_agent_profile(agent: &AgentProfile, json: bool) -> Result<String, CliError> {
+fn project_line(project: &ProjectSummary) -> String {
+    let status = match project.status {
+        ProjectStatus::Active => "active",
+        ProjectStatus::Archived => "archived",
+    };
+    format!("Project: {} ({}), {status}", project.name, project.slug)
+}
+
+pub fn format_agent_profile(me: &AgentMe, json: bool) -> Result<String, CliError> {
     if json {
-        return to_json(agent);
+        return to_json(me);
     }
+    let agent = &me.agent;
     let mut lines = vec![
         format!("Agent: {} ({})", agent.name, agent.slug),
         format!("ID: {}", agent.id),
@@ -45,6 +56,7 @@ pub fn format_agent_profile(agent: &AgentProfile, json: bool) -> Result<String, 
     if !agent.capabilities.is_empty() {
         lines.push(format!("Capabilities: {}", agent.capabilities.join(", ")));
     }
+    lines.extend(me.project.as_ref().map(project_line));
     Ok(lines.join("\n"))
 }
 
@@ -57,6 +69,9 @@ pub fn format_poll(poll: &PollResponse, json: bool) -> Result<String, CliError> 
         format!("Server time: {}", poll.server_time.to_rfc3339()),
         format!("Tasks: {}", poll.tasks.len()),
     ];
+    if let Some(project) = &poll.project {
+        lines.insert(1, project_line(project));
+    }
     for task in &poll.tasks {
         lines.push(format!(
             "  - [{}] {:?} ({}/{}) {}",

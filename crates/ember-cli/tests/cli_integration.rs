@@ -150,6 +150,7 @@ async fn handle_poll(headers: HeaderMap) -> Response {
             created_at: now,
         }],
         server_time: now,
+        project: None,
     })
     .into_response()
 }

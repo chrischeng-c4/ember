@@ -11,12 +11,15 @@ pub use api_key::{
 pub use error::{ApiErrorBody, DomainError};
 pub use model::*;
 pub use project::{
-    DEFAULT_PROJECT_ID, NewProject, Project, ProjectCounter, ProjectStatus, RESERVED_AGENT_SLUGS,
-    clean_name, project_slug_candidates,
+    AgentScope, DEFAULT_PROJECT_ID, MAX_TASK_ARTIFACTS, NewProject, Project, ProjectCounter,
+    ProjectStatus, ProjectSummary, RESERVED_AGENT_SLUGS, can_be_document_id, clean_name,
+    ensure_assignable, mention_candidates, mentioned_in_project, project_slug_candidates,
+    same_project, task_artifact_ids,
 };
 pub use rules::{
     DEFAULT_LEASE_SECS, DEFAULT_MAX_STEPS, FCM_PAYLOAD_LIMIT_BYTES, INLINE_CONTENT_LIMIT_BYTES,
     MAX_ALLOWED_STEPS, MAX_LEASE_SECS, MemoryActor, authorize_memory_delete, authorize_memory_put,
-    can_claim_task, clamp_lease_secs, clamp_max_steps, ensure_running_by, parse_mentions,
-    should_offload_content, slugify_agent_name, truncate_fcm_text, validate_next_step,
+    authorize_memory_update, can_claim_task, clamp_lease_secs, clamp_max_steps, ensure_running_by,
+    parse_mentions, should_offload_content, slugify_agent_name, truncate_fcm_text,
+    validate_next_step,
 };

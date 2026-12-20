@@ -1,17 +1,20 @@
 use async_trait::async_trait;
 use chrono::{DateTime, Utc};
 use ember_domain::{
-    AgentProfile, AgentSecret, AskApprovalRequest, CheckpointTaskRequest, CompleteTaskRequest,
-    DecideApprovalRequest, DeviceRegistration, DomainError, FailTaskRequest, MemoryActor,
-    MemoryEntry, MemoryQuery, Message, Task, TaskStatus, Thread, UpdateThreadRequest,
+    AgentProfile, AgentScope, AgentSecret, AskApprovalRequest, CheckpointTaskRequest,
+    CompleteTaskRequest, DecideApprovalRequest, DeviceRegistration, DomainError, FailTaskRequest,
+    MemoryActor, MemoryEntry, MemoryQuery, Message, Task, TaskStatus, Thread, UpdateThreadRequest,
+    same_project,
 };
+
+use crate::projects::ProjectStore;
 
 /// Persistence boundary for all Ember entities.
 ///
 /// Implementations must keep [`AgentProfile`] and [`AgentSecret`] strictly isolated:
 /// `AgentProfile` records must never store or expose `key_hash`.
 #[async_trait]
-pub trait Repository: Send + Sync {
+pub trait Repository: ProjectStore {
     // -------------------------------------------------------------------------
     // Agents & Secrets
     // -------------------------------------------------------------------------
@@ -25,6 +28,12 @@ pub trait Repository: Send + Sync {
     async fn get_agent(&self, agent_id: &str) -> Result<AgentProfile, DomainError>;
 
     async fn get_agent_by_slug(&self, slug: &str) -> Result<Option<AgentProfile>, DomainError>;
+
+    /// The agents that have one of these slugs, at most 20 slugs, in one query.
+    async fn find_agents_by_slugs(
+        &self,
+        slugs: &[String],
+    ) -> Result<Vec<AgentProfile>, DomainError>;
 
     async fn list_agents(&self) -> Result<Vec<AgentProfile>, DomainError>;
 
@@ -76,6 +85,16 @@ pub trait Repository: Send + Sync {
         unread_uids: &[String],
     ) -> Result<Message, DomainError>;
 
+    /// [`Self::append_message`] for an agent: only to a thread of
+    /// `project_id`, checked with the same read of the thread that the write
+    /// depends on. Another thread is reported as missing.
+    async fn append_message_in(
+        &self,
+        project_id: &str,
+        msg: Message,
+        unread_uids: &[String],
+    ) -> Result<Message, DomainError>;
+
     async fn list_messages(
         &self,
         thread_id: &str,
@@ -93,6 +112,9 @@ pub trait Repository: Send + Sync {
     // Tasks
     // -------------------------------------------------------------------------
 
+    /// Stores a task in one transaction: it takes the project of its thread,
+    /// and its assigned agent must be in that project. A repeat with the same
+    /// idempotency key gives the stored task.
     async fn create_task(&self, task: Task) -> Result<Task, DomainError>;
 
     async fn get_task(&self, task_id: &str) -> Result<Task, DomainError>;
@@ -105,14 +127,14 @@ pub trait Repository: Send + Sync {
 
     async fn poll_claimable_tasks(
         &self,
-        agent_id: &str,
+        agent: AgentScope<'_>,
         now: DateTime<Utc>,
     ) -> Result<Vec<Task>, DomainError>;
 
     async fn claim_task(
         &self,
         task_id: &str,
-        agent_id: &str,
+        agent: AgentScope<'_>,
         lease_secs: u64,
         now: DateTime<Utc>,
     ) -> Result<Task, DomainError>;
@@ -120,7 +142,7 @@ pub trait Repository: Send + Sync {
     async fn checkpoint_task(
         &self,
         task_id: &str,
-        agent_id: &str,
+        agent: AgentScope<'_>,
         req: CheckpointTaskRequest,
         now: DateTime<Utc>,
     ) -> Result<Task, DomainError>;
@@ -128,7 +150,7 @@ pub trait Repository: Send + Sync {
     async fn request_task_approval(
         &self,
         task_id: &str,
-        agent_id: &str,
+        agent: AgentScope<'_>,
         req: AskApprovalRequest,
         now: DateTime<Utc>,
     ) -> Result<Task, DomainError>;
@@ -144,7 +166,7 @@ pub trait Repository: Send + Sync {
     async fn complete_task(
         &self,
         task_id: &str,
-        agent_id: &str,
+        agent: AgentScope<'_>,
         req: CompleteTaskRequest,
         now: DateTime<Utc>,
     ) -> Result<Task, DomainError>;
@@ -152,7 +174,7 @@ pub trait Repository: Send + Sync {
     async fn fail_task(
         &self,
         task_id: &str,
-        agent_id: &str,
+        agent: AgentScope<'_>,
         req: FailTaskRequest,
         now: DateTime<Utc>,
     ) -> Result<Task, DomainError>;
@@ -166,6 +188,16 @@ pub trait Repository: Send + Sync {
     /// Creates or updates a memory entry if `actor` may, atomically with the read
     /// of what is stored under its id. See [`ember_domain::authorize_memory_put`].
     async fn put_memory(
+        &self,
+        actor: &MemoryActor,
+        entry: MemoryEntry,
+    ) -> Result<MemoryEntry, DomainError>;
+
+    async fn get_memory(&self, memory_id: &str) -> Result<Option<MemoryEntry>, DomainError>;
+
+    /// Like [`Self::put_memory`], but only for an entry that exists and that
+    /// `actor` may see. See [`ember_domain::authorize_memory_update`].
+    async fn update_memory(
         &self,
         actor: &MemoryActor,
         entry: MemoryEntry,
@@ -284,9 +316,12 @@ pub(crate) fn filter_memories(
 
 /// Shared helper to determine whether a task is claimable by `agent_id` at `now`
 /// during polling (`Queued`, or `Running` with expired lease).
-pub(crate) fn is_poll_claimable(task: &Task, agent_id: &str, now: DateTime<Utc>) -> bool {
+pub(crate) fn is_poll_claimable(task: &Task, agent: AgentScope<'_>, now: DateTime<Utc>) -> bool {
+    if !same_project(&task.project_id, agent.project_id) {
+        return false;
+    }
     if let Some(assigned) = task.assigned_agent_id.as_deref()
-        && assigned != agent_id
+        && assigned != agent.id
     {
         return false;
     }

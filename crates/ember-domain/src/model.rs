@@ -4,7 +4,7 @@ use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 
 use crate::error::DomainError;
-use crate::project::default_project_id;
+use crate::project::{ProjectSummary, default_project_id, stored_project_id};
 
 /// Lifecycle status of a registered agent.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -18,7 +18,7 @@ pub enum AgentStatus {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct AgentProfile {
     pub id: String,
-    #[serde(default = "default_project_id")]
+    #[serde(default = "default_project_id", deserialize_with = "stored_project_id")]
     pub project_id: String,
     pub name: String,
     pub slug: String,
@@ -79,7 +79,7 @@ pub enum ThreadStatus {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Thread {
     pub id: String,
-    #[serde(default = "default_project_id")]
+    #[serde(default = "default_project_id", deserialize_with = "stored_project_id")]
     pub project_id: String,
     pub title: String,
     #[serde(default)]
@@ -220,7 +220,7 @@ pub struct ApprovalDecision {
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct Task {
     pub id: String,
-    #[serde(default = "default_project_id")]
+    #[serde(default = "default_project_id", deserialize_with = "stored_project_id")]
     pub project_id: String,
     pub thread_id: String,
     pub title: String,
@@ -348,7 +348,7 @@ impl MemoryScope {
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct MemoryEntry {
     pub id: String,
-    #[serde(default = "default_project_id")]
+    #[serde(default = "default_project_id", deserialize_with = "stored_project_id")]
     pub project_id: String,
     pub scope: MemoryScope,
     pub title: String,
@@ -427,6 +427,19 @@ pub struct PollResponse {
     #[serde(default)]
     pub unread_mentions: Vec<Message>,
     pub server_time: DateTime<Utc>,
+    /// The project of the agent. An older hub does not send it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub project: Option<ProjectSummary>,
+}
+
+/// Reply of `GET /agent/me`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AgentMe {
+    #[serde(flatten)]
+    pub agent: AgentProfile,
+    /// `None` from a hub without projects, or for a project that is gone.
+    #[serde(default)]
+    pub project: Option<ProjectSummary>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -476,7 +489,7 @@ pub struct ClientConfig {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ArtifactMeta {
     pub id: String,
-    #[serde(default = "default_project_id")]
+    #[serde(default = "default_project_id", deserialize_with = "stored_project_id")]
     pub project_id: String,
     pub filename: String,
     pub content_type: String,

@@ -2,9 +2,9 @@
 
 use chrono::Utc;
 use ember_domain::{
-    AgentProfile, ArtifactMeta, DEFAULT_PROJECT_ID, DomainError, MemoryActor, MemoryEntry, Project,
-    ProjectStatus, RESERVED_AGENT_SLUGS, Task, Thread, authorize_memory_put, clean_name,
-    project_slug_candidates,
+    AgentProfile, AgentStatus, ArtifactMeta, DEFAULT_PROJECT_ID, DomainError, MemoryActor,
+    MemoryEntry, Project, ProjectStatus, RESERVED_AGENT_SLUGS, Task, Thread, authorize_memory_put,
+    clean_name, mention_candidates, mentioned_in_project, project_slug_candidates, same_project,
 };
 use serde_json::{Value, json};
 
@@ -228,4 +228,81 @@ fn the_reserved_words_for_agents() {
         RESERVED_AGENT_SLUGS,
         ["all", "everyone", "here", "system", "ember"]
     );
+}
+
+/// Old production data may have `null` or an empty text in place of the field.
+#[test]
+fn a_null_or_empty_project_reads_as_general() {
+    let at = "2026-01-02T03:04:05Z";
+    let documents = [
+        json!({"id": "a", "name": "n", "slug": "s", "status": "active", "key_prefix": "k",
+            "created_at": at, "updated_at": at}),
+        json!({"id": "t", "title": "T", "status": "open", "created_by": "u",
+            "created_at": at, "updated_at": at}),
+        json!({"id": "k", "thread_id": "t", "title": "T", "status": "queued", "max_steps": 1,
+            "created_by": "u", "created_at": at, "updated_at": at}),
+        json!({"id": "m", "scope": "shared", "title": "T", "summary": "s", "created_by": "u",
+            "created_at": at, "updated_at": at}),
+        json!({"id": "f", "filename": "f", "content_type": "t", "size_bytes": 1,
+            "created_by": "u", "created_at": at}),
+    ];
+    let read = |kind: usize, value: Value| -> Result<String, serde_json::Error> {
+        Ok(match kind {
+            0 => serde_json::from_value::<AgentProfile>(value)?.project_id,
+            1 => serde_json::from_value::<Thread>(value)?.project_id,
+            2 => serde_json::from_value::<Task>(value)?.project_id,
+            3 => serde_json::from_value::<MemoryEntry>(value)?.project_id,
+            _ => serde_json::from_value::<ArtifactMeta>(value)?.project_id,
+        })
+    };
+    for (kind, document) in documents.into_iter().enumerate() {
+        for stored in [json!(null), json!("")] {
+            let mut document = document.clone();
+            document["project_id"] = stored.clone();
+            let project = read(kind, document).unwrap_or_else(|err| panic!("{kind}: {err}"));
+            assert_eq!(project, DEFAULT_PROJECT_ID, "{kind} {stored}");
+        }
+    }
+}
+
+#[test]
+fn one_function_compares_projects() {
+    assert!(same_project("p-atlas", "p-atlas"));
+    assert!(!same_project("p-atlas", "p-other"));
+    assert!(!same_project("p-atlas", DEFAULT_PROJECT_ID));
+    // Until P6 a missing project means General, and nothing else.
+    assert!(same_project("", DEFAULT_PROJECT_ID));
+    assert!(same_project(DEFAULT_PROJECT_ID, ""));
+    assert!(!same_project("", "p-atlas"));
+}
+
+#[test]
+fn the_same_slug_in_two_projects_means_the_agent_of_that_project() {
+    let now = Utc::now();
+    let agent = |id: &str, project_id: &str| AgentProfile {
+        id: id.into(),
+        project_id: project_id.into(),
+        name: "Twin".into(),
+        slug: "twin".into(),
+        description: String::new(),
+        capabilities: Vec::new(),
+        status: AgentStatus::Active,
+        key_prefix: "emb_0000".into(),
+        last_polled_at: None,
+        created_at: now,
+        updated_at: now,
+        revoked_at: None,
+    };
+    let found = [
+        agent("in-general", DEFAULT_PROJECT_ID),
+        agent("in-atlas", "p-atlas"),
+    ];
+    let candidates = mention_candidates("@twin hi");
+    for (project, id) in [(DEFAULT_PROJECT_ID, "in-general"), ("p-atlas", "in-atlas")] {
+        assert_eq!(
+            mentioned_in_project(candidates.clone(), &found, project),
+            [("twin".to_owned(), id.to_owned())]
+        );
+    }
+    assert!(mentioned_in_project(candidates, &found, "p-other").is_empty());
 }

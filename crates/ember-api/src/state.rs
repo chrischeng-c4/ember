@@ -1,6 +1,12 @@
-use std::sync::Arc;
+use std::collections::HashMap;
+use std::sync::{Arc, Mutex, PoisonError};
+use std::time::{Duration, Instant};
 
-use ember_domain::{AttachmentRef, ClientConfig, DomainError, should_offload_content};
+use ember_domain::{
+    ArtifactMeta, AttachmentRef, ClientConfig, DEFAULT_PROJECT_ID, DomainError, ProjectSummary,
+    can_be_document_id, ensure_assignable, mention_candidates, mentioned_in_project, same_project,
+    should_offload_content,
+};
 use ember_infra::{
     AgentAuth, ArtifactStore, EmberInfra, EmberRuntimeConfig, HumanAuth, PushEvent, PushNotifier,
     Repository,
@@ -8,6 +14,8 @@ use ember_infra::{
 use tracing::warn;
 
 const OFFLOAD_PREVIEW_BYTES: usize = 4096;
+/// How old the copy of a project may be (`docs/design/projects.md`, section 9).
+const PROJECT_COPY_AGE: Duration = Duration::from_secs(60);
 
 /// Shared application state injected into `ember-api` Axum handlers.
 pub struct AppState {
@@ -19,6 +27,7 @@ pub struct AppState {
     pub human_auth: HumanAuth,
     pub agent_auth: AgentAuth,
     pub client_config: ClientConfig,
+    projects: Mutex<HashMap<String, (Instant, Option<ProjectSummary>)>>,
 }
 
 impl AppState {
@@ -32,7 +41,82 @@ impl AppState {
             human_auth: infra.human_auth,
             agent_auth: infra.agent_auth,
             client_config: infra.client_config,
+            projects: Mutex::default(),
         }
+    }
+
+    /// The project an agent is in, for its own replies. General exists before
+    /// its document does.
+    pub(crate) async fn project_summary(
+        &self,
+        id: &str,
+    ) -> Result<Option<ProjectSummary>, DomainError> {
+        let copy = |projects: &Mutex<HashMap<String, (Instant, Option<ProjectSummary>)>>| {
+            let projects = projects.lock().unwrap_or_else(PoisonError::into_inner);
+            projects
+                .get(id)
+                .filter(|(read_at, _)| read_at.elapsed() < PROJECT_COPY_AGE)
+                .map(|(_, project)| project.clone())
+        };
+        if let Some(project) = copy(&self.projects) {
+            return Ok(project);
+        }
+        let project = match self.repo.get_project(id).await? {
+            Some(project) => Some(project.into()),
+            None => same_project(id, DEFAULT_PROJECT_ID).then(ProjectSummary::general),
+        };
+        self.projects
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .insert(id.to_owned(), (Instant::now(), project.clone()));
+        Ok(project)
+    }
+
+    /// The metadata of a file of `project_id`, without its content. `None` if
+    /// there is no such file there.
+    pub(crate) async fn file_in_project(
+        &self,
+        artifact_id: &str,
+        project_id: &str,
+    ) -> Result<Option<ArtifactMeta>, DomainError> {
+        match self.artifacts.meta(artifact_id).await {
+            Ok(meta) if same_project(&meta.project_id, project_id) => Ok(Some(meta)),
+            Ok(_) | Err(DomainError::NotFound(_) | DomainError::InvalidInput(_)) => Ok(None),
+            Err(err) => Err(err),
+        }
+    }
+
+    /// Refuses an agent that is not in `project_id` (section 3.2).
+    pub(crate) async fn ensure_agent_in_project(
+        &self,
+        agent_id: &str,
+        project_id: &str,
+    ) -> Result<(), DomainError> {
+        let agent = if can_be_document_id(agent_id) {
+            match self.repo.get_agent(agent_id).await {
+                Ok(agent) => Some(agent),
+                Err(DomainError::NotFound(_)) => None,
+                Err(err) => return Err(err),
+            }
+        } else {
+            None
+        };
+        ensure_assignable(agent.as_ref(), project_id)
+    }
+
+    /// The agents of `project_id` that a text calls: slug and agent id, in the
+    /// order of the text (section 4.3).
+    pub(crate) async fn mentions_in(
+        &self,
+        content: &str,
+        project_id: &str,
+    ) -> Result<Vec<(String, String)>, DomainError> {
+        let candidates = mention_candidates(content);
+        if candidates.is_empty() {
+            return Ok(Vec::new());
+        }
+        let found = self.repo.find_agents_by_slugs(&candidates).await?;
+        Ok(mentioned_in_project(candidates, &found, project_id))
     }
 
     /// Collects deduplicated human recipient UIDs for push notifications on a thread,

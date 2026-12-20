@@ -5,7 +5,7 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use chrono::{DateTime, Utc};
 use ember_domain::{
-    AgentProfile, AgentSecret, AgentStatus, AskApprovalRequest, CheckpointTaskRequest,
+    AgentProfile, AgentScope, AgentSecret, AgentStatus, AskApprovalRequest, CheckpointTaskRequest,
     CompleteTaskRequest, DecideApprovalRequest, FailTaskRequest, MemoryActor, MemoryEntry,
     MemoryQuery, MemoryScope, Message, MessageRole, Task, TaskStatus, Thread, ThreadStatus,
     UpdateThreadRequest,
@@ -15,11 +15,20 @@ use serde_json::{Value, json};
 use uuid::Uuid;
 
 const PROJECT: &str = "p-atlas";
+const BOT: AgentScope<'static> = AgentScope {
+    id: "bot",
+    project_id: PROJECT,
+};
+const OLD_BOT: AgentScope<'static> = AgentScope {
+    id: "bot",
+    project_id: "default",
+};
 
 /// Methods of the trait that write nothing.
 const READS: &[&str] = &[
     "get_agent",
     "get_agent_by_slug",
+    "find_agents_by_slugs",
     "list_agents",
     "find_agent_by_key_hash",
     "get_thread",
@@ -30,6 +39,7 @@ const READS: &[&str] = &[
     "list_tasks",
     "poll_claimable_tasks",
     "query_memories",
+    "get_memory",
     "list_devices_for_users",
 ];
 
@@ -202,7 +212,15 @@ async fn keep_the_project(repo: &dyn Repository) -> BTreeSet<&'static str> {
         task_id: None,
         created_at: now,
     };
+    let again = Message {
+        id: "message-2".into(),
+        ..message.clone()
+    };
     call!(covered, repo.append_message(message, &["uid".to_owned()]));
+    call!(
+        covered,
+        repo.append_message_in(PROJECT, again, &["uid".to_owned()])
+    );
     thread_kept!(repo.get_thread("thread").await.expect("thread"));
 
     let ask = || AskApprovalRequest {
@@ -224,35 +242,35 @@ async fn keep_the_project(repo: &dyn Repository) -> BTreeSet<&'static str> {
 
     // Approved, then completed.
     task_kept!(call!(covered, repo.create_task(task("one", now))));
-    task_kept!(call!(covered, repo.claim_task("one", "bot", 60, now)));
+    task_kept!(call!(covered, repo.claim_task("one", BOT, 60, now)));
     let checkpoint = CheckpointTaskRequest::default();
     task_kept!(call!(
         covered,
-        repo.checkpoint_task("one", "bot", checkpoint, now)
+        repo.checkpoint_task("one", BOT, checkpoint, now)
     ));
     task_kept!(call!(
         covered,
-        repo.request_task_approval("one", "bot", ask(), now)
+        repo.request_task_approval("one", BOT, ask(), now)
     ));
     task_kept!(call!(
         covered,
         repo.decide_task_approval("one", "uid", decide(true), now)
     ));
-    task_kept!(call!(covered, repo.claim_task("one", "bot", 60, now)));
-    task_kept!(call!(covered, repo.complete_task("one", "bot", done, now)));
+    task_kept!(call!(covered, repo.claim_task("one", BOT, 60, now)));
+    task_kept!(call!(covered, repo.complete_task("one", BOT, done, now)));
     // Failed.
     task_kept!(call!(covered, repo.create_task(task("two", now))));
-    task_kept!(call!(covered, repo.claim_task("two", "bot", 60, now)));
-    task_kept!(call!(covered, repo.fail_task("two", "bot", failed, now)));
+    task_kept!(call!(covered, repo.claim_task("two", BOT, 60, now)));
+    task_kept!(call!(covered, repo.fail_task("two", BOT, failed, now)));
     // Cancelled by a person.
     task_kept!(call!(covered, repo.create_task(task("three", now))));
     task_kept!(call!(covered, repo.cancel_task("three", now)));
     // Rejected.
     task_kept!(call!(covered, repo.create_task(task("four", now))));
-    task_kept!(call!(covered, repo.claim_task("four", "bot", 60, now)));
+    task_kept!(call!(covered, repo.claim_task("four", BOT, 60, now)));
     task_kept!(call!(
         covered,
-        repo.request_task_approval("four", "bot", ask(), now)
+        repo.request_task_approval("four", BOT, ask(), now)
     ));
     task_kept!(call!(
         covered,
@@ -267,6 +285,9 @@ async fn keep_the_project(repo: &dyn Repository) -> BTreeSet<&'static str> {
     // A change that names no project of its own carries the default.
     let change = memory("kept", "default", now);
     let stored = call!(covered, repo.put_memory(&human, change));
+    assert_eq!(stored.project_id, PROJECT);
+    let change = memory("kept", "default", now);
+    let stored = call!(covered, repo.update_memory(&human, change));
     assert_eq!(stored.project_id, PROJECT);
     call!(covered, repo.delete_memory(&human, "removed"));
     assert_eq!(
@@ -406,7 +427,10 @@ async fn documents_without_a_project_are_read_and_written_in_firestore() {
         assert_eq!(polled.project_id, "default", "{database}");
         let thread = repo.mark_thread_read("thread", "uid").await.expect("read");
         assert_eq!(thread.project_id, "default", "{database}");
-        let task = repo.claim_task("one", "bot", 60, now).await.expect("claim");
+        let task = repo
+            .claim_task("one", OLD_BOT, 60, now)
+            .await
+            .expect("claim");
         assert_eq!(task.project_id, "default", "{database}");
         let entry = memory("old", "default", now);
         repo.put_memory(&MemoryActor::Human, entry)

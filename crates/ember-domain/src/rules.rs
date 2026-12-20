@@ -4,29 +4,38 @@ use chrono::{DateTime, Utc};
 
 use crate::error::DomainError;
 use crate::model::{MemoryEntry, MemoryScope, Task, TaskStatus};
+use crate::project::same_project;
 
 /// Who is reading or changing memory entries.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum MemoryActor {
     /// An allowlisted human.
     Human,
-    /// An agent, by id.
-    Agent(String),
+    /// An agent, by id and with its one project.
+    Agent { id: String, project_id: String },
 }
 
 impl MemoryActor {
     /// Whether the entry may be returned to this actor.
     pub fn can_view(&self, entry: &MemoryEntry) -> bool {
-        match (self, &entry.scope) {
-            (Self::Human, _) | (Self::Agent(_), MemoryScope::Shared) => true,
-            (Self::Agent(id), MemoryScope::Agent(owner)) => id == owner,
+        match self {
+            Self::Human => true,
+            Self::Agent { id, project_id } => {
+                same_project(&entry.project_id, project_id)
+                    && match &entry.scope {
+                        MemoryScope::Shared => true,
+                        MemoryScope::Agent(owner) => id == owner,
+                    }
+            }
         }
     }
 
     /// Whether a visible entry may be updated or deleted by this actor.
     fn can_change(&self, entry: &MemoryEntry) -> bool {
         match (self, &entry.scope) {
-            (Self::Agent(id), MemoryScope::Shared) => *id == entry.created_by,
+            (Self::Agent { id, .. }, MemoryScope::Shared) => {
+                self.can_view(entry) && *id == entry.created_by
+            }
             _ => self.can_view(entry),
         }
     }
@@ -43,7 +52,7 @@ pub fn authorize_memory_put(
     existing: Option<&MemoryEntry>,
     mut entry: MemoryEntry,
 ) -> Result<MemoryEntry, DomainError> {
-    if let MemoryActor::Agent(id) = actor
+    if let MemoryActor::Agent { id, .. } = actor
         && let MemoryScope::Agent(owner) = &entry.scope
         && id != owner
     {
@@ -64,6 +73,22 @@ pub fn authorize_memory_put(
         entry.created_at = existing.created_at;
     }
     Ok(entry)
+}
+
+/// Decides a change by id of what `actor` may see: an agent cannot choose the
+/// id of a new memory, and a hidden one is reported as missing.
+pub fn authorize_memory_update(
+    actor: &MemoryActor,
+    id: &str,
+    existing: Option<&MemoryEntry>,
+    entry: MemoryEntry,
+) -> Result<MemoryEntry, DomainError> {
+    match existing {
+        Some(existing) if actor.can_view(existing) => {
+            authorize_memory_put(actor, Some(existing), entry)
+        }
+        _ => Err(DomainError::NotFound(format!("memory {id}"))),
+    }
 }
 
 /// Decides a delete of `existing`. A hidden entry is reported as missing.
