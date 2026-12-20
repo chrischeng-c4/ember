@@ -213,10 +213,10 @@ impl FirestoreRepository {
         }
     }
 
-    /// Waits until no other write of this thread runs in this server. The first
-    /// request of an existing agent takes its turn here too, by key hash. The
+    /// Waits until no other write of this thread runs in this server. The
     /// writes of a busy thread then do not abort each other until they give
-    /// up; [`retry_contention`] is left for the writes of other servers.
+    /// up; [`retry_contention`] is left for the writes of other servers. The
+    /// first request of an existing agent takes its turn here too, by key hash.
     async fn thread_turn(&self, thread_id: &str) -> MutexGuard<'_, ()> {
         let mut hasher = DefaultHasher::new();
         thread_id.hash(&mut hasher);

@@ -294,7 +294,7 @@ For hand-made agents, `agent_secrets` stays the truth, because an older server k
 - **There is one by now, `active` and of the same agent:** another request was faster. Nothing is written, and this request **succeeds**.
 - Anything else (`replaced`, `revoked`, another agent): `401`.
 
-A lost race is retried and then finds the document of the other request. So two first requests at the same moment both work.
+A lost race is retried and reads `agent_keys/{hash}` again first; if the document is there, the request is checked as any other and locks nothing. In one server, requests with the same key also take turns, because many of these transactions at once abort each other until they give up. So first requests at the same moment all work.
 
 | Race | Result |
 |---|---|
@@ -1017,7 +1017,7 @@ All allowlisted users can see this. The agent list is already visible to all of 
 - Creating an agent in the web UI stays, unless hand-made agents are turned off. It now stores `created_by` and the project that the person chose. Without one, the rule of projects.md section 8.4 applies.
 - Existing agents have no `agent_slugs` document. Creation therefore also checks `agents` by slug.
 
-Deployment: first rules, indexes and TTL. Then the server with the flag off. Then the conditions in 8.4, `hub agents backfill-keys` and the test of the source address in 3.3. Then the flag together with the two other settings of 14.4. With hand-made agents `off`, when all old instances have stopped: `hub agents close-hand-made`.
+Deployment: first rules, indexes and TTL. Then the server with the flag off. As soon as all old instances have stopped: `hub agents backfill-keys`, without waiting for enrollment. Then the conditions in 8.4, `hub agents backfill-keys` again and the test of the source address in 3.3. Then the flag together with the two other settings of 14.4. With hand-made agents `off`, when all old instances have stopped: `hub agents close-hand-made`.
 
 **Emergency stop of registration.** The operation notes have these steps:
 
