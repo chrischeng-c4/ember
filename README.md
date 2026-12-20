@@ -19,7 +19,7 @@ For the development workflow and the rules for contributors and agents, see [AGE
 ## Prerequisites
 
 - Rust `1.99.1` (`rustfmt`, `clippy`, and `wasm32-unknown-unknown` target; configured via `rust-toolchain.toml`)
-- Firebase CLI (`npm install -g firebase-tools`) + Java runtime for local Auth/Firestore Emulators
+- Firebase CLI (`npm install -g firebase-tools`) + Java 25 or later for local Auth/Firestore Emulators
 - `weave` CLI, to build the browser package:
   `cargo install --git https://github.com/chrischeng-c4/weave --rev d34a36f4ee9befa72110295d1e2514ab832bc629 --locked weave-cli`
 
@@ -45,6 +45,8 @@ Run the 10-scenario E2E suite against local Firebase Emulators:
 ```bash
 ./scripts/e2e-emulator.sh
 ```
+
+CI runs it on each pull request.
 
 ## Deployment
 

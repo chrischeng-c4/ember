@@ -77,3 +77,51 @@ jobs:
 
       - name: Test the push session
         run: node --test examples/hub/tests/*.test.mjs
+
+  e2e:
+    name: Firestore emulator E2E
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    env:
+      FIREBASE_TOOLS_VERSION: 16.0.1
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: 1.99.1
+
+      - name: Cache Cargo artifacts
+        uses: Swatinem/rust-cache@v2
+
+      - name: Install Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: 22
+
+      # firebase-tools needs Java 25 or later for the emulators.
+      - name: Install Java
+        uses: actions/setup-java@d1374f8ac74474200d16ef8ecee22c7ae7a51880 # v6.3.0
+        with:
+          distribution: temurin
+          java-version: 25.0.4+7
+
+      - name: Cache Firebase CLI and emulators
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: |
+            ~/.npm
+            ~/.cache/firebase/emulators
+          key: firebase-${{ runner.os }}-${{ env.FIREBASE_TOOLS_VERSION }}
+
+      - name: Install Firebase CLI
+        run: npm install -g "firebase-tools@${FIREBASE_TOOLS_VERSION}"
+
+      # Both databases: "(default)" and a named one. On a failure the script
+      # prints the hub and emulator logs.
+      - name: Run the end-to-end tests
+        run: ./scripts/e2e-emulator.sh
