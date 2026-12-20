@@ -7,7 +7,6 @@ pub mod artifacts;
 pub mod auth;
 pub mod backfill;
 pub mod config;
-mod firestore_projects;
 pub mod firestore_repo;
 pub mod key_backfill;
 pub mod log_redact;

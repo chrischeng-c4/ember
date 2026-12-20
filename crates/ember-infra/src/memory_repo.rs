@@ -137,6 +137,12 @@ pub struct Gate {
 }
 
 impl Gate {
+    /// The side of the store: says that it got here, and waits.
+    pub(crate) async fn hold(&self) {
+        self.reached.notify_one();
+        self.resume.notified().await;
+    }
+
     pub async fn reached(&self) {
         self.reached.notified().await;
     }
@@ -181,8 +187,7 @@ impl InMemoryRepository {
     async fn pause(&self, point: &'static str) {
         let gate = self.hooks.lock().await.pauses.remove(point);
         if let Some(gate) = gate {
-            gate.reached.notify_one();
-            gate.resume.notified().await;
+            gate.hold().await;
         }
     }
 }
@@ -343,6 +348,7 @@ impl Repository for InMemoryRepository {
         secret: AgentSecret,
     ) -> Result<AgentProfile, DomainError> {
         let mut state = self.state.write().await;
+        state.ensure_open(&profile.project_id)?;
         if state.agents.contains_key(&profile.id) {
             return Err(DomainError::Conflict(format!(
                 "agent {} already exists",

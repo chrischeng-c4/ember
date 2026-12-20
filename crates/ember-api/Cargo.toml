@@ -8,6 +8,7 @@ license.workspace = true
 workspace = true
 
 [dependencies]
+tokio.workspace = true
 ember-domain.workspace = true
 ember-infra.workspace = true
 weave-firebase = { workspace = true, features = ["ssr"] }

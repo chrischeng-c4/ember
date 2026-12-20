@@ -7,11 +7,11 @@ use axum::http::StatusCode;
 use chrono::Utc;
 use ember_domain::{
     AgentProfile, AgentSecret, AgentStatus, ClientConfig, CreateAgentRequest, CreateAgentResponse,
-    CreateTaskRequest, CreateThreadRequest, DEFAULT_PROJECT_ID, DecideApprovalRequest,
-    DeviceRegistration, DomainError, MeResponse, Message, MessageRole, PostMessageRequest,
-    RESERVED_AGENT_SLUGS, RegisterDeviceRequest, RotateKeyResponse, Task, TaskStatus, Thread,
-    ThreadStatus, UpdateThreadRequest, clamp_max_steps, clean_name, device_id_for_token,
-    generate_api_key, person_agent_slug, truncate_fcm_text,
+    CreateTaskRequest, CreateThreadRequest, DecideApprovalRequest, DeviceRegistration, DomainError,
+    MeResponse, Message, MessageRole, PostMessageRequest, RESERVED_AGENT_SLUGS,
+    RegisterDeviceRequest, RotateKeyResponse, Task, TaskStatus, Thread, ThreadStatus,
+    UpdateThreadRequest, clamp_max_steps, clean_name, device_id_for_token, generate_api_key,
+    person_agent_slug, truncate_fcm_text,
 };
 use serde::Deserialize;
 use serde_json::{Value, json};
@@ -79,12 +79,13 @@ pub async fn create_agent(
         .into());
     }
 
+    let project_id = state.new_content_project(req.project_id.as_deref()).await?;
     let (raw_key, key_prefix, key_hash) = generate_api_key();
     let now = Utc::now();
 
     let profile = AgentProfile {
         id: id.clone(),
-        project_id: DEFAULT_PROJECT_ID.to_owned(),
+        project_id,
         name,
         slug,
         description: req.description,

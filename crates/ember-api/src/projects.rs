@@ -3,7 +3,10 @@
 
 use std::collections::HashSet;
 use std::sync::Arc;
-use std::time::{Duration, Instant};
+use std::time::Duration;
+
+// The clock of tokio, which a test can pause.
+use tokio::time::Instant;
 
 use axum::Json;
 use axum::body::Bytes;
@@ -216,44 +219,38 @@ async fn cancel_open_tasks(
     let (id, seq) = (project.id.clone(), project.archive_seq);
     let deadline = Instant::now() + ARCHIVE_TIME;
     let mut cancelled = 0;
+    // Each task once in a request, so that one that fails is not in the way.
+    let mut tried = HashSet::new();
     loop {
         let mut tasks = state.repo.open_task_ids_in(&id).await?;
         if tasks.is_empty() {
             project = state.repo.finish_archive(&id, seq, Utc::now()).await?;
             break;
         }
-        // So that tasks that always fail are not in front every time.
+        tasks.retain(|task_id| !tried.contains(task_id));
+        if tasks.is_empty() {
+            break;
+        }
+        // Failures can use up the time of a request; other ones go first then.
         tasks.sort_by_cached_key(|_| Uuid::new_v4());
-        let mut progressed = false;
         for task_id in tasks {
             if cancelled >= ARCHIVE_TASKS || Instant::now() >= deadline {
                 return Ok((project, cancelled));
             }
+            tried.insert(task_id.clone());
             match state
                 .repo
                 .cancel_task_for_archive(&task_id, &id, seq, Utc::now())
                 .await
             {
-                Ok(done) => {
-                    cancelled += usize::from(done);
-                    progressed = true;
-                }
+                Ok(done) => cancelled += usize::from(done),
                 Err(err) => {
-                    let stored = state.repo.get_project(&id).await?;
-                    if let Some(stored) = stored {
+                    if let Some(stored) = state.repo.get_project(&id).await? {
                         ensure_same_archive(&stored, seq)?;
                     }
-                    // The same error can mean that two writes met.
-                    match state.repo.get_task(&task_id).await {
-                        Ok(task) if task.status.is_terminal() => progressed = true,
-                        Err(DomainError::NotFound(_)) => progressed = true,
-                        _ => tracing::warn!(%err, %task_id, "a task was not cancelled"),
-                    }
+                    tracing::warn!(%err, %task_id, "a task was not cancelled");
                 }
             }
-        }
-        if !progressed {
-            break;
         }
     }
     Ok((project, cancelled))
