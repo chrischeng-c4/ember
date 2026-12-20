@@ -9,7 +9,8 @@ use ember_domain::{
     DeviceRegistration, DomainError, FailTaskRequest, MemoryActor, MemoryEntry, MemoryQuery,
     Message, Task, TaskStatus, Thread, UpdateThreadRequest, authorize_memory_delete,
     authorize_memory_put, authorize_memory_update, can_claim_task, clamp_lease_secs,
-    ensure_assignable, ensure_running_by, truncate_fcm_text, validate_next_step, verify_hash_ct,
+    ensure_assignable, ensure_running_by, same_project, truncate_fcm_text, validate_next_step,
+    verify_hash_ct,
 };
 use tokio::sync::RwLock;
 
@@ -272,6 +273,26 @@ impl Repository for InMemoryRepository {
             .or_default()
             .push(msg.clone());
         Ok(msg)
+    }
+
+    async fn append_message_in(
+        &self,
+        project_id: &str,
+        msg: Message,
+        unread_uids: &[String],
+    ) -> Result<Message, DomainError> {
+        // A project never changes, so the check holds for the write below.
+        let own = self
+            .state
+            .read()
+            .await
+            .threads
+            .get(&msg.thread_id)
+            .is_some_and(|thread| same_project(&thread.project_id, project_id));
+        if !own {
+            return Err(DomainError::NotFound(format!("thread {}", msg.thread_id)));
+        }
+        self.append_message(msg, unread_uids).await
     }
 
     async fn list_messages(

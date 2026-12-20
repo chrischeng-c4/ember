@@ -209,7 +209,10 @@ pub async fn complete_task(
             task_id: Some(task.id.clone()),
             created_at: Utc::now(),
         };
-        let _ = state.repo.append_message(msg, &uids).await;
+        let _ = state
+            .repo
+            .append_message_in(&agent.project_id, msg, &uids)
+            .await;
     }
 
     state
@@ -376,7 +379,10 @@ pub async fn post_agent_message(
         created_at: Utc::now(),
     };
 
-    let saved = state.repo.append_message(msg, &unread_uids).await?;
+    let saved = state
+        .repo
+        .append_message_in(&agent.project_id, msg, &unread_uids)
+        .await?;
 
     state
         .notify_best_effort(

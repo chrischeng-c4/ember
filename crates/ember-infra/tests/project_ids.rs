@@ -212,7 +212,15 @@ async fn keep_the_project(repo: &dyn Repository) -> BTreeSet<&'static str> {
         task_id: None,
         created_at: now,
     };
+    let again = Message {
+        id: "message-2".into(),
+        ..message.clone()
+    };
     call!(covered, repo.append_message(message, &["uid".to_owned()]));
+    call!(
+        covered,
+        repo.append_message_in(PROJECT, again, &["uid".to_owned()])
+    );
     thread_kept!(repo.get_thread("thread").await.expect("thread"));
 
     let ask = || AskApprovalRequest {

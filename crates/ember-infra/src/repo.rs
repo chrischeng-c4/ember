@@ -85,6 +85,16 @@ pub trait Repository: ProjectStore {
         unread_uids: &[String],
     ) -> Result<Message, DomainError>;
 
+    /// [`Self::append_message`] for an agent: only to a thread of
+    /// `project_id`, checked with the same read of the thread that the write
+    /// depends on. Another thread is reported as missing.
+    async fn append_message_in(
+        &self,
+        project_id: &str,
+        msg: Message,
+        unread_uids: &[String],
+    ) -> Result<Message, DomainError>;
+
     async fn list_messages(
         &self,
         thread_id: &str,
