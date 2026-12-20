@@ -63,6 +63,13 @@ const STYLE_SHEETS: [&str; 9] = [
     "theme", "base", "shell", "auth", "threads", "tasks", "agents", "memories", "widgets",
 ];
 
+/// `/css/<name>.<16 hex digits>.css`
+fn is_hashed(link: &str, name: &str) -> bool {
+    link.strip_prefix(&format!("/css/{name}."))
+        .and_then(|rest| rest.strip_suffix(".css"))
+        .is_some_and(|hash| hash.len() == 16 && hash.bytes().all(|b| b.is_ascii_hexdigit()))
+}
+
 async fn cache_control(path: &str) -> String {
     let response = ember_hub::server::web_app()
         .public_dir(concat!(env!("CARGO_MANIFEST_DIR"), "/public"))
@@ -88,13 +95,9 @@ async fn style_sheets_are_named_by_content_and_kept_by_the_browser() {
         .collect();
     assert_eq!(links.len(), STYLE_SHEETS.len(), "{links:?}");
     for (link, name) in links.iter().zip(STYLE_SHEETS) {
-        let hash = link
-            .strip_prefix(&format!("/css/{name}."))
-            .and_then(|rest| rest.strip_suffix(".css"))
-            .unwrap_or_else(|| panic!("{link} is not a hashed name of {name}.css"));
         assert!(
-            hash.len() == 16 && hash.bytes().all(|b| b.is_ascii_hexdigit()),
-            "{link}"
+            is_hashed(link, name),
+            "{link} is not a hashed name of {name}.css"
         );
         assert!(cache_control(link).await.contains("immutable"), "{link}");
     }
@@ -116,6 +119,39 @@ async fn files_with_a_fixed_url_keep_their_name() {
         "/push-session.js",
     ] {
         assert!(!cache_control(path).await.contains("immutable"), "{path}");
+        // No page names it by content, also not as a preload or a second script.
+        let (stem, extension) = path.rsplit_once('.').unwrap();
+        for rest in html.split(&format!("\"{stem}.")).skip(1) {
+            assert!(
+                rest.starts_with(&format!("{extension}\"")),
+                "{path} has another name: {stem}.{}",
+                rest.split('"').next().unwrap()
+            );
+        }
+    }
+}
+
+/// A page of the version before asks for a hash that this server does not have.
+#[tokio::test]
+async fn a_stale_hashed_style_sheet_is_the_present_one_and_is_not_kept() {
+    let path = "/css/theme.0000000000000000.css";
+    let (status, body) = get(path).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(body, THEME);
+    assert_eq!(cache_control(path).await, "no-cache");
+}
+
+#[tokio::test]
+async fn the_page_for_an_unknown_path_names_style_sheets_by_content() {
+    let (status, html) = get("/no-such-page").await;
+    assert_eq!(status, StatusCode::NOT_FOUND);
+    let links: Vec<&str> = attribute_values(&html, "href")
+        .into_iter()
+        .filter(|h| h.starts_with("/css/"))
+        .collect();
+    assert_eq!(links.len(), STYLE_SHEETS.len(), "{links:?}");
+    for (link, name) in links.iter().zip(STYLE_SHEETS) {
+        assert!(is_hashed(link, name), "{link}");
     }
 }
 
