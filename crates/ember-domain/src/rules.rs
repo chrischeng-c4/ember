@@ -334,6 +334,8 @@ mod tests {
             result_summary: None,
             artifact_ids: Vec::new(),
             error_msg: None,
+            cancel_reason: None,
+            cancelled_while_running: false,
             created_by: "user-1".into(),
             created_at: now,
             updated_at: now,

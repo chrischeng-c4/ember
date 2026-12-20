@@ -6,7 +6,7 @@ use std::collections::HashSet;
 use unicode_normalization::UnicodeNormalization;
 
 use crate::error::DomainError;
-use crate::model::{AgentProfile, Task};
+use crate::model::{AgentProfile, Task, TaskStatus};
 use crate::rules::{parse_mentions, slugify_agent_name};
 
 /// The id of the project "General". It never changes.
@@ -160,6 +160,71 @@ pub fn mention_candidates(content: &str) -> Vec<String> {
         .filter(|slug| !RESERVED_AGENT_SLUGS.contains(&slug.as_str()))
         .take(MAX_MENTION_LOOKUPS)
         .collect()
+}
+
+/// How many active projects there can be, and how many in total.
+pub const MAX_ACTIVE_PROJECTS: u64 = 100;
+pub const MAX_PROJECTS: u64 = 500;
+/// The `cancel_reason` of a task that an archive cancelled.
+pub const CANCEL_REASON_PROJECT_ARCHIVED: &str = "project_archived";
+/// The states of a task that is not ended.
+pub const OPEN_TASK_STATUSES: [TaskStatus; 3] = [
+    TaskStatus::Queued,
+    TaskStatus::Running,
+    TaskStatus::WaitingApproval,
+];
+
+/// Refuses work in an archived project. A project without a document is active.
+pub fn ensure_project_open(project: Option<&Project>) -> Result<(), DomainError> {
+    let _ = project;
+    unimplemented!()
+}
+
+/// The project of new content of a person: the one named, else General while
+/// there is nothing to choose from.
+pub fn choose_project(
+    named: Option<&str>,
+    counter: Option<ProjectCounter>,
+) -> Result<String, DomainError> {
+    let _ = (named, counter);
+    unimplemented!()
+}
+
+/// Whether a client may give a new project this id.
+pub fn is_new_project_id(id: &str) -> bool {
+    let _ = id;
+    unimplemented!()
+}
+
+/// The first step of an archive request. `expected` is the `archive_seq` of the
+/// request: with it, the request only continues that archive. `true` if the
+/// project was changed.
+pub fn start_archive(
+    project: &mut Project,
+    expected: Option<u64>,
+    by: &str,
+    now: DateTime<Utc>,
+) -> Result<bool, DomainError> {
+    let _ = (project, expected, by, now);
+    unimplemented!()
+}
+
+/// Every later transaction of an archive goes on only if it is still that one.
+pub fn ensure_same_archive(project: &Project, archive_seq: u64) -> Result<(), DomainError> {
+    let _ = (project, archive_seq);
+    unimplemented!()
+}
+
+/// `true` if the project was changed.
+pub fn unarchive(project: &mut Project, now: DateTime<Utc>) -> Result<bool, DomainError> {
+    let _ = (project, now);
+    unimplemented!()
+}
+
+/// Cancels a task of an archived project. `false` if it has ended already.
+pub fn cancel_for_archive(task: &mut Task, now: DateTime<Utc>) -> bool {
+    let _ = (task, now);
+    unimplemented!()
 }
 
 /// The `candidates` that name an agent of `project_id`, in their order, each

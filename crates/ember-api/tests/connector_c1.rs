@@ -13,7 +13,7 @@ use ember_api::{AppState, router};
 use ember_domain::{AgentPresence, AgentProfile, PollState};
 use ember_infra::{
     AgentAuth, EmberInfra, EmberRuntimeConfig, HumanAuth, InMemoryRepository, LocalArtifactStore,
-    RecordingNotifier, Repository,
+    ProjectAdmin, ProjectStore, RecordingNotifier, Repository,
 };
 use serde_json::{Value, json};
 use tower::ServiceExt;
@@ -86,6 +86,7 @@ fn hub() -> Hub {
         vapid_key: None,
         demo_users: Vec::new(),
         use_in_memory_repo: true,
+        projects_enabled: false,
     };
     let client_config = config.client_config();
     let infra = EmberInfra {
@@ -421,25 +422,36 @@ async fn more_than_fifty_mentions_give_the_newest_fifty() {
 #[tokio::test]
 async fn an_archived_project_gives_no_task() {
     let hub = hub();
+    let now = Utc::now();
+    hub.repo.ensure_default_project(now).await.expect("general");
+    hub.repo.ensure_project_counter().await.expect("counter");
+    hub.repo.record_backfill(true, now).await.expect("mark");
     let mut keys = Vec::new();
-    for (project, status) in [("open", "active"), ("shut", "archived")] {
-        let stored: ember_domain::Project = serde_json::from_value(json!({
-            "id": project, "name": project, "slug": project, "key": project.to_uppercase(),
-            "status": status, "created_by": "uid", "created_at": Utc::now(),
-            "updated_at": Utc::now(),
-        }))
-        .expect("project");
-        hub.repo.insert_project(stored).await;
-        let key = hub.stored(project, json!({"project_id": project})).await;
+    let mut projects = Vec::new();
+    for name in ["open", "shut"] {
+        let new = ember_domain::NewProject {
+            id: Uuid::new_v4().to_string(),
+            name: name.to_owned(),
+            created_by: "uid".to_owned(),
+            created_at: now,
+        };
+        let (project, _) = hub.repo.create_project_as(new).await.expect("project");
+        let key = hub.stored(name, json!({"project_id": project.id})).await;
         let task: ember_domain::Task = serde_json::from_value(json!({
-            "id": project, "project_id": project, "thread_id": "th", "title": "k",
+            "id": name, "project_id": project.id, "thread_id": "th", "title": "k",
             "status": "queued", "max_steps": 5, "created_by": "uid",
             "created_at": Utc::now(), "updated_at": Utc::now(),
         }))
         .expect("task");
         hub.repo.create_task(task).await.expect("task");
         keys.push(key);
+        projects.push(project.id);
     }
+    // The task is still queued: its cleanup has not run.
+    hub.repo
+        .archive_project(&projects[1], None, "uid", now)
+        .await
+        .expect("archive");
     let tasks = async |key: &str| hub.poll(key, "").await["tasks"].as_array().unwrap().len();
     assert_eq!(tasks(&keys[0]).await, 1);
     assert_eq!(tasks(&keys[1]).await, 0);

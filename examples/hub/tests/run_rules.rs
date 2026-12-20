@@ -31,3 +31,14 @@ fn run_records_are_for_the_server_only() {
         ["allow read, write: if false;"]
     );
 }
+
+#[test]
+fn people_read_projects_and_nobody_writes_them() {
+    assert_eq!(
+        rules_of("projects/{projectId}"),
+        ["allow read: if isAllowedHuman();", "allow write: if false;"]
+    );
+    for path in ["project_slugs/{slug}", "project_counters/{counterId}"] {
+        assert_eq!(rules_of(path), ["allow read, write: if false;"], "{path}");
+    }
+}

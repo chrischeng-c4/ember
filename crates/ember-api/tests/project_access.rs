@@ -188,6 +188,7 @@ impl Fixture {
             vapid_key: None,
             demo_users: Vec::new(),
             use_in_memory_repo: true,
+            projects_enabled: false,
         };
         let notifier = Arc::new(RecordingNotifier::new());
         let client_config = config.client_config();
@@ -1526,6 +1527,8 @@ async fn firestore_checks_the_assignee_inside_the_transaction() {
         result_summary: None,
         artifact_ids: Vec::new(),
         error_msg: None,
+        cancel_reason: None,
+        cancelled_while_running: false,
         created_by: PERSON.to_owned(),
         created_at: now,
         updated_at: now,

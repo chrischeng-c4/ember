@@ -75,6 +75,8 @@ pub struct EmberRuntimeConfig {
     pub vapid_key: Option<String>,
     pub demo_users: Vec<DemoUser>,
     pub use_in_memory_repo: bool,
+    /// `EMBER_PROJECTS=on`: people may create a second project.
+    pub projects_enabled: bool,
 }
 
 /// Assembled infrastructure dependencies ready to inject into the HTTP API layer.
@@ -236,6 +238,8 @@ impl EmberRuntimeConfig {
         let use_in_memory_repo = explicit_in_memory
             || (!explicit_firestore && !running_on_cloud_run && firestore_emulator_host.is_none());
 
+        let projects_enabled = false;
+
         Ok(Self {
             project_id,
             region,
@@ -257,6 +261,7 @@ impl EmberRuntimeConfig {
             vapid_key,
             demo_users,
             use_in_memory_repo,
+            projects_enabled,
         })
     }
 
@@ -408,6 +413,7 @@ mod tests {
             vapid_key: None,
             demo_users: Vec::new(),
             use_in_memory_repo: true,
+            projects_enabled: false,
         };
 
         let client = cfg.client_config();
@@ -445,6 +451,7 @@ mod tests {
             vapid_key: None,
             demo_users: Vec::new(),
             use_in_memory_repo: true,
+            projects_enabled: false,
         };
 
         let infra = cfg.build_infra().await.expect("build infra");
@@ -474,6 +481,7 @@ mod tests {
             vapid_key: None,
             demo_users: Vec::new(),
             use_in_memory_repo: true,
+            projects_enabled: false,
         }
     }
 
@@ -667,5 +675,19 @@ mod tests {
         let mut cfg = in_memory_config("demo-ember", None);
         cfg.firestore_database = "named-db".into();
         assert_eq!(cfg.client_config().firestore_database, "named-db");
+    }
+
+    #[test]
+    fn projects_are_off_unless_the_variable_says_on() {
+        let flag = |value: Option<&str>| {
+            let set: Vec<_> = value.map(|v| ("EMBER_PROJECTS", v)).into_iter().collect();
+            EmberRuntimeConfig::from_vars(vars(&set))
+                .unwrap()
+                .projects_enabled
+        };
+        assert!(flag(Some("on")));
+        for value in [None, Some("off"), Some(""), Some("yes"), Some("1")] {
+            assert!(!flag(value), "{value:?}");
+        }
     }
 }

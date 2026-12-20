@@ -197,6 +197,7 @@ pub async fn ask_approval(
                 body: summary,
                 thread_id: Some(task.thread_id.clone()),
                 task_id: Some(task.id.clone()),
+                project_id: None,
                 event_type: "task_waiting_approval".to_owned(),
             },
         )
@@ -281,6 +282,7 @@ pub async fn complete_task(
                 body: summary,
                 thread_id: Some(task.thread_id.clone()),
                 task_id: Some(task.id.clone()),
+                project_id: None,
                 event_type: "task_completed".to_owned(),
             },
         )
@@ -312,6 +314,7 @@ pub async fn fail_task(
                 body: error_msg,
                 thread_id: Some(task.thread_id.clone()),
                 task_id: Some(task.id.clone()),
+                project_id: None,
                 event_type: "task_failed".to_owned(),
             },
         )
@@ -450,6 +453,7 @@ pub async fn post_agent_message(
                 body: content,
                 thread_id: Some(thread_id),
                 task_id: saved.task_id.clone(),
+                project_id: None,
                 event_type: "agent_message".to_owned(),
             },
         )

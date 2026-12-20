@@ -134,6 +134,7 @@ fn build_harness_allowing(
         vapid_key: None,
         demo_users: Vec::new(),
         use_in_memory_repo: true,
+        projects_enabled: false,
     };
 
     let client_config = config.client_config();

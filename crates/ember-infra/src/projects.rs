@@ -107,6 +107,59 @@ pub(crate) fn accepted_with(
     Ok(all)
 }
 
+/// What the projects API and the archive need. Each method is one transaction
+/// or one read.
+#[async_trait]
+pub trait ProjectAdmin: Send + Sync {
+    /// Stores a new project with its slug and counts it. A repeat with the same
+    /// id, name and creator gives the stored one and `false`.
+    async fn create_project_as(&self, new: NewProject) -> Result<(Project, bool), DomainError>;
+
+    /// The stored projects. General is missing until its document exists.
+    async fn list_projects(&self) -> Result<Vec<Project>, DomainError>;
+
+    async fn rename_project(
+        &self,
+        id: &str,
+        name: &str,
+        now: DateTime<Utc>,
+    ) -> Result<Project, DomainError>;
+
+    /// Step 1 of an archive. See [`ember_domain::start_archive`].
+    async fn archive_project(
+        &self,
+        id: &str,
+        expected: Option<u64>,
+        by: &str,
+        now: DateTime<Utc>,
+    ) -> Result<Project, DomainError>;
+
+    /// Ids of the tasks of the project that have not ended.
+    async fn open_task_ids_in(&self, project_id: &str) -> Result<Vec<String>, DomainError>;
+
+    /// Cancels one task, if the project is still archived with `archive_seq`.
+    /// `false` if the task had ended already.
+    async fn cancel_task_for_archive(
+        &self,
+        task_id: &str,
+        project_id: &str,
+        archive_seq: u64,
+        now: DateTime<Utc>,
+    ) -> Result<bool, DomainError>;
+
+    /// Clears `cleanup_pending`, if the project is still archived with
+    /// `archive_seq`.
+    async fn finish_archive(
+        &self,
+        id: &str,
+        archive_seq: u64,
+        now: DateTime<Utc>,
+    ) -> Result<Project, DomainError>;
+
+    async fn unarchive_project(&self, id: &str, now: DateTime<Utc>)
+    -> Result<Project, DomainError>;
+}
+
 #[async_trait]
 pub trait ProjectStore: Send + Sync {
     /// Stores a project and reserves its slug, in one transaction.

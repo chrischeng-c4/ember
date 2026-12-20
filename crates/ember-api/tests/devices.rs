@@ -57,6 +57,7 @@ fn hub() -> (Router, Arc<InMemoryRepository>) {
         vapid_key: None,
         demo_users: Vec::new(),
         use_in_memory_repo: true,
+        projects_enabled: false,
     };
     let client_config: ClientConfig = config.client_config();
     let repo = Arc::new(InMemoryRepository::new());

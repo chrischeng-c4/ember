@@ -27,6 +27,32 @@ pub enum DomainError {
     #[error("conflict: {0}")]
     AgentNotInProject(String),
 
+    /// `project_id` cannot be changed.
+    #[error("{0}")]
+    ProjectFixed(String),
+
+    #[error("{0}")]
+    ProjectsDisabled(String),
+
+    /// A person created something without a project while there are several.
+    #[error("{0}")]
+    ProjectNotChosen(String),
+
+    #[error("{0}")]
+    ProjectArchived(String),
+
+    #[error("{0}")]
+    ProjectCleanupPending(String),
+
+    #[error("{0}")]
+    ProjectIsDefault(String),
+
+    #[error("{0}")]
+    ProjectLimit(String),
+
+    #[error("{0}")]
+    BackfillRequired(String),
+
     #[error("max steps exceeded: current {current} reached max {max}")]
     MaxStepsExceeded { current: u32, max: u32 },
 
@@ -55,9 +81,17 @@ impl DomainError {
         match self {
             Self::NotFound(_) => 404,
             Self::Unauthorized(_) => 401,
-            Self::Forbidden(_) | Self::NotAllowlisted(_) => 403,
-            Self::InvalidInput(_) => 400,
-            Self::Conflict(_) | Self::AgentNotInProject(_) | Self::MaxStepsExceeded { .. } => 409,
+            Self::Forbidden(_) | Self::NotAllowlisted(_) | Self::ProjectsDisabled(_) => 403,
+            Self::InvalidInput(_) | Self::ProjectFixed(_) => 400,
+            Self::Conflict(_)
+            | Self::AgentNotInProject(_)
+            | Self::MaxStepsExceeded { .. }
+            | Self::ProjectNotChosen(_)
+            | Self::ProjectArchived(_)
+            | Self::ProjectCleanupPending(_)
+            | Self::ProjectIsDefault(_)
+            | Self::ProjectLimit(_)
+            | Self::BackfillRequired(_) => 409,
             Self::PayloadTooLarge(_) => 413,
             Self::Busy(_) => 503,
             Self::Internal(_) => 500,
@@ -74,6 +108,14 @@ impl DomainError {
             Self::InvalidInput(_) => "INVALID_INPUT",
             Self::Conflict(_) => "CONFLICT",
             Self::AgentNotInProject(_) => "AGENT_NOT_IN_PROJECT",
+            Self::ProjectFixed(_) => "PROJECT_FIXED",
+            Self::ProjectsDisabled(_) => "PROJECTS_DISABLED",
+            Self::ProjectNotChosen(_) => "PROJECT_NOT_CHOSEN",
+            Self::ProjectArchived(_) => "PROJECT_ARCHIVED",
+            Self::ProjectCleanupPending(_) => "PROJECT_CLEANUP_PENDING",
+            Self::ProjectIsDefault(_) => "PROJECT_IS_DEFAULT",
+            Self::ProjectLimit(_) => "PROJECT_LIMIT",
+            Self::BackfillRequired(_) => "BACKFILL_REQUIRED",
             Self::MaxStepsExceeded { .. } => "MAX_STEPS_EXCEEDED",
             Self::PayloadTooLarge(_) => "PAYLOAD_TOO_LARGE",
             Self::Busy(_) => "BUSY",

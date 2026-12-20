@@ -128,6 +128,8 @@ fn task(id: &str, now: DateTime<Utc>) -> Task {
         result_summary: None,
         artifact_ids: Vec::new(),
         error_msg: None,
+        cancel_reason: None,
+        cancelled_while_running: false,
         created_by: "uid".into(),
         created_at: now,
         updated_at: now,
@@ -202,6 +204,7 @@ async fn keep_the_project(repo: &dyn Repository) -> BTreeSet<&'static str> {
 
     thread_kept!(call!(covered, repo.create_thread(thread(now))));
     let change = UpdateThreadRequest {
+        project_id: None,
         title: Some("Renamed".into()),
         status: Some(ThreadStatus::Archived),
         ..UpdateThreadRequest::default()

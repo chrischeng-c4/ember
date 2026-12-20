@@ -240,6 +240,7 @@ pub async fn run(cli: Cli) -> Result<String, CliError> {
                 let parsed_scope = parse_scope(&scope)?;
                 let entry = client
                     .put_memory(&PutMemoryRequest {
+                        project_id: None,
                         id: None,
                         scope: parsed_scope,
                         title,

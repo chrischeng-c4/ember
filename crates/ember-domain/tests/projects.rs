@@ -308,3 +308,154 @@ fn the_same_slug_in_two_projects_means_the_agent_of_that_project() {
     }
     assert!(mentioned_in_project(candidates, &found, "p-other").is_empty());
 }
+
+// ---------------------------------------------------------------------------
+// The API of projects and the archive (P4)
+// ---------------------------------------------------------------------------
+
+mod p4 {
+    use chrono::{Duration, Utc};
+    use ember_domain::{
+        DomainError, Project, ProjectCounter, ProjectStatus, Task, TaskStatus, cancel_for_archive,
+        choose_project, ensure_project_open, ensure_same_archive, is_new_project_id, start_archive,
+        unarchive,
+    };
+    use serde_json::json;
+
+    fn project() -> Project {
+        serde_json::from_value(json!({
+            "id": "p", "name": "Atlas", "slug": "atlas", "status": "active",
+            "created_by": "u", "created_at": Utc::now(), "updated_at": Utc::now(),
+        }))
+        .expect("project")
+    }
+
+    fn task(status: TaskStatus) -> Task {
+        serde_json::from_value(json!({
+            "id": "t", "thread_id": "th", "title": "k", "status": status, "max_steps": 5,
+            "claimed_by_agent_id": "a", "lease_expires_at": Utc::now() - Duration::hours(1),
+            "created_by": "u", "created_at": Utc::now(), "updated_at": Utc::now(),
+        }))
+        .expect("task")
+    }
+
+    #[test]
+    fn only_an_archived_project_is_closed() {
+        let mut p = project();
+        assert_eq!(ensure_project_open(None), Ok(()));
+        assert_eq!(ensure_project_open(Some(&p)), Ok(()));
+        p.status = ProjectStatus::Archived;
+        assert!(matches!(
+            ensure_project_open(Some(&p)),
+            Err(DomainError::ProjectArchived(_))
+        ));
+    }
+
+    #[test]
+    fn without_a_project_it_is_general_only_while_there_is_one() {
+        let active = |active| Some(ProjectCounter { active, total: 5 });
+        assert_eq!(choose_project(None, None), Ok("default".into()));
+        assert_eq!(choose_project(None, active(1)), Ok("default".into()));
+        assert_eq!(choose_project(Some(""), active(1)), Ok("default".into()));
+        assert_eq!(choose_project(Some("p"), active(2)), Ok("p".into()));
+        assert_eq!(
+            choose_project(None, active(2)),
+            Err(DomainError::ProjectNotChosen(
+                "Reload this page to choose a project.".into()
+            ))
+        );
+    }
+
+    #[test]
+    fn a_new_id_is_a_uuid_in_its_usual_form() {
+        assert!(is_new_project_id("6f1d9c2a-0b7e-4a53-9a1f-2f4c8d5e7b10"));
+        for bad in [
+            "",
+            "default",
+            "6F1D9C2A-0B7E-4A53-9A1F-2F4C8D5E7B10",
+            "6f1d9c2a0b7e4a539a1f2f4c8d5e7b10",
+            "{6f1d9c2a-0b7e-4a53-9a1f-2f4c8d5e7b10}",
+            "6f1d9c2a-0b7e-4a53-9a1f-2f4c8d5e7b1g",
+        ] {
+            assert!(!is_new_project_id(bad), "{bad}");
+        }
+    }
+
+    #[test]
+    fn only_a_request_without_a_number_starts_an_archive() {
+        let now = Utc::now();
+        let mut p = project();
+        assert!(matches!(
+            start_archive(&mut p, Some(0), "u", now),
+            Err(DomainError::Conflict(_))
+        ));
+        assert_eq!(p, project_at(&p));
+        assert_eq!(start_archive(&mut p, None, "u", now), Ok(true));
+        assert_eq!(
+            (p.status, p.cleanup_pending, p.archive_seq),
+            (ProjectStatus::Archived, true, 1)
+        );
+        assert_eq!(p.archived_by.as_deref(), Some("u"));
+        // Again, with or without the number, continues it.
+        for expected in [None, Some(1)] {
+            assert_eq!(start_archive(&mut p, expected, "v", now), Ok(false));
+            assert_eq!((p.archive_seq, p.archived_by.as_deref()), (1, Some("u")));
+        }
+        assert!(matches!(
+            start_archive(&mut p, Some(2), "u", now),
+            Err(DomainError::Conflict(_))
+        ));
+    }
+
+    /// Only to show that nothing changed: the same record.
+    fn project_at(p: &Project) -> Project {
+        p.clone()
+    }
+
+    #[test]
+    fn an_old_archive_is_over_and_unarchive_waits_for_the_cleanup() {
+        let now = Utc::now();
+        let mut p = project();
+        start_archive(&mut p, None, "u", now).unwrap();
+        assert_eq!(ensure_same_archive(&p, 1), Ok(()));
+        assert!(matches!(
+            unarchive(&mut p, now),
+            Err(DomainError::ProjectCleanupPending(_))
+        ));
+        p.cleanup_pending = false;
+        assert_eq!(unarchive(&mut p, now), Ok(true));
+        assert_eq!((p.status, p.archive_seq), (ProjectStatus::Active, 1));
+        assert_eq!((p.archived_at, p.archived_by.clone()), (None, None));
+        assert!(ensure_same_archive(&p, 1).is_err());
+        assert_eq!(unarchive(&mut p, now), Ok(false));
+        start_archive(&mut p, None, "u", now).unwrap();
+        assert_eq!(p.archive_seq, 2);
+        assert!(ensure_same_archive(&p, 1).is_err());
+    }
+
+    #[test]
+    fn an_archive_cancels_and_says_why() {
+        for (status, running) in [
+            (TaskStatus::Queued, false),
+            (TaskStatus::Running, true),
+            (TaskStatus::WaitingApproval, false),
+        ] {
+            let mut t = task(status);
+            assert!(cancel_for_archive(&mut t, Utc::now()), "{status:?}");
+            assert_eq!(t.status, TaskStatus::Cancelled);
+            assert_eq!(t.cancel_reason.as_deref(), Some("project_archived"));
+            assert_eq!(t.cancelled_while_running, running, "{status:?}");
+            assert_eq!((t.claimed_by_agent_id, t.lease_expires_at), (None, None));
+        }
+        for status in [
+            TaskStatus::Completed,
+            TaskStatus::Failed,
+            TaskStatus::Cancelled,
+        ] {
+            let mut t = task(status);
+            let before = t.clone();
+            assert!(!cancel_for_archive(&mut t, Utc::now()));
+            assert_eq!(t, before);
+        }
+    }
+}

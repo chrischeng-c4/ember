@@ -12,15 +12,15 @@ use ember_domain::{
     clamp_lease_secs, ensure_assignable, ensure_running_by, same_project, truncate_fcm_text,
     validate_next_step, verify_hash_ct,
 };
-use tokio::sync::RwLock;
+use tokio::sync::{Mutex, Notify, RwLock};
 
 use std::collections::BTreeSet;
 
 use ember_domain::{DEFAULT_PROJECT_ID, NewProject, Project, ProjectCounter, may_take, run_of};
 
 use crate::projects::{
-    ContentKind, ProjectStore, accepted_with, count_projects, default_project, no_free_slug,
-    prepare_project, project_exists,
+    ContentKind, ProjectAdmin, ProjectStore, accepted_with, count_projects, default_project,
+    no_free_slug, prepare_project, project_exists,
 };
 use crate::repo::{
     POLL_TASK_LIMIT, Polled, Repository, apply_thread_update, claimable_at_of, filter_memories,
@@ -47,15 +47,6 @@ struct StoreState {
     presence: HashMap<String, AgentPresence>,
 }
 
-impl InMemoryRepository {
-    /// Stores a project as it is. No endpoint archives a project yet, so tests
-    /// put one here.
-    pub async fn insert_project(&self, project: Project) {
-        let mut state = self.state.write().await;
-        state.projects.insert(project.id.clone(), project);
-    }
-}
-
 impl StoreState {
     /// Writes the run record of a task, under the lock of the write of the task.
     fn index(&mut self, task: &Task) {
@@ -69,11 +60,120 @@ impl StoreState {
 #[derive(Clone, Default)]
 pub struct InMemoryRepository {
     state: Arc<RwLock<StoreState>>,
+    hooks: Arc<Mutex<Hooks>>,
+}
+
+/// What a test makes the store do, to set the order of two requests or to make
+/// one fail.
+#[derive(Default)]
+struct Hooks {
+    pauses: HashMap<&'static str, Gate>,
+    uncancellable: HashSet<String>,
+}
+
+/// One pause of the store. See [`InMemoryRepository::pause_at`].
+#[derive(Clone, Default)]
+pub struct Gate {
+    reached: Arc<Notify>,
+    resume: Arc<Notify>,
+}
+
+impl Gate {
+    pub async fn reached(&self) {
+        self.reached.notified().await;
+    }
+
+    pub fn resume(&self) {
+        self.resume.notify_one();
+    }
 }
 
 impl InMemoryRepository {
     pub fn new() -> Self {
         Self::default()
+    }
+
+    /// For tests: the next `"open_task_ids"` or `"task_completed"` waits after
+    /// its work, before it returns.
+    pub async fn pause_at(&self, point: &'static str) -> Gate {
+        let gate = Gate::default();
+        self.hooks.lock().await.pauses.insert(point, gate.clone());
+        gate
+    }
+
+    /// For tests: an archive can never cancel this task.
+    pub async fn refuse_to_cancel(&self, task_id: &str) {
+        let mut hooks = self.hooks.lock().await;
+        hooks.uncancellable.insert(task_id.to_owned());
+    }
+
+    async fn pause(&self, point: &'static str) {
+        let gate = self.hooks.lock().await.pauses.remove(point);
+        if let Some(gate) = gate {
+            gate.reached.notify_one();
+            gate.resume.notified().await;
+        }
+    }
+}
+
+#[async_trait]
+impl ProjectAdmin for InMemoryRepository {
+    async fn create_project_as(&self, _new: NewProject) -> Result<(Project, bool), DomainError> {
+        unimplemented!()
+    }
+
+    async fn list_projects(&self) -> Result<Vec<Project>, DomainError> {
+        unimplemented!()
+    }
+
+    async fn rename_project(
+        &self,
+        _id: &str,
+        _name: &str,
+        _now: DateTime<Utc>,
+    ) -> Result<Project, DomainError> {
+        unimplemented!()
+    }
+
+    async fn archive_project(
+        &self,
+        _id: &str,
+        _expected: Option<u64>,
+        _by: &str,
+        _now: DateTime<Utc>,
+    ) -> Result<Project, DomainError> {
+        unimplemented!()
+    }
+
+    async fn open_task_ids_in(&self, _project_id: &str) -> Result<Vec<String>, DomainError> {
+        unimplemented!()
+    }
+
+    async fn cancel_task_for_archive(
+        &self,
+        _task_id: &str,
+        _project_id: &str,
+        _archive_seq: u64,
+        _now: DateTime<Utc>,
+    ) -> Result<bool, DomainError> {
+        unimplemented!()
+    }
+
+    async fn finish_archive(
+        &self,
+        _id: &str,
+        _archive_seq: u64,
+        _now: DateTime<Utc>,
+    ) -> Result<Project, DomainError> {
+        unimplemented!()
+    }
+
+    async fn unarchive_project(
+        &self,
+        _id: &str,
+        _now: DateTime<Utc>,
+    ) -> Result<Project, DomainError> {
+        unimplemented!()
     }
 }
 
@@ -927,6 +1027,8 @@ mod tests {
             result_summary: None,
             artifact_ids: Vec::new(),
             error_msg: None,
+            cancel_reason: None,
+            cancelled_while_running: false,
             created_by: "uid-1".into(),
             created_at: now,
             updated_at: now,
