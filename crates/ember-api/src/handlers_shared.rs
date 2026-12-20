@@ -44,7 +44,11 @@ fn parse_scope_query(raw: &str) -> Result<MemoryScope, DomainError> {
     if trimmed.eq_ignore_ascii_case("shared") {
         return Ok(MemoryScope::Shared);
     }
-    if trimmed.len() >= 6 && trimmed[..6].eq_ignore_ascii_case("agent:") {
+    // `get` yields None when byte 6 is inside a multi-byte character, instead of panicking.
+    // A match means the first six bytes are ASCII, so byte 6 is a character boundary.
+    if let Some(prefix) = trimmed.get(..6)
+        && prefix.eq_ignore_ascii_case("agent:")
+    {
         let normalized = format!("agent:{}", &trimmed[6..]);
         return MemoryScope::from_scope_key(&normalized);
     }
@@ -248,7 +252,10 @@ mod tests {
     #[test]
     fn scope_query_accepts_valid_keys_with_case_and_padding() {
         assert_eq!(parse_scope_query("shared").unwrap(), MemoryScope::Shared);
-        assert_eq!(parse_scope_query("  SHARED \t").unwrap(), MemoryScope::Shared);
+        assert_eq!(
+            parse_scope_query("  SHARED \t").unwrap(),
+            MemoryScope::Shared
+        );
         assert_eq!(
             parse_scope_query("agent:alpha").unwrap(),
             MemoryScope::Agent("alpha".into())
