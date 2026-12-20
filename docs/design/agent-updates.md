@@ -3,7 +3,7 @@
 ## agent 資料
 
 - 撤銷是最終狀態。任何其他寫入都不能讓已撤銷的 agent 變回可用，也不能建立已刪除的 agent。
-- polling 只寫 `last_polled_at` 和 `updated_at`，而且只在 agent 文件存在時寫入。
+- polling 不寫 `last_polled_at`。只有回傳提及時寫 `mentions_read_at` 一個欄位，而且只在 agent 文件存在時寫入。上線時間寫在 `agent_presence`（[連線協定](agent-connector-protocol.md) 第 12 節）。
 - 建立 agent 不會覆蓋已存在的 id（回 409）。
 - 換發金鑰時，agent 資料或金鑰資料任一為已撤銷就拒絕（409）。
 - 換發和撤銷各是一個交易，讀取和寫入都在交易內。兩者衝突時依
