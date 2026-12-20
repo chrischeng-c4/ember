@@ -48,13 +48,19 @@ cargo fmt --all -- --check
 cargo clippy --workspace --all-targets --locked -- -D warnings
 cargo test --workspace --locked
 cargo check -p ember-domain --target wasm32-unknown-unknown
-bash -n scripts/dev-local.sh scripts/e2e-emulator.sh
+cargo check -p ember-hub --lib --target wasm32-unknown-unknown --no-default-features --features hydrate --locked
+for script in scripts/*.sh; do bash -n "$script"; done
+./scripts/test-script-ports.sh
 node --test examples/hub/tests/*.test.mjs
 ```
 
 The Rust version is pinned in `rust-toolchain.toml`.
 
-To run the end-to-end test on your machine, you need the Firebase CLI (or Node.js with `npx`), Java, Cargo (see `rust-toolchain.toml`), `curl`, `jq` and `cmp`:
+CI also runs the end-to-end test, against the `(default)` and a named Firestore database, with fixed versions of the Firebase CLI and Java (see the workflow).
+
+The browser check uses the features of `weave build`. If a new Weave revision builds the browser package with other features, change the command in the workflow and here.
+
+To run the end-to-end test on your machine, you need the Firebase CLI (or Node.js with `npx`), Java 25 or later, Cargo (see `rust-toolchain.toml`), `curl`, `jq` and `cmp`:
 
 ```bash
 ./scripts/e2e-emulator.sh
