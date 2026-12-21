@@ -1,11 +1,14 @@
 use std::sync::Arc;
 
 use axum::extract::DefaultBodyLimit;
-use axum::routing::{delete, get, post};
+use axum::middleware::from_fn;
+use axum::routing::{delete, get, patch, post};
 use axum::{Json, Router};
 use serde_json::{Value, json};
 use weave_firebase::AppCheck;
 
+use crate::detach::detached;
+use crate::enrollment;
 use crate::handlers_agent;
 use crate::handlers_human;
 use crate::handlers_shared;
@@ -13,6 +16,8 @@ use crate::projects;
 use crate::state::AppState;
 
 const MAX_ARTIFACT_BODY_BYTES: usize = 25 * 1024 * 1024;
+/// The requests of machines that need no sign-in (agent enrollment, 3.3).
+const MAX_MACHINE_BODY_BYTES: usize = 4 * 1024;
 
 async fn healthz() -> Json<Value> {
     Json(json!({ "status": "ok" }))
@@ -72,12 +77,25 @@ pub fn router(state: Arc<AppState>, app_check: Option<AppCheck>) -> Router {
         .route("/tasks/{id}/cancel", post(handlers_human::cancel_task))
         .route("/devices", post(handlers_human::register_device))
         .route("/devices/{id}", delete(handlers_human::delete_device))
+        .route("/machine-requests/lookup", post(enrollment::lookup_request))
+        .route("/machine-requests/decide", post(enrollment::decide_request))
+        .route("/machines", get(enrollment::list_machines))
+        .route("/machines/{id}", patch(enrollment::change_machine))
+        .route("/machines/{id}/events", get(enrollment::machine_events))
         .with_state(Arc::clone(&state));
 
     let human_routes = match app_check {
         Some(ac) => ac.protect(human_routes),
         None => human_routes,
     };
+
+    // A CLI has no App Check token, so these are not behind it.
+    let machine_routes = Router::new()
+        .route("/machine-requests", post(enrollment::create_request))
+        .route("/machine-requests/status", post(enrollment::request_status))
+        .route("/machine", get(enrollment::get_own_machine))
+        .layer(DefaultBodyLimit::max(MAX_MACHINE_BODY_BYTES))
+        .with_state(Arc::clone(&state));
 
     let artifact_upload_route = Router::new()
         .route("/artifacts", post(handlers_shared::upload_artifact))
@@ -131,6 +149,7 @@ pub fn router(state: Arc<AppState>, app_check: Option<AppCheck>) -> Router {
         .with_state(state);
 
     let v1 = public_routes
+        .merge(machine_routes)
         .merge(human_routes)
         .merge(dual_routes)
         .merge(agent_routes);
@@ -139,4 +158,5 @@ pub fn router(state: Arc<AppState>, app_check: Option<AppCheck>) -> Router {
         .route("/healthz", get(healthz))
         .nest("/api/v1", v1.clone())
         .nest("/api", v1)
+        .layer(from_fn(detached))
 }

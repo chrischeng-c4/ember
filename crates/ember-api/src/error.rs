@@ -1,7 +1,8 @@
 use axum::Json;
-use axum::http::StatusCode;
+use axum::http::{StatusCode, header};
 use axum::response::{IntoResponse, Response};
-use ember_domain::DomainError;
+use ember_domain::{DomainError, EnrollmentError};
+use serde_json::json;
 
 /// HTTP error wrapper converting [`DomainError`] into JSON responses.
 #[derive(Debug)]
@@ -23,6 +24,35 @@ impl IntoResponse for ApiError {
             tracing::error!(error = %detail, "internal error");
             body.message = "internal error".to_owned();
         }
-        (status, Json(body)).into_response()
+        let mut body = json!(body);
+        // What a client needs beyond the code and the message.
+        let mut retry_after = None;
+        if let DomainError::Enrollment(refused) = &self.0 {
+            match refused {
+                EnrollmentError::RateLimited {
+                    retry_after: after, ..
+                } => {
+                    retry_after = Some(*after);
+                }
+                EnrollmentError::CredentialReplaced { renewed_at } => {
+                    body["renewed_at"] = json!(renewed_at);
+                }
+                EnrollmentError::ProjectsChanged {
+                    project_ids,
+                    projects_version,
+                } => {
+                    body["project_ids"] = json!(project_ids);
+                    body["projects_version"] = json!(projects_version);
+                }
+                _ => {}
+            }
+        }
+        let mut response = (status, Json(body)).into_response();
+        if let Some(seconds) = retry_after {
+            response
+                .headers_mut()
+                .insert(header::RETRY_AFTER, seconds.into());
+        }
+        response
     }
 }

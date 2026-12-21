@@ -65,6 +65,7 @@ fn app() -> axum::Router {
         use_in_memory_repo: true,
         projects_enabled: false,
         enrollment: Default::default(),
+        client_ip_from_right: None,
     };
     let client_config: ClientConfig = config.client_config();
     let infra = EmberInfra {

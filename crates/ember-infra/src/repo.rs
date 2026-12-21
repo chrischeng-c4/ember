@@ -9,6 +9,7 @@ use ember_domain::{
     TaskStatus, Thread, UpdateThreadRequest,
 };
 
+use crate::enrollment::EnrollmentStore;
 use crate::projects::{ProjectAdmin, ProjectStore};
 use ember_domain::run_of;
 
@@ -43,7 +44,7 @@ pub struct Polled {
 /// Implementations must keep [`AgentProfile`] and [`AgentSecret`] strictly isolated:
 /// `AgentProfile` records must never store or expose `key_hash`.
 #[async_trait]
-pub trait Repository: ProjectStore + ProjectAdmin {
+pub trait Repository: ProjectStore + ProjectAdmin + EnrollmentStore {
     // -------------------------------------------------------------------------
     // Agents & Secrets
     // -------------------------------------------------------------------------

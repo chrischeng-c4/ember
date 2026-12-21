@@ -21,6 +21,9 @@ tracing.workspace = true
 uuid.workspace = true
 
 [dev-dependencies]
+# 測試收集 log 訊息和 span。
+tracing-subscriber.workspace = true
+ember-infra = { workspace = true, features = ["test-hooks"] }
 async-trait.workspace = true
 tokio = { workspace = true, features = ["test-util"] }
 tower = { workspace = true, features = ["util"] }

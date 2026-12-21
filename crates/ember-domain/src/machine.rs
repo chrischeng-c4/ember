@@ -38,6 +38,29 @@ impl FromStr for Enrollment {
     }
 }
 
+/// The setting `EMBER_CLIENT_IP_FROM_RIGHT`: which entry of `X-Forwarded-For`
+/// is the caller.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ClientIpFromRight {
+    Off,
+    /// 1 is the last entry.
+    Position(u32),
+}
+
+impl FromStr for ClientIpFromRight {
+    type Err = DomainError;
+
+    fn from_str(value: &str) -> Result<Self, Self::Err> {
+        match value.parse::<u32>() {
+            _ if value == "off" => Ok(Self::Off),
+            Ok(position) if position > 0 => Ok(Self::Position(position)),
+            _ => Err(DomainError::InvalidInput(
+                "EMBER_CLIENT_IP_FROM_RIGHT must be a position from 1, or `off`".into(),
+            )),
+        }
+    }
+}
+
 /// The machine id of a credential with the right form.
 pub fn machine_credential_id(raw: &str) -> Option<Uuid> {
     let hex = |text: &str, length: usize| {

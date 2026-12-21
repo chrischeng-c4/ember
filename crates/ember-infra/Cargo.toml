@@ -25,6 +25,10 @@ tracing.workspace = true
 uuid.workspace = true
 weave-firebase = { workspace = true, features = ["ssr"] }
 
+[features]
+# The pauses of the store that tests of other crates use.
+test-hooks = []
+
 [dev-dependencies]
 # 測試 log 裡沒有 key hash。
 tracing-subscriber.workspace = true

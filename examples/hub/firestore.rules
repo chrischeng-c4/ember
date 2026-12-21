@@ -32,6 +32,11 @@ rules_version = '2';
 //   - Which agent a key hash belongs to, taken slugs and server marks.
 //   - Access: Backend Service Account ONLY (`allow read, write: if false;`).
 //
+// Collections: machine_requests, machine_codes, machines, enrollment_limits,
+//   audit_events
+//   - Agent enrollment. Some hold hashes of machine credentials.
+//   - Access: Backend Service Account ONLY (`allow read, write: if false;`).
+//
 // Collection: agents/{agentId}
 //   - Public-to-workspace agent metadata and configuration (no secrets).
 //   - Access: Allowlisted humans read-only; all client writes denied.
@@ -122,6 +127,28 @@ service cloud.firestore {
     }
 
     match /system/{document} {
+      allow read, write: if false;
+    }
+
+    // Machine requests, their short codes, machines, the counts of the limits
+    // and the events (agent enrollment): server only.
+    match /machine_requests/{hash} {
+      allow read, write: if false;
+    }
+
+    match /machine_codes/{code} {
+      allow read, write: if false;
+    }
+
+    match /machines/{machineId} {
+      allow read, write: if false;
+    }
+
+    match /enrollment_limits/{key} {
+      allow read, write: if false;
+    }
+
+    match /audit_events/{eventId} {
       allow read, write: if false;
     }
 

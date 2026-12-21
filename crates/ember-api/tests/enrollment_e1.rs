@@ -72,6 +72,7 @@ fn hub() -> Hub {
         demo_users: Vec::new(),
         use_in_memory_repo: true,
         enrollment: Default::default(),
+        client_ip_from_right: None,
         projects_enabled: false,
     };
     let client_config = config.client_config();

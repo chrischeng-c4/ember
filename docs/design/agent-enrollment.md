@@ -1,9 +1,9 @@
 # Agent enrollment
 
-**Status: Approved by the repository owner on 2026-12-20, with the design boards. Of the delivery plan in section 17, E1 is built; no machine can register yet.** Section 18.1 has the decisions.
+**Status: Approved by the repository owner on 2026-12-20, with the design boards. Of the delivery plan in section 17, E1 and E2 are built: a machine can be connected and renewed, but cannot register agents yet.** Section 18.1 has the decisions.
 Issue: [#43](https://github.com/chrischeng-c4/ember/issues/43), epic [#42](https://github.com/chrischeng-c4/ember/issues/42).
 
-In this document, **Current** means what the code does today. Apart from E1 (section 17), everything else is the approved design, which is not built yet.
+In this document, **Current** means what the code does today. Apart from E1 and E2 (section 17), everything else is the approved design, which is not built yet.
 *Connector protocol* means the approved design in [agent-connector-protocol.md](agent-connector-protocol.md) (epic [#23](https://github.com/chrischeng-c4/ember/issues/23)). Both designs use the same agents and the same agent keys. Section 16 lists what it had to change; it contains these changes now.
 *Projects* means the approved design in [projects.md](projects.md) (epic [#48](https://github.com/chrischeng-c4/ember/issues/48)). It defines what a project is, its fields and its error codes. This document only says how registration uses it, in section 5.4.
 
@@ -110,6 +110,8 @@ Two endpoints work without a sign-in: creating a request and asking for its stat
 
 A renewal with a correct old credential counts for its machine only (5). So a flood of new requests does not stop renewals. An instance that saw a limit answers `429 RATE_LIMITED` with `Retry-After` from memory until the window ends. That saves reads.
 
+**Taking turns.** Every new request reads and writes the count of the hub in one transaction, so many at once would abort each other until they give up, and write nothing. Each instance therefore has two queues, one for new requests and one for renewals, and runs one request of each at a time: **at most 2 requests for a connection run at once on one instance.** A queue holds 32 requests, the running one included; one more gets `429` at once. A known source may have as many new requests in the queue as it has left of its 5 in this window, as far as the instance knows, and always one, so that a repeated request is still answered. The store keeps the real limit. A request for a known machine id without a credential is a new request. With `off` or an unknown source, only the length of the queue applies. Instances share no queue; between them the retries of the transaction apply.
+
 **The source address.** A client can send any `X-Forwarded-For` header. Google's external Application Load Balancer appends the client address and its own address to it, and ["does not verify any IP addresses that precede"](https://docs.cloud.google.com/load-balancing/docs/https) them. So only a fixed position, counted **from the right**, can be trusted. The [Cloud Run container contract](https://docs.cloud.google.com/run/docs/container-contract) does not say which header a container gets for a direct `run.app` request, or how many entries Cloud Run adds behind a load balancer. Therefore:
 
 - `EMBER_CLIENT_IP_FROM_RIGHT` names the position: a number (1 is the last entry), or `off`. **With enrollment `on` and without this setting, the server does not start.** It never guesses, and `off` is then a decision that somebody made.
@@ -125,6 +127,10 @@ A renewal with a correct old credential counts for its machine only (5). So a fl
 - A credential with a wrong format is refused without a read.
 - One answer every 5 seconds for each credential, and 120 a minute for each known source address. These two are in memory and best effort, because a Firestore counter would cost more than the one read that it protects.
 
+**Refused credentials.** `GET /machine` and a renewal read the store for a credential that may be wrong, so each instance limits the refused ones before it reads: after a refusal the same credential is answered `429 RATE_LIMITED` for 5 seconds (`GET /machine` and renewals apart), and a known source address has 120 refused credentials a minute. Only refused ones add to that count. But a source that has reached it gets `429` for every credential, also a good one, for up to a minute. Machines behind the same NAT, or in the same IPv6 /64, are one source and affect each other.
+
+Each of these tables in memory holds at most 10,000 entries. While a table of status requests or of sources is full of entries that have not ended, a credential or source that it does not have gets `429`. So filling it removes no limit; it can delay new logins on that instance until the entries end, at most a minute. The table of refused credentials only stops remembering when it is full: the request then reads the store, and the count of its source still applies.
+
 Request bodies are at most 4 KiB. The number of instances has a maximum. That is a deployment setting.
 
 **Remaining risk:** with many addresses, or without a trusted source address, an attacker can still fill the limit of the hub. Then nobody can connect a **new** machine for that time. Renewals, approved machines and registered agents are not affected. `EMBER_ENROLLMENT=paused` closes the endpoint for new requests (section 14.4).
@@ -139,7 +145,9 @@ stateDiagram-v2
     pending --> expired: 10 minutes
 ```
 
-**A repeat does not make a second request.** The client stores the new machine id and credential before it sends them. The request document has the credential hash as its id. If the response is lost or the CLI crashes, the next run sends the same credential and gets the same code with the time that is left. If the owner approved in the meantime, the status says `approved`, and the CLI finishes saving. When the request document is already deleted, the CLI asks `GET /machine` with the pending credential: an answer means that it was approved. Only after `denied`, `expired` or `404` from both does it make a new credential.
+**A repeat does not make a second request.** The client stores the new machine id and credential before it sends them. The request document has the credential hash as its id. If the response is lost or the CLI crashes, the next run sends the same credential and gets the same code with the time that is left. If the owner approved in the meantime, the status says `approved`, and the CLI finishes saving. When the request document is already deleted, the status answers `404`, and the CLI asks `GET /machine` with the pending credential: an answer means that it was approved. It makes a new credential only after `denied` or `expired`, or when the status answered `404` and `GET /machine` answered `401`.
+
+A short code finds only the request that it was made for. The code of a deleted request is `404 CODE_NOT_FOUND`, also when the same credential has a new request.
 
 The decision is a transaction on the request document. A second decision gets `409 CODE_USED`. The same owner repeating the same decision gets the first result. The server compares the time itself. It does not depend on the TTL deletion.
 
@@ -173,6 +181,8 @@ The decision is a transaction on the request document. A second decision gets `4
 **A machine that lost its credential** connects as a new machine. See section 11.5 for its old agent files.
 
 `ember login --new-machine` always connects as a new machine, for example after the config directory was copied or after `AGENT_TOTAL_LIMIT`. It keeps the old credential file (section 11.3).
+
+The new credential of a renewal is neither the present one nor the one that the last renewal replaced (`400 INVALID_INPUT`). The check is made when the request is created and when it is approved.
 
 ## 4. The machine credential
 
@@ -368,6 +378,7 @@ Each registered agent belongs to exactly one project, for its whole life. What a
 - It writes the event "machine projects changed", with the added and removed ids.
 - It changes the machine record in a transaction. A registration at the same moment is either before or after it.
 - **Two tabs cannot overwrite each other.** Every change of the list raises `projects_version`: here, in a renewal, and when a new project is added to the machine. If the version that was sent is not the present one, nothing is written and the answer is `409 PROJECTS_CHANGED` with the present list and version. The dialog then shows the present list and asks the person to select again. If the list that was sent is equal to the present one, the request succeeds, so a repeat after a lost response is safe. A renewal sends the version too.
+- **A project that was archived after it was added can stay in the list**, and a change can keep it. It cannot be newly added (`409 PROJECT_ARCHIVED`).
 - **Removing a project stops only new registrations there.** Agents that are already registered continue. To stop them, revoke them.
 - When a person creates a project in the web UI, the dialog can add it to the person's own machines at once (projects.md).
 
@@ -1007,6 +1018,8 @@ Each of these writes one event in the same transaction as the change: machine ap
 
 - The machine list shows name, owner, approval, expiry, places, allowed projects and last registration. Its details show the events.
 - The agent card shows the machine, the owner and the registration time.
+- `GET /machines/{id}/events` answers for a machine that exists. A denied request for a new machine creates none, so its event is stored but there is no list for it (`404 NOT_FOUND`).
+- A stored machine, agent count or event that this version cannot read is passed over in the machine list, the lookup and the event list, with a warning that has nothing of its content.
 
 All allowlisted users can see this. The agent list is already visible to all of them.
 
