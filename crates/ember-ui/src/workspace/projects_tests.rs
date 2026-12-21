@@ -32,8 +32,9 @@ use crate::bridge::{self, ApiError, AuthUser, PickedFile};
 const ATLAS: &str = "p-atlas";
 const BILLING: &str = "p-billing";
 
-fn html(view: View) -> String {
-    weave::render(view).html
+/// The view with the content of its reactive slots.
+fn html(view: impl FnOnce() -> View) -> String {
+    crate::reactive::render_expanded(view)
 }
 
 fn project(id: &str, name: &str, slug: &str, status: ProjectStatus) -> Project {
@@ -233,10 +234,10 @@ fn hub() -> WorkspaceState {
 
 fn screens(state: WorkspaceState) -> [String; 4] {
     [
-        html(render_threads_tab(state)),
-        html(render_tasks_tab(state)),
-        html(render_agents_tab(state)),
-        html(render_memories_tab(state)),
+        html(move || render_threads_tab(state)),
+        html(move || render_tasks_tab(state)),
+        html(move || render_agents_tab(state)),
+        html(move || render_memories_tab(state)),
     ]
 }
 
@@ -285,7 +286,7 @@ fn all_projects_shows_everything_with_the_project_name() {
 #[test]
 fn the_approval_card_names_the_project_before_the_approve_button() {
     let state = hub();
-    let shown = html(render_tasks_tab(state));
+    let shown = html(move || render_tasks_tab(state));
     let tag = shown.find("Atlas website").expect("the project is named");
     let approve = shown
         .find("task-approve-k-atlas")
@@ -307,7 +308,12 @@ fn with_one_project_nothing_is_shown_about_projects() {
     load_tasks(state, vec![task("k", "default", TaskStatus::Queued)]);
     load_agents(state, vec![agent("bot", "default")]);
     load_memories(state, vec![memory("n", "default")]);
-    assert_eq!(html(render_switcher(state)).matches("<button").count(), 0);
+    assert_eq!(
+        html(move || render_switcher(state))
+            .matches("<button")
+            .count(),
+        0
+    );
     for screen in screens(state) {
         assert!(!screen.contains("General"), "{screen}");
         assert!(!screen.contains("ember-project"), "{screen}");
@@ -320,7 +326,7 @@ fn with_one_project_nothing_is_shown_about_projects() {
 fn the_switcher_lists_the_projects_with_what_needs_attention() {
     let state = hub();
     choose(state, Some(BILLING.into()));
-    let shown = html(render_switcher(state));
+    let shown = html(move || render_switcher(state));
     assert!(
         shown.contains("aria-label=\"Project: Billing service\""),
         "{shown}"
@@ -351,7 +357,7 @@ fn an_expired_lease_needs_attention() {
     stopped.lease_expires_at = Some(Utc::now() - chrono::Duration::minutes(1));
     load_tasks(state, vec![stopped]);
     choose(state, Some("default".into()));
-    let shown = html(render_switcher(state));
+    let shown = html(move || render_switcher(state));
     assert!(
         shown.contains("aria-label=\"Another project needs attention\""),
         "{shown}"
@@ -377,7 +383,7 @@ fn equal_names_show_their_slugs_and_long_names_keep_their_title() {
         ],
     );
     choose(state, Some("p-long".into()));
-    let shown = html(render_switcher(state));
+    let shown = html(move || render_switcher(state));
     assert!(shown.contains("atlas-website-3f9a"), "{shown}");
     assert!(shown.contains(">atlas-website<"), "{shown}");
     assert!(!shown.contains(">project-9c04d1ee<"), "{shown}");
@@ -397,9 +403,9 @@ fn more_than_eight_projects_can_be_filtered_by_name_or_slug() {
         ));
     }
     load_projects(state, list);
-    assert!(html(render_switcher(state)).contains("Find a project"));
+    assert!(html(move || render_switcher(state)).contains("Find a project"));
     state.project_search.1.set("S-3".into());
-    let shown = html(render_switcher(state));
+    let shown = html(move || render_switcher(state));
     assert!(shown.contains("Site 3"), "{shown}");
     assert!(!shown.contains("Site 4"), "{shown}");
 }
@@ -410,7 +416,7 @@ fn a_failed_list_says_so_and_leaves_the_screens_in_all_projects() {
     bridge::storage_set("ember.project.user-a", Some(ATLAS));
     restore_choice(state, "user-a");
     let seq = begin_projects_load(state);
-    let loading = html(render_switcher(state));
+    let loading = html(move || render_switcher(state));
     assert!(
         loading.contains("aria-label=\"Loading projects\""),
         "{loading}"
@@ -424,7 +430,7 @@ fn a_failed_list_says_so_and_leaves_the_screens_in_all_projects() {
             message: "timed out".into(),
         }),
     );
-    let failed = html(render_switcher(state));
+    let failed = html(move || render_switcher(state));
     assert!(failed.contains("Could not load projects."), "{failed}");
     assert!(failed.contains("Retry"), "{failed}");
     assert_eq!(chosen(state), None);
@@ -501,7 +507,7 @@ fn messages_that_arrive_after_a_switch_are_not_shown() {
         "t-atlas".into(),
         Ok(vec![message("t-atlas", "ATLAS SECRET")]),
     );
-    let shown = html(render_threads_tab(state));
+    let shown = html(move || render_threads_tab(state));
     assert!(!shown.contains("ATLAS SECRET"), "{shown}");
 }
 
@@ -567,7 +573,7 @@ fn a_key_that_arrives_after_a_switch_is_not_shown() {
             api_key: "emb_secret_value".into(),
         }),
     );
-    let shown = html(render_agents_tab(state));
+    let shown = html(move || render_agents_tab(state));
     assert!(!shown.contains("emb_secret_value"), "{shown}");
     let notice = state.notice_banner.0.get_untracked().unwrap_or_default();
     assert!(notice.contains("Rotate the key"), "{notice}");
@@ -577,7 +583,7 @@ fn a_key_that_arrives_after_a_switch_is_not_shown() {
 fn a_new_thread_goes_to_the_chosen_project_without_a_field() {
     let state = hub();
     choose(state, Some(ATLAS.into()));
-    assert!(!html(render_threads_tab(state)).contains("ember-new-thread-project"));
+    assert!(!html(move || render_threads_tab(state)).contains("ember-new-thread-project"));
     let request = new_thread_request(state, "Plan".into()).expect("sent");
     assert_eq!(request.project_id.as_deref(), Some(ATLAS));
 }
@@ -585,7 +591,7 @@ fn a_new_thread_goes_to_the_chosen_project_without_a_field() {
 #[test]
 fn in_all_projects_a_new_thread_needs_a_chosen_project() {
     let state = hub();
-    let shown = html(render_threads_tab(state));
+    let shown = html(move || render_threads_tab(state));
     assert!(shown.contains("ember-new-thread-project"), "{shown}");
     assert!(shown.contains("Choose a project<"), "{shown}");
     assert!(new_thread_request(state, "Plan".into()).is_none());
@@ -661,7 +667,7 @@ fn only_agents_of_the_threads_project_are_offered() {
     let state = hub();
     select_thread(state, "t-atlas".into());
     state.dispatch_as_task.1.set(true);
-    let shown = html(render_threads_tab(state));
+    let shown = html(move || render_threads_tab(state));
     assert!(shown.contains("@atlas-bot"), "{shown}");
     assert!(!shown.contains("@billing-bot"), "{shown}");
 }
@@ -671,7 +677,7 @@ fn a_typed_agent_of_another_project_is_pointed_out() {
     let state = hub();
     select_thread(state, "t-atlas".into());
     set_draft_text(state, "t-atlas", "@billing-bot @atlas-bot check".into());
-    let shown = html(render_threads_tab(state));
+    let shown = html(move || render_threads_tab(state));
     assert!(
         shown.contains("@billing-bot is in another project and will not see this."),
         "{shown}"
@@ -687,7 +693,7 @@ fn a_project_without_agents_says_so_in_assign_to() {
     let state = hub();
     select_thread(state, "t-general".into());
     state.dispatch_as_task.1.set(true);
-    let shown = html(render_threads_tab(state));
+    let shown = html(move || render_threads_tab(state));
     assert!(shown.contains("No agents in this project"), "{shown}");
     assert!(
         shown.contains("Register an agent for General to dispatch tasks here."),
@@ -727,7 +733,7 @@ fn an_empty_project_says_so_on_each_screen() {
 fn the_badges_count_the_chosen_project() {
     let state = hub();
     choose(state, Some(BILLING.into()));
-    let shown = html(render_authenticated_layout(state));
+    let shown = html(move || render_authenticated_layout(state));
     let nav = &shown[..shown.find("ember-main").unwrap()];
     assert_eq!(
         nav.matches("aria-label=\"1 need attention\"").count(),
@@ -747,7 +753,7 @@ fn a_task_cancelled_by_the_archive_says_why() {
     let mut cancelled = task("k", "default", TaskStatus::Cancelled);
     cancelled.cancel_reason = Some("project_archived".into());
     load_tasks(state, vec![cancelled]);
-    let shown = html(render_tasks_tab(state));
+    let shown = html(move || render_tasks_tab(state));
     assert!(
         shown.contains("Cancelled because the project was archived."),
         "{shown}"
@@ -807,7 +813,7 @@ fn a_linked_thread_of_an_archived_project_opens_read_only() {
     open_link(state, Link::Thread("t-old".into()));
     let session = state.session.0.get_untracked();
     apply_linked_thread(state, session, Ok(thread("t-old", "p-old", false)));
-    let shown = html(render_threads_tab(state));
+    let shown = html(move || render_threads_tab(state));
     assert!(shown.contains("Title t-old"), "{shown}");
     assert!(
         shown.contains("Old campaign is archived. You can read this thread but not reply."),
@@ -834,7 +840,7 @@ fn a_linked_task_of_an_archived_project_has_no_buttons() {
         session,
         Ok(task("k-old", "p-old", TaskStatus::WaitingApproval)),
     );
-    let shown = html(render_tasks_tab(state));
+    let shown = html(move || render_tasks_tab(state));
     assert!(shown.contains("Task k-old"), "{shown}");
     assert!(
         shown.contains("Old campaign is archived. You can read this task but not change it."),
@@ -879,4 +885,42 @@ fn a_project_link_opens_that_project_and_an_unknown_one_all() {
     assert_eq!(chosen(state).as_deref(), Some(BILLING));
     open_link(state, Link::Project("nope".into()));
     assert_eq!(chosen(state), None);
+}
+
+#[test]
+fn switching_leaves_a_linked_archived_thread() {
+    let state = hub();
+    let old = project(
+        "p-old",
+        "Old campaign",
+        "old-campaign",
+        ProjectStatus::Archived,
+    );
+    load_projects(state, vec![atlas(), billing(), general(), old]);
+    state.selected_thread_id.1.set(Some("t-old".into()));
+    open_link(state, Link::Thread("t-old".into()));
+    let session = state.session.0.get_untracked();
+    apply_linked_thread(state, session, Ok(thread("t-old", "p-old", false)));
+    choose(state, Some(BILLING.into()));
+    assert_eq!(
+        state.selected_thread_id.0.get_untracked().as_deref(),
+        Some("t-billing")
+    );
+}
+
+#[test]
+fn switching_leaves_a_new_thread_that_the_list_does_not_have_yet() {
+    let state = hub();
+    choose(state, Some(ATLAS.into()));
+    let session = state.session.0.get_untracked();
+    apply_new_thread(state, session, Ok(thread("t-new", ATLAS, false)));
+    assert_eq!(
+        state.selected_thread_id.0.get_untracked().as_deref(),
+        Some("t-new")
+    );
+    choose(state, Some(BILLING.into()));
+    assert_eq!(
+        state.selected_thread_id.0.get_untracked().as_deref(),
+        Some("t-billing")
+    );
 }
