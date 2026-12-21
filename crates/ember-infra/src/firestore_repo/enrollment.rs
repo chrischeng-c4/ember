@@ -601,9 +601,6 @@ impl EnrollmentStore for FirestoreRepository {
         allowed: &Allowlist,
         time: &TimeSource,
     ) -> Result<Registered, DomainError> {
-        // The registrations of one machine write its counts, so they wait for
-        // each other instead of losing to each other.
-        let _turn = self.thread_turn(machine_id).await;
         transaction!(self, |tx, tx_db| self.stage_registration(
             &mut tx,
             &tx_db,

@@ -302,3 +302,30 @@ async fn a_created_request_counts_for_its_source_and_one_sent_again_does_not() {
     assert_eq!(status_of(&hub.send(&Machine::new(), None, from).await), 201);
     assert_eq!(count(), Some(2));
 }
+
+/// Section 3.3: a source that had its refusals gets no more reads.
+#[tokio::test]
+async fn refused_requests_count_for_their_source_before_the_read() {
+    let hub = hub(ClientIpFromRight::Position(1)).await;
+    let known = hub.connected().await;
+    let bad = Some("203.0.113.9");
+    for _ in 0..120 {
+        let sent = hub.send(&Machine::of(known.id.clone()), None, bad).await;
+        assert_eq!(status_of(&sent), 409);
+    }
+    let sent = hub.send(&Machine::of(known.id.clone()), None, bad).await;
+    assert_eq!(status_of(&sent), 429);
+    assert_eq!(status_of(&hub.send(&Machine::new(), None, bad).await), 429);
+
+    // A renewal from there does not get to its queue, and one of the machine
+    // from its own address does.
+    let running = hub.state.machines.renewals.lock().await;
+    let new = Machine::of(known.id.clone());
+    let mut fake = hub.send(&new, Some(&Machine::of(known.id.clone())), bad);
+    let answer = now_or_never(&mut fake).await.expect("no turn for it");
+    assert_eq!(status_of(&answer), 429);
+    let mut good = hub.send(&new, Some(&known), Some("203.0.113.10"));
+    assert!(now_or_never(&mut good).await.is_none());
+    drop(running);
+    assert_eq!(status_of(&good.await), 201);
+}
