@@ -235,6 +235,7 @@ async fn backfill_keys_of_an_existing_agent_lets_the_server_start() {
         ("FIRESTORE_EMULATOR_HOST", host.as_str()),
         ("EMBER_FIRESTORE_DATABASE", database.as_str()),
         ("EMBER_ENROLLMENT", "on"),
+        ("EMBER_HAND_MADE_AGENTS", "on"),
         ("EMBER_CLIENT_IP_FROM_RIGHT", "off"),
     ];
 

@@ -1,5 +1,5 @@
 # shellcheck shell=bash
-# Agent enrollment E2, sourced by e2e-emulator.sh after its hub is running with
+# Agent enrollment E2 and E3, sourced by e2e-emulator.sh after its hub is running with
 # enrollment on: a machine asks to be connected, the owner approves it in the
 # given project, and the rules and the log keep everything secret.
 #
@@ -46,9 +46,39 @@ for collection in machine_requests machine_codes machines enrollment_limits audi
     -H "Content-Type: application/json" -d '{"fields":{}}' "${FS_DOCS_URL}/${collection}/any"
 done
 
+# Registration (E3): the machine makes an agent in General, its owner gives it
+# a task, and a revoke gives the place back.
+AGENT_KEY="emb_$(random_hex 4)_$(random_hex 16)"
+AGENT_KEY_HASH="$(printf '%s' "${AGENT_KEY}" | shasum -a 256 | cut -d' ' -f1)"
+INSTALLATION="$(uuidgen | tr '[:upper:]' '[:lower:]')"
+register() {
+  curl -sS -X POST "${HUB_URL}/api/v1/machine/agents" \
+    -H "Authorization: Bearer ${CREDENTIAL}" -H "Content-Type: application/json" \
+    -d "{\"installation_id\":\"${INSTALLATION}\",\"name\":\"Worker\",\"key_prefix\":\"${AGENT_KEY:0:12}\",\"key_hash\":\"${AGENT_KEY_HASH}\",\"accepts_tasks\":true,\"project_id\":\"default\"}"
+}
+REGISTERED="$(register)"
+echo "${REGISTERED}" | jq -e '.key_version == 1 and .places.used == 1' >/dev/null
+AGENT_ID="$(echo "${REGISTERED}" | jq -er '.agent.id')"
+register | jq -e --arg id "${AGENT_ID}" '.agent.id == $id and .places.used == 1' >/dev/null
+agent() {
+  curl -sS -X "$1" "${HUB_URL}/api/v1$2" -H "Authorization: Bearer ${AGENT_KEY}" \
+    -H "Content-Type: application/json" ${3:+-d "$3"}
+}
+THREAD_ID="$(person POST /threads '{"title":"For the worker","project_id":"default"}' | jq -er '.id')"
+TASK_ID="$(person POST /tasks "{\"thread_id\":\"${THREAD_ID}\",\"title\":\"Do\",\"assigned_agent_id\":\"${AGENT_ID}\"}" | jq -er '.id')"
+agent GET /agent/poll | jq -e --arg id "${TASK_ID}" '[.tasks[].id] == [$id]' >/dev/null
+agent POST "/agent/tasks/${TASK_ID}/claim" '{}' | jq -e '.status == "running"' >/dev/null
+agent POST "/agent/tasks/${TASK_ID}/complete" '{"result_summary":"done"}' |
+  jq -e '.status == "completed"' >/dev/null
+person POST "/agents/${AGENT_ID}/revoke" '{}' | jq -e '.status == "revoked"' >/dev/null
+machine GET /machine | jq -e '.places_used == 0' >/dev/null
+register | jq -e '.code == "AGENT_REVOKED" and .revoked_by == "person"' >/dev/null
+echo "PASS [enrollment]: registration, a task of the owner, and revoke"
+
 # The hub wrote no secret into its log, at the log level of this run. A more
 # talkative level, such as trace, is not tried here.
-for secret in "${CREDENTIAL}" "${CREDENTIAL_HASH}" "${CODE}" "${CODE/-/}"; do
+for secret in "${CREDENTIAL}" "${CREDENTIAL_HASH}" "${CODE}" "${CODE/-/}" \
+  "${AGENT_KEY}" "${AGENT_KEY_HASH}"; do
   if grep -qF -- "${secret}" "${TMP_DIR}/hub.log"; then
     echo "FAIL [enrollment]: the hub log has a secret of the machine" >&2
     exit 1

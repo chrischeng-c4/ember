@@ -259,6 +259,7 @@ DISALLOWED_TOKEN="$(echo "${DISALLOWED_USER_JSON}" | jq -r '.idToken')"
 export EMBER_ALLOWED_UIDS="${ALLOWED_UID}"
 export EMBER_PROJECTS=on
 export EMBER_ENROLLMENT=on
+export EMBER_HAND_MADE_AGENTS=on
 export EMBER_CLIENT_IP_FROM_RIGHT=off
 # With enrollment on, the hub starts only after this mark is set.
 (cd "${ROOT_DIR}" && "${EMBER_HUB}" agents backfill-keys >/dev/null)

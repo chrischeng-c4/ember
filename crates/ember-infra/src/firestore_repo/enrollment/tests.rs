@@ -12,10 +12,11 @@ use super::{COL_CODES, COL_EVENTS, COL_REQUESTS};
 use crate::enrollment::EnrollmentStore;
 use crate::enrollment_tests::{
     self as scenarios, ATLAS, BEACON, approval, ask, code_of, connected, decide, machine_id,
-    request, seed, start,
+    register_on, registration, request, seed, start,
 };
 use crate::firestore_repo::FirestoreRepository;
 use crate::projects::ProjectAdmin;
+use crate::repo::Repository;
 
 /// A database of its own for each test.
 async fn repo() -> FirestoreRepository {
@@ -43,7 +44,9 @@ scenarios!(
     renewals_count_for_their_machine,
     an_approval_at_the_expiry_is_refused,
     an_archived_project_is_not_added,
-    an_old_code_does_not_find_a_later_request
+    an_old_code_does_not_find_a_later_request,
+    a_registered_agent_is_stored_and_revoked,
+    a_registered_agent_works_only_for_its_owner
 );
 
 #[tokio::test]
@@ -325,4 +328,73 @@ async fn a_broken_document_is_passed_over() {
     assert_eq!(repo.active_agents_of("alex").await.expect("agents"), 0);
     let events = repo.machine_events(&id).await.expect("events");
     assert_eq!(events.len(), 1, "{events:?}");
+}
+
+#[tokio::test]
+#[ignore = "needs the Firestore emulator"]
+async fn registrations_at_once_keep_the_limit() {
+    let one = repo().await;
+    let two = FirestoreRepository::from_db(one.db().clone());
+    scenarios::registrations_at_once_keep_the_limit(Arc::new(one), Arc::new(two)).await;
+}
+
+/// A revoke writes the places of the machine that a registration has read.
+#[tokio::test]
+#[ignore = "needs the Firestore emulator"]
+async fn a_revoke_waits_for_a_registration_and_both_are_counted() {
+    let repo = repo().await;
+    seed(&repo).await;
+    let machine = connected(&repo, &[ATLAS]).await;
+    let first = register_on(&repo, &machine, &registration(ATLAS))
+        .await
+        .expect("register");
+    let second = {
+        let (repo, machine) = (repo.clone(), machine.clone());
+        async move { register_on(&repo, &machine, &registration(ATLAS)).await }
+    };
+    let revoke = {
+        let (repo, id) = (repo.clone(), first.agent.id.clone());
+        async move {
+            loop {
+                match repo.revoke_agent_as(&id, "alex", start()).await {
+                    Err(ember_domain::DomainError::Busy(_)) => tokio::task::yield_now().await,
+                    done => return done,
+                }
+            }
+        }
+    };
+    let (second, revoke) = while_held(&repo, second, revoke).await;
+    second.expect("register");
+    revoke.expect("revoke");
+    let stored = repo.machine(&machine.0).await.expect("read");
+    assert_eq!(stored.expect("machine").places_used, 1);
+}
+
+/// An archive waits for a registration that read the project as active.
+#[tokio::test]
+#[ignore = "needs the Firestore emulator"]
+async fn an_archive_waits_for_a_registration() {
+    let repo = repo().await;
+    seed(&repo).await;
+    let machine = connected(&repo, &[ATLAS]).await;
+    let made = {
+        let (repo, machine) = (repo.clone(), machine.clone());
+        async move { register_on(&repo, &machine, &registration(ATLAS)).await }
+    };
+    let archive = {
+        let repo = repo.clone();
+        async move {
+            loop {
+                match repo.archive_project(ATLAS, None, "alex", start()).await {
+                    Err(ember_domain::DomainError::Busy(_)) => tokio::task::yield_now().await,
+                    done => return done,
+                }
+            }
+        }
+    };
+    let (made, archive) = while_held(&repo, made, archive).await;
+    made.expect("register");
+    archive.expect("archive");
+    let refused = register_on(&repo, &machine, &registration(ATLAS)).await;
+    assert_eq!(code_of(refused), "PROJECT_ARCHIVED");
 }

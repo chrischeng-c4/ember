@@ -7,7 +7,11 @@ use std::sync::Arc;
 
 use chrono::{DateTime, Duration, TimeZone, Utc};
 use ember_domain::enrollment::{Allowlist, AuditAction, NewMachineRequest, Verdict};
-use ember_domain::{DomainError, NewProject, hash_api_key};
+use ember_domain::{
+    AgentScope, AskApprovalRequest, CheckpointTaskRequest, DecideApprovalRequest, DomainError,
+    FailTaskRequest, HandMadeAgents, NewProject, RegisterRequest, Registered, Task, WorkRules,
+    hash_api_key,
+};
 use uuid::Uuid;
 
 use crate::repo::Repository;
@@ -342,6 +346,199 @@ pub(crate) async fn an_archived_project_is_not_added(repo: &dyn Repository) {
     assert_eq!(list_of(repo, &id).await, (vec![ATLAS.to_owned()], 1));
 }
 
+// ---------------------------------------------------------------------------
+// E3: registration
+// ---------------------------------------------------------------------------
+
+/// A registration of a new installation in `project`, with a new key.
+pub(crate) fn registration(project: &str) -> RegisterRequest {
+    let key = hash_api_key(&Uuid::new_v4().to_string());
+    RegisterRequest {
+        installation_id: Uuid::new_v4().to_string(),
+        name: "Coder".into(),
+        description: String::new(),
+        capabilities: Vec::new(),
+        key_prefix: "emb_0123abcd".into(),
+        key_hash: key,
+        accepts_tasks: true,
+        replace_key_version: None,
+        project_id: Some(project.into()),
+    }
+}
+
+pub(crate) async fn register_on(
+    repo: &dyn Repository,
+    machine: &(String, String),
+    request: &RegisterRequest,
+) -> Result<Registered, DomainError> {
+    repo.register_agent(&machine.0, &machine.1, request, &everybody(), &start)
+        .await
+}
+
+async fn places(repo: &dyn Repository, machine: &str) -> u32 {
+    let machine = repo.machine(machine).await.expect("read").expect("machine");
+    machine.places_used
+}
+
+fn task_for(agent: &str, uid: &str) -> Task {
+    serde_json::from_value(serde_json::json!({
+        "id": Uuid::new_v4().to_string(), "project_id": ATLAS, "thread_id": "th",
+        "title": "t", "status": "queued", "max_steps": 5, "assigned_agent_id": agent,
+        "started_by_uid": uid, "created_by": uid, "created_at": start(), "updated_at": start(),
+    }))
+    .expect("task")
+}
+
+/// Every write of a registered agent, with what each leaves stored.
+pub(crate) async fn a_registered_agent_is_stored_and_revoked(repo: &dyn Repository) {
+    seed(repo).await;
+    let machine = connected(repo, &[ATLAS]).await;
+    let request = registration(ATLAS);
+    let made = register_on(repo, &machine, &request)
+        .await
+        .expect("register");
+    assert!(made.created && made.places_used == 1);
+    let agent = repo.get_agent(&made.agent.id).await.expect("agent");
+    assert_eq!(agent, made.agent);
+    let found = repo.authenticate_agent_key(&request.key_hash).await;
+    assert_eq!(found.expect("key").id, agent.id);
+    let again = register_on(repo, &machine, &request).await.expect("repeat");
+    assert!(!again.created && again.places_used == 1);
+
+    let mut second = request.clone();
+    second.key_hash = hash_api_key("second");
+    let refused = register_on(repo, &machine, &second).await;
+    assert_eq!(code_of(refused), "KEY_MISMATCH");
+    second.replace_key_version = Some(1);
+    let replaced = register_on(repo, &machine, &second).await.expect("replace");
+    assert_eq!(replaced.key_version, 2);
+    let old = repo.authenticate_agent_key(&request.key_hash).await;
+    assert_eq!(code_of(old), "UNAUTHORIZED");
+
+    for _ in 0..2 {
+        repo.revoke_agent_as(&agent.id, "bea", start())
+            .await
+            .expect("revoke");
+        assert_eq!(places(repo, &machine.0).await, 0);
+    }
+    let refused = register_on(repo, &machine, &second).await;
+    assert_eq!(code_of(refused), "AGENT_REVOKED");
+    let events = events_of(repo, &machine.0).await;
+    for action in [
+        AuditAction::AgentRegistered,
+        AuditAction::AgentKeyReplaced,
+        AuditAction::AgentRevoked,
+    ] {
+        assert_eq!(events.iter().filter(|a| **a == action).count(), 1);
+    }
+}
+
+/// The rule of section 8.3 in the transactions that write a task.
+pub(crate) async fn a_registered_agent_works_only_for_its_owner(repo: &dyn Repository) {
+    seed(repo).await;
+    let machine = connected(repo, &[ATLAS]).await;
+    let made = register_on(repo, &machine, &registration(ATLAS))
+        .await
+        .expect("register");
+    let scope = AgentScope {
+        id: &made.agent.id,
+        project_id: ATLAS,
+    };
+    let refused = repo.create_task(task_for(scope.id, "bea")).await;
+    assert_eq!(code_of(refused), "TRIGGER_NOT_ALLOWED");
+    let task = repo
+        .create_task(task_for(scope.id, "alex"))
+        .await
+        .expect("assign");
+    repo.claim_task(&task.id, scope, 60, start())
+        .await
+        .expect("claim");
+    let ask = AskApprovalRequest {
+        summary: "s".into(),
+        action_type: "a".into(),
+        payload: None,
+    };
+    repo.request_task_approval(&task.id, scope, ask, start())
+        .await
+        .expect("ask");
+    let yes = DecideApprovalRequest {
+        approved: true,
+        comment: None,
+    };
+    let refused = repo
+        .decide_task_approval(&task.id, "bea", yes.clone(), start())
+        .await;
+    assert_eq!(code_of(refused), "TRIGGER_NOT_ALLOWED");
+    let approved = repo
+        .decide_task_approval(&task.id, "alex", yes, start())
+        .await
+        .expect("approve");
+    assert_eq!(approved.started_by_uid.as_deref(), Some("alex"));
+    repo.claim_task(&task.id, scope, 60, start())
+        .await
+        .expect("claim again");
+
+    // The owner left the allowlist after the claim: it cannot go on, but it
+    // can end.
+    let without_alex = repo.with_rules(WorkRules {
+        hand_made: HandMadeAgents::On,
+        allowed: Allowlist {
+            uids: vec!["bea".into()],
+            everybody: false,
+        },
+    });
+    let refused = without_alex
+        .checkpoint_task(&task.id, scope, CheckpointTaskRequest::default(), start())
+        .await;
+    assert_eq!(code_of(refused), "CLAIM_NOT_PERMITTED");
+    let failed = FailTaskRequest {
+        error_msg: "stop".into(),
+    };
+    without_alex
+        .fail_task(&task.id, scope, failed, start())
+        .await
+        .expect("fail");
+}
+
+/// Of many registrations at once, through two servers, the places are not
+/// exceeded.
+pub(crate) async fn registrations_at_once_keep_the_limit(
+    one: Arc<dyn Repository>,
+    two: Arc<dyn Repository>,
+) {
+    seed(one.as_ref()).await;
+    let new = request(&machine_id(), None);
+    let code = ask(one.as_ref(), &new, None).await.expect("request");
+    let verdict = Verdict {
+        max_agents: Some(3),
+        ..approval(&[ATLAS], None)
+    };
+    decide(one.as_ref(), &code, &verdict, start())
+        .await
+        .expect("approve");
+    let machine = (new.machine_id, new.credential_hash);
+    let mut running = tokio::task::JoinSet::new();
+    for n in 0..6 {
+        let repo = Arc::clone(if n % 2 == 0 { &one } else { &two });
+        let machine = machine.clone();
+        running.spawn(async move {
+            let request = registration(ATLAS);
+            loop {
+                match register_on(repo.as_ref(), &machine, &request).await {
+                    Err(DomainError::Busy(_)) => tokio::task::yield_now().await,
+                    done => return done.map(drop),
+                }
+            }
+        });
+    }
+    let outcomes = running.join_all().await;
+    assert_eq!(outcomes.iter().filter(|o| o.is_ok()).count(), 3);
+    for refused in outcomes.into_iter().filter_map(Result::err) {
+        assert_eq!(refused.error_code(), "AGENT_LIMIT");
+    }
+    assert_eq!(places(one.as_ref(), &machine.0).await, 3);
+}
+
 #[cfg(test)]
 mod memory {
     use super::*;
@@ -362,8 +559,16 @@ mod memory {
         renewals_count_for_their_machine,
         an_approval_at_the_expiry_is_refused,
         an_archived_project_is_not_added,
-        an_old_code_does_not_find_a_later_request
+        an_old_code_does_not_find_a_later_request,
+        a_registered_agent_is_stored_and_revoked,
+        a_registered_agent_works_only_for_its_owner
     );
+
+    #[tokio::test]
+    async fn registrations_at_once_keep_the_limit() {
+        let repo = Arc::new(InMemoryRepository::new());
+        super::registrations_at_once_keep_the_limit(repo.clone(), repo).await;
+    }
 
     #[tokio::test]
     async fn each_limit_counts_for_both_servers() {
