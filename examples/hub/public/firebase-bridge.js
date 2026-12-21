@@ -403,7 +403,7 @@ async function getAppCheckToken() {
 }
 
 // XMLHttpRequest, because `fetch` cannot report upload progress.
-function uploadArtifact(file, filenameHeader, onProgress) {
+function uploadArtifact(file, filenameHeader, onProgress, projectId) {
   const xhr = new XMLHttpRequest();
   let aborted = false;
   const done = (async () => {
@@ -415,6 +415,8 @@ function uploadArtifact(file, filenameHeader, onProgress) {
       xhr.setRequestHeader("Accept", "application/json");
       xhr.setRequestHeader("Content-Type", file.type || "application/octet-stream");
       xhr.setRequestHeader("x-filename", filenameHeader);
+      // The project of the thread that the draft belongs to.
+      if (projectId) xhr.setRequestHeader("x-ember-project", projectId);
       if (token) xhr.setRequestHeader("Authorization", `Bearer ${token}`);
       if (appCheck) xhr.setRequestHeader("x-firebase-appcheck", appCheck);
       xhr.upload.onprogress = (ev) => {

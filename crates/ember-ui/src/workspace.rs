@@ -37,6 +37,7 @@ use agents::{load_agents, reset_agents};
 use auth::render_auth_gate;
 use confirm::reset_confirm;
 use memories::{load_memories, reset_memories};
+use projects::{Link, load_projects, open_link, reset_projects, restore_choice};
 use shell::{render_authenticated_layout, render_banner_place, render_header, render_loading};
 use state::{Access, WorkspaceState};
 use tasks::{load_tasks, reset_tasks};
@@ -78,17 +79,33 @@ fn bootstrap_workspace(state: WorkspaceState) {
     bridge::on_visibility(move |hidden| state.hold_notice(state::Hold::PageHidden, hidden));
 
     // Deep links from push notification clicks (`/?thread=...&task=...`).
+    let project = bridge::query_param("project");
+    let mut link = None;
     if let Some(task_id) = bridge::query_param("task")
         && !task_id.is_empty()
     {
         state.active_tab.1.set(Tab::Tasks);
+        link = Some(Link::Task(task_id));
     }
     if let Some(thread_id) = bridge::query_param("thread")
         && !thread_id.is_empty()
     {
-        state.selected_thread_id.1.set(Some(thread_id));
+        state.selected_thread_id.1.set(Some(thread_id.clone()));
         state.conversation_open.1.set(true);
         state.active_tab.1.set(Tab::Threads);
+        link = Some(Link::Thread(thread_id));
+    }
+    // The thread or task decides; alone, `?project=` opens that project.
+    match link {
+        Some(link) => {
+            state.link_project.1.set(project);
+            open_link(state, link);
+        }
+        None => {
+            if let Some(project) = project {
+                open_link(state, Link::Project(project));
+            }
+        }
     }
 
     bridge::on_not_allowlisted(move || recheck(state));
@@ -162,6 +179,9 @@ fn adopt_user(state: WorkspaceState, user: bridge::AuthUser) {
         state.clear_error();
         state.clear_notice();
     }
+    if state.account.0.with_untracked(Option::is_none) {
+        restore_choice(state, &user.uid);
+    }
     state.account.1.set(Some(user.uid.clone()));
     state.auth_user.1.set(Some(user));
 }
@@ -183,7 +203,10 @@ fn forget_user(state: WorkspaceState) {
         state.dispatch_max_steps.1.set("15".to_owned());
         state.dispatch_agent_id.1.set(String::new());
         state.push_enabled.1.set(false);
+        state.pending_link.1.set(None);
+        state.link_project.1.set(None);
     }
+    reset_projects(state);
     state.threads.1.set(Vec::new());
     state.messages.1.set(Vec::new());
     state.tasks.1.set(Vec::new());
@@ -205,6 +228,7 @@ thread_local! {
 fn start_live(state: WorkspaceState) {
     #[cfg(target_arch = "wasm32")]
     LIVE.set(vec![
+        bridge::subscribe_collection("projects", move || load_projects(state)),
         bridge::subscribe_collection("threads", move || load_threads(state)),
         bridge::subscribe_collection("tasks", move || load_tasks(state)),
         bridge::subscribe_collection("agents", move || load_agents(state)),
@@ -225,6 +249,7 @@ fn stop_live() {
 }
 
 fn refresh_all(state: WorkspaceState) {
+    load_projects(state);
     load_threads(state);
     load_tasks(state);
     load_agents(state);

@@ -4,7 +4,7 @@ use ember_domain::{
     AgentProfile, AgentStatus, AttachmentRef, CreateThreadRequest, DispatchTaskOptions, Message,
     MessageRole, PostMessageRequest, Thread, clamp_max_steps,
 };
-use weave::{View, view};
+use weave::{View, memo, view};
 use weave_surface::{
     ButtonAction, ButtonAppearance, ButtonOptions, CheckboxOptions, MaterialSymbol,
     ProgressIndicatorOptions, SelectOptions, TextFieldKind, TextFieldOptions, WeaveHandler, button,
@@ -16,6 +16,10 @@ use super::composer::{
     mention_matches,
 };
 use super::icons::{self, outline};
+use super::projects::{
+    agents_here, chosen, chosen_name, is_archived, multi, name_of, project_field, project_for_new,
+    project_tag, reconcile, resolve_link, shows, strangers, thread_project,
+};
 use super::shared::{format_bytes, render_attachment_button};
 use super::shell::render_inline_banners;
 use super::state::{Tab, WorkspaceState};
@@ -45,17 +49,11 @@ pub(super) fn apply_threads(
     if session != state.session.0.get_untracked() {
         return;
     }
+    let loaded = reply.is_ok();
     match reply {
         Ok(list) => {
-            let current_sel = state.selected_thread_id.0.get_untracked();
-            if current_sel.is_none()
-                && let Some(first) = list.first()
-            {
-                let first_id = first.id.clone();
-                state.selected_thread_id.1.set(Some(first_id.clone()));
-                load_messages(state, first_id);
-            }
             state.threads.1.set(list);
+            reconcile(state);
             if state.threads_failed.0.get_untracked() {
                 state.threads_failed.1.set(false);
             }
@@ -67,6 +65,9 @@ pub(super) fn apply_threads(
     }
     if !state.threads_loaded.0.get_untracked() {
         state.threads_loaded.1.set(true);
+    }
+    if loaded {
+        resolve_link(state);
     }
 }
 
@@ -131,6 +132,7 @@ pub(super) fn select_thread(state: WorkspaceState, thread_id: String) {
         state.dispatch_as_task.1.set(false);
         state.dispatch_max_steps.1.set("15".to_owned());
         state.dispatch_agent_id.1.set(String::new());
+        state.linked_thread.1.set(None);
     }
     state.selected_thread_id.1.set(Some(thread_id));
 }
@@ -264,7 +266,20 @@ pub(super) fn render_threads_tab(state: WorkspaceState) -> View {
                 </div>
 
                 {reactive_slot("div", "ember-new-thread-wrap", move || {
+                    bridge::keep_focus();
                     let _nonce = state.new_thread_nonce.0.get();
+                    // With a chosen project the thread goes there, without a field.
+                    let project = if multi(state) && chosen(state).is_none() {
+                        let error = state.thread_project_error.0.get();
+                        project_field(
+                            state,
+                            "ember-new-thread-project",
+                            state.new_thread_project,
+                            error.as_deref(),
+                        )
+                    } else {
+                        View::Empty
+                    };
                     let value = title.0.get_untracked();
                     let field = text_field(
                         TextFieldOptions::new("ember-new-thread", "title", "New thread")
@@ -284,7 +299,7 @@ pub(super) fn render_threads_tab(state: WorkspaceState) -> View {
                         )
                         .leading_icon(MaterialSymbol::Add),
                     );
-                    view! { <div class="ember-new-thread-form">{field}{new}</div> }
+                    view! { <div class="ember-new-thread-form">{field}{project}{new}</div> }
                 })}
 
                 {reactive_slot("div", "ember-thread-list", move || render_thread_list(state))}
@@ -299,11 +314,23 @@ pub(super) fn render_threads_tab(state: WorkspaceState) -> View {
 
 /// The request for a new thread. `None` if nothing is to be sent.
 pub(super) fn new_thread_request(
-    _state: WorkspaceState,
+    state: WorkspaceState,
     title: String,
 ) -> Option<CreateThreadRequest> {
+    let picked = match chosen(state) {
+        Some(_) => String::new(),
+        None => state.new_thread_project.0.get_untracked(),
+    };
+    let Ok(project_id) = project_for_new(state, &picked) else {
+        state
+            .thread_project_error
+            .1
+            .set(Some("Choose a project for this thread.".to_owned()));
+        bridge::focus("ember-new-thread-project");
+        return None;
+    };
     Some(CreateThreadRequest {
-        project_id: None,
+        project_id,
         title,
         participants: Vec::new(),
         active_agent_id: None,
@@ -338,9 +365,18 @@ pub(super) fn apply_new_thread(
     match reply {
         Ok(thread) => {
             state.new_thread_title.1.set(String::new());
+            state.new_thread_project.1.set(String::new());
             state.new_thread_nonce.1.update(|n| *n += 1);
             load_threads(state);
-            open_thread(state, thread.id);
+            // Another project may have been chosen in the meantime.
+            if shows(state, &thread.project_id) {
+                open_thread(state, thread.id);
+            } else {
+                state.set_notice(format!(
+                    "Thread created in {}.",
+                    name_of(state, &thread.project_id)
+                ));
+            }
         }
         Err(err) => state.set_error(format!("Create thread failed: {err}")),
     }
@@ -364,9 +400,10 @@ pub(super) fn skeleton(label: &'static str) -> View {
 pub(super) fn empty_state(
     icon: &'static str,
     title: Option<&'static str>,
-    text: &'static str,
+    text: impl Into<String>,
 ) -> View {
     let title = title.map_or(View::Empty, |t| view! { <h3>{t}</h3> });
+    let text = text.into();
     view! {
         <div class="ember-thread-empty">
             <span class="ember-empty-icon">{outline(icon)}</span>
@@ -381,7 +418,8 @@ fn render_thread_list(state: WorkspaceState) -> View {
     if !state.threads_loaded.0.get() {
         return skeleton("Loading threads");
     }
-    let threads = state.threads.0.get();
+    let mut threads = state.threads.0.get();
+    threads.retain(|t| shows(state, &t.project_id));
     let uid = current_uid(state);
     let failure = if state.threads_failed.0.get() {
         load_failure(
@@ -398,6 +436,9 @@ fn render_thread_list(state: WorkspaceState) -> View {
     if threads.is_empty() {
         if state.threads_failed.0.get() {
             return failure;
+        }
+        if let Some(name) = chosen_name(state) {
+            return empty_project(state, &name);
         }
         return empty_state(
             icons::THREADS,
@@ -430,6 +471,7 @@ fn render_thread_list(state: WorkspaceState) -> View {
                 .clone()
                 .unwrap_or_else(|| "No messages yet".to_owned());
             let time = time_view(thread.last_message_at.unwrap_or(thread.updated_at));
+            let project = project_tag(state, &thread.project_id);
 
             view! {
                 <button
@@ -448,6 +490,7 @@ fn render_thread_list(state: WorkspaceState) -> View {
                         }}
                     </span>
                     <span class="ember-thread-preview">{preview}</span>
+                    {project}
                     <span class="ember-timestamp">{time}</span>
                 </button>
             }
@@ -455,6 +498,49 @@ fn render_thread_list(state: WorkspaceState) -> View {
         .collect();
 
     view! { <>{failure}{items}</> }
+}
+
+/// A chosen project that has no thread yet.
+fn empty_project(state: WorkspaceState, name: &str) -> View {
+    let new = button(
+        ButtonOptions::new(
+            "ember-empty-new-thread",
+            "New thread",
+            ButtonAction::Command(WeaveHandler::new(move |_| {
+                bridge::focus("ember-new-thread")
+            })),
+        )
+        .leading_icon(MaterialSymbol::Add),
+    )
+    .unwrap_or(View::Empty);
+    let title = format!("{name} is empty");
+    view! {
+        <div class="ember-thread-empty">
+            <span class="ember-empty-icon">{outline(icons::FOLDER)}</span>
+            <h3>{title}</h3>
+            <p>"Start a thread here, or register an agent for this project."</p>
+            <div class="ember-empty-actions">
+                {new}
+                {register_button(state, "ember-empty-register")}
+            </div>
+        </div>
+    }
+}
+
+/// Opens the Agents screen with its form.
+fn register_button(state: WorkspaceState, id: &'static str) -> View {
+    button(
+        ButtonOptions::new(
+            id,
+            "Register agent",
+            ButtonAction::Command(WeaveHandler::new(move |_| {
+                state.show_tab(Tab::Agents);
+                super::agents::open_agent_form();
+            })),
+        )
+        .appearance(ButtonAppearance::Outlined),
+    )
+    .unwrap_or(View::Empty)
 }
 
 fn retry_threads(state: WorkspaceState) {
@@ -521,6 +607,10 @@ fn render_active_thread(state: WorkspaceState) -> View {
     let title_id = thread_id.clone();
     let reload_id = thread_id.clone();
     let copy_id = thread_id.clone();
+    let archive_id = thread_id.clone();
+    // A memo, so a change of the lists does not draw the composer again.
+    let archived =
+        memo(move || thread_project(state, &archive_id).filter(|id| is_archived(state, id)));
 
     view! {
         <div class="ember-stage-header">
@@ -532,8 +622,21 @@ fn render_active_thread(state: WorkspaceState) -> View {
                     let title = state.threads.0.with(|list| {
                         list.iter().find(|t| t.id == title_id).map(|t| t.title.clone())
                     });
-                    let title = title.unwrap_or_else(|| title_id.clone());
-                    view! { <span>{title}</span> }
+                    let linked = state.linked_thread.0.with(|linked| {
+                        linked
+                            .as_ref()
+                            .filter(|t| t.id == title_id)
+                            .map(|t| t.title.clone())
+                    });
+                    let title = title.or(linked).unwrap_or_else(|| title_id.clone());
+                    let project = thread_project(state, &title_id).map_or(View::Empty, |id| {
+                        if is_archived(state, &id) {
+                            super::projects::name_tag(state, &id)
+                        } else {
+                            project_tag(state, &id)
+                        }
+                    });
+                    view! { <span>{title}</span>{project} }
                 })}
             </div>
             <button
@@ -561,8 +664,20 @@ fn render_active_thread(state: WorkspaceState) -> View {
         </div>
 
         {render_inline_banners(state)}
-        {render_composer(state)}
+        {render_composer_or_archive(state, archived.get())}
     }
+}
+
+/// An archived project is read only: its notice in place of the composer.
+fn render_composer_or_archive(state: WorkspaceState, archived: Option<String>) -> View {
+    let Some(project) = archived else {
+        return render_composer(state);
+    };
+    let text = format!(
+        "{} is archived. You can read this thread but not reply.",
+        name_of(state, &project)
+    );
+    view! { <p class="ember-archive-notice" role="status">{text}</p> }
 }
 
 fn render_message_stream(state: WorkspaceState) -> View {
@@ -809,6 +924,7 @@ fn render_composer(state: WorkspaceState) -> View {
                     on:blur=move |_| close_mentions(state)
                 >{text}</textarea>
             </div>
+            {reactive_slot("div", "ember-strangers", move || render_strangers(state))}
 
             <div class="ember-composer-controls">
                 <input
@@ -833,7 +949,7 @@ fn render_composer(state: WorkspaceState) -> View {
 }
 
 fn render_agent_mention_chips(state: WorkspaceState) -> View {
-    let agents = mention_matches(&state.agents.0.get(), "");
+    let agents = mention_matches(&agents_here(state), "");
     if agents.is_empty() {
         return View::Empty;
     }
@@ -868,6 +984,25 @@ fn render_agent_mention_chips(state: WorkspaceState) -> View {
     }
 }
 
+/// Says which typed agents will not be called.
+fn render_strangers(state: WorkspaceState) -> View {
+    let thread_id = state.selected_thread_id.0.get().unwrap_or_default();
+    let text = state
+        .composer_texts
+        .0
+        .get()
+        .remove(&thread_id)
+        .unwrap_or_default();
+    let lines: Vec<View> = strangers(state, &text)
+        .into_iter()
+        .map(|slug| {
+            let line = format!("@{slug} is in another project and will not see this.");
+            view! { <p class="ember-stranger" role="status">{line}</p> }
+        })
+        .collect();
+    View::Fragment(lines)
+}
+
 /// Puts `text` in the field with the caret at byte offset `caret`.
 fn replace_composer(state: WorkspaceState, text: String, caret: usize) {
     let utf16 = text[..caret].encode_utf16().count();
@@ -896,7 +1031,7 @@ fn open_mentions(state: WorkspaceState) -> Option<(MentionQuery, Vec<AgentProfil
     if state.mention_dismissed.0.get() == Some(query.start) {
         return None;
     }
-    let agents = mention_matches(&state.agents.0.get(), &query.query);
+    let agents = mention_matches(&agents_here(state), &query.query);
     (!agents.is_empty()).then_some((query, agents))
 }
 
@@ -1015,7 +1150,7 @@ pub(super) fn stage_files(state: WorkspaceState, picked: Vec<bridge::PickedFile>
         let item = Staged {
             key: file.key,
             thread_id: selected_untracked(state),
-            project_id: None,
+            project_id: weave::untrack(|| thread_project(state, &selected_untracked(state))),
             name: file.name,
             size_bytes: file.size_bytes,
             status: composer::initial_status(file.size_bytes),
@@ -1040,6 +1175,16 @@ fn set_status(state: WorkspaceState, key: u64, status: UploadStatus) {
 }
 
 fn upload(state: WorkspaceState, key: u64, name: String) {
+    // Of the draft's thread, whatever is chosen in the switcher by now.
+    let project = state
+        .staged
+        .0
+        .with_untracked(|list| {
+            list.iter()
+                .find(|s| s.key == key)
+                .and_then(|s| s.project_id.clone())
+        })
+        .unwrap_or_default();
     set_status(state, key, UploadStatus::Uploading(0));
     bridge::spawn_local(async move {
         let header = composer::filename_header(&name);
@@ -1052,7 +1197,7 @@ fn upload(state: WorkspaceState, key: u64, name: String) {
                 set_status(state, key, UploadStatus::Uploading(step));
             }
         };
-        let status = match bridge::upload_file(key, &header, progress).await {
+        let status = match bridge::upload_file(key, &header, &project, progress).await {
             Ok(meta) => UploadStatus::Done(AttachmentRef {
                 artifact_id: meta.id,
                 filename: meta.filename,
@@ -1152,7 +1297,7 @@ fn render_dispatch_options(state: WorkspaceState) -> View {
     if !state.dispatch_as_task.0.get() {
         return View::Empty;
     }
-    let agents = mention_matches(&state.agents.0.get(), "");
+    let agents = mention_matches(&agents_here(state), "");
     let labels: Vec<(String, String)> = agents
         .iter()
         .filter(|a| a.status == AgentStatus::Active)
@@ -1182,10 +1327,32 @@ fn render_dispatch_options(state: WorkspaceState) -> View {
                 }
             })),
     );
-    View::Fragment(vec![
-        select(assignee).unwrap_or(View::Empty),
-        max_steps.unwrap_or(View::Empty),
-    ])
+    let assignee = if multi(state) && labels.is_empty() {
+        no_agents(state)
+    } else {
+        select(assignee).unwrap_or(View::Empty)
+    };
+    View::Fragment(vec![assignee, max_steps.unwrap_or(View::Empty)])
+}
+
+/// Assign to, in a project without agents.
+fn no_agents(state: WorkspaceState) -> View {
+    let project = state
+        .selected_thread_id
+        .0
+        .get()
+        .and_then(|id| thread_project(state, &id))
+        .map_or_else(|| "this project".to_owned(), |id| name_of(state, &id));
+    let text = format!("Register an agent for {project} to dispatch tasks here.");
+    view! {
+        <div class="ember-no-agents">
+            <select id="ember-assignee" aria-label="Assign to" disabled=true>
+                <option>"No agents in this project"</option>
+            </select>
+            <p>{text}</p>
+            {register_button(state, "ember-assign-register")}
+        </div>
+    }
 }
 
 fn render_send_row(state: WorkspaceState, thread_id: String) -> View {

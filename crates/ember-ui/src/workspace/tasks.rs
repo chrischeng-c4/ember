@@ -4,11 +4,14 @@
 use ember_domain::{AgentStatus, ApprovalRequest};
 
 use chrono::{DateTime, Utc};
-use ember_domain::{AgentProfile, DecideApprovalRequest, Task, TaskStatus};
+use ember_domain::{
+    AgentProfile, CANCEL_REASON_PROJECT_ARCHIVED, DecideApprovalRequest, Task, TaskStatus,
+};
 use weave::{View, el, memo, view};
 use weave_surface::{TextFieldOptions, WeaveHandler, text_field};
 
 use super::icons::{self, outline};
+use super::projects::{empty_text, name_of, name_tag, project_tag, resolve_link, shows};
 use super::shared::render_attachment_button;
 use super::state::{TaskAction, TaskFilter, WorkspaceState};
 use super::threads::{empty_state, load_failure, skeleton};
@@ -41,6 +44,7 @@ pub(super) fn apply_tasks(
     }
     state.tasks_applied.1.set(seq);
     let failed = reply.is_err();
+    let loaded = !failed;
     // The skeleton or the failure message coming or going moves the cards too.
     let mut moved =
         !state.tasks_loaded.0.get_untracked() || state.tasks_failed.0.get_untracked() != failed;
@@ -68,6 +72,9 @@ pub(super) fn apply_tasks(
     }
     if !state.tasks_loaded.0.get_untracked() {
         state.tasks_loaded.1.set(true);
+    }
+    if loaded {
+        resolve_link(state);
     }
 }
 
@@ -103,6 +110,29 @@ fn retry_tasks(state: WorkspaceState) {
 }
 
 pub(super) fn render_tasks_tab(state: WorkspaceState) -> View {
+    // The slot of the screen draws it again when a linked task comes or goes.
+    match state.linked_task.0.get() {
+        Some(task) => render_archived_task(state, task),
+        None => render_task_list(state),
+    }
+}
+
+/// A task of an archived project, opened from a link: nothing can be changed.
+fn render_archived_task(state: WorkspaceState, task: Task) -> View {
+    let text = format!(
+        "{} is archived. You can read this task but not change it.",
+        name_of(state, &task.project_id)
+    );
+    view! {
+        <section class="ember-tasks">
+            <h2 id="ember-screen-title" tabindex="-1">"Tasks"</h2>
+            <p class="ember-archive-notice" role="status">{text}</p>
+            <div class="ember-task-grid">{task_card(state, task, true)}</div>
+        </section>
+    }
+}
+
+fn render_task_list(state: WorkspaceState) -> View {
     // Only a change to the waiting tasks draws their cards again, so progress
     // elsewhere does not disturb a comment that is being typed.
     let waiting = memo(move || visible(state, true));
@@ -158,11 +188,9 @@ fn render_task_filters(state: WorkspaceState) -> View {
         }
     };
     let waiting = move || {
-        state.tasks.0.with(|list| {
-            list.iter()
-                .filter(|t| t.status == TaskStatus::WaitingApproval)
-                .count()
-        })
+        let mut tasks = state.tasks.0.get();
+        tasks.retain(|t| t.status == TaskStatus::WaitingApproval && shows(state, &t.project_id));
+        tasks.len()
     };
     let count = view! {
         <span class="ember-chip-count" hidden=move || waiting() == 0>
@@ -187,12 +215,11 @@ fn visible(state: WorkspaceState, waiting: bool) -> Vec<Task> {
         return Vec::new();
     }
     let filter = state.task_filter.0.get();
-    let mut tasks: Vec<Task> = state.tasks.0.with(|list| {
-        list.iter()
-            .filter(|t| filter.matches(t))
-            .filter(|t| (t.status == TaskStatus::WaitingApproval) == waiting)
-            .cloned()
-            .collect()
+    let mut tasks = state.tasks.0.get();
+    tasks.retain(|t| {
+        filter.matches(t)
+            && (t.status == TaskStatus::WaitingApproval) == waiting
+            && shows(state, &t.project_id)
     });
     if waiting {
         // Oldest first: a new request goes to the bottom and moves no card.
@@ -219,12 +246,12 @@ fn render_task_status(state: WorkspaceState) -> View {
         });
     }
     let filter = state.task_filter.0.get();
-    if state
-        .tasks
-        .0
-        .with(|list| list.iter().any(|t| filter.matches(t)))
-    {
+    let mut tasks = state.tasks.0.get();
+    tasks.retain(|t| shows(state, &t.project_id));
+    if tasks.iter().any(|t| filter.matches(t)) {
         View::Empty
+    } else if let Some(text) = empty_text(state, "has no tasks yet.").filter(|_| tasks.is_empty()) {
+        empty_state(icons::TASKS, None, text)
     } else {
         empty_state(icons::TASKS, None, "No tasks match the selected filter.")
     }
@@ -391,6 +418,11 @@ fn render_approval_box(state: WorkspaceState, task: &Task) -> View {
 }
 
 fn render_task_card(state: WorkspaceState, task: Task) -> View {
+    task_card(state, task, false)
+}
+
+/// `read_only`: a task of an archived project.
+fn task_card(state: WorkspaceState, task: Task, read_only: bool) -> View {
     let waiting = task.status == TaskStatus::WaitingApproval;
     let card_class = if waiting {
         "ember-task ember-task-waiting"
@@ -413,8 +445,33 @@ fn render_task_card(state: WorkspaceState, task: Task) -> View {
     };
     let title_id = format!("task-title-{}", task.id);
     let full_id = task.id.clone();
-    let approval = render_approval_box(state, &task);
-    let cancel = if task.status.is_terminal() {
+    let approval = if read_only {
+        View::Empty
+    } else {
+        render_approval_box(state, &task)
+    };
+    // Before the approve button, on every width.
+    let tag = |state| {
+        if read_only {
+            name_tag(state, &task.project_id)
+        } else {
+            project_tag(state, &task.project_id)
+        }
+    };
+    let (head_tag, meta_tag) = if waiting {
+        (tag(state), View::Empty)
+    } else {
+        (View::Empty, tag(state))
+    };
+    let archived = (task.cancel_reason.as_deref() == Some(CANCEL_REASON_PROJECT_ARCHIVED)).then(|| {
+        let text = if task.cancelled_while_running {
+            "Cancelled because the project was archived. It was running, so the work may have continued."
+        } else {
+            "Cancelled because the project was archived."
+        };
+        view! { <p class="ember-task-desc">{text}</p> }
+    });
+    let cancel = if read_only || task.status.is_terminal() {
         View::Empty
     } else {
         action_button(
@@ -470,6 +527,8 @@ fn render_task_card(state: WorkspaceState, task: Task) -> View {
                     <span class=status_class>{status_label}</span>
                 </div>
                 {description}
+                {archived}
+                {head_tag}
             </div>
             {approval}
             <div class="ember-task-rest">
@@ -477,6 +536,7 @@ fn render_task_card(state: WorkspaceState, task: Task) -> View {
                 {error}
                 {attachments}
                 <div class="ember-task-meta">
+                    {meta_tag}
                     <span>{step_text}</span>
                     <span>{lease_text}{lease_end}</span>
                 </div>

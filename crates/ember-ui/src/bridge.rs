@@ -826,22 +826,67 @@ pub fn on_resize(changed: impl Fn() + 'static) {
     let _ = changed;
 }
 
+/// Closes the popover with this id.
+pub fn hide_popover(id: &str) {
+    #[cfg(target_arch = "wasm32")]
+    if is_popover_open(id)
+        && let Some(el) = element(id)
+    {
+        let _ = el.hide_popover();
+    }
+    #[cfg(not(target_arch = "wasm32"))]
+    let _ = id;
+}
+
+/// Whether the popover with this id is open.
+pub fn is_popover_open(id: &str) -> bool {
+    #[cfg(target_arch = "wasm32")]
+    {
+        element(id).is_some_and(|el| el.matches(":popover-open").unwrap_or(false))
+    }
+    #[cfg(not(target_arch = "wasm32"))]
+    {
+        let _ = id;
+        false
+    }
+}
+
 /// What the browser remembers for this page (`localStorage`).
 pub fn storage_get(key: &str) -> Option<String> {
     #[cfg(test)]
     return test_dom::stored(key);
     #[cfg(not(test))]
     {
-        let _ = key;
-        None
+        #[cfg(target_arch = "wasm32")]
+        {
+            local_storage()?.get_item(key).ok().flatten()
+        }
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            let _ = key;
+            None
+        }
     }
+}
+
+#[cfg(all(target_arch = "wasm32", not(test)))]
+fn local_storage() -> Option<web_sys::Storage> {
+    web_sys::window()?.local_storage().ok().flatten()
 }
 
 /// Remembers `value`, or forgets the key with `None`.
 pub fn storage_set(key: &str, value: Option<&str>) {
     #[cfg(test)]
     test_dom::store(key, value);
-    #[cfg(not(test))]
+    #[cfg(all(target_arch = "wasm32", not(test)))]
+    if let Some(storage) = local_storage() {
+        // A full or blocked storage only forgets the choice.
+        let _ = match value {
+            Some(value) => storage.set_item(key, value),
+            None => storage.remove_item(key),
+        };
+    }
+    #[cfg(all(not(target_arch = "wasm32"), not(test)))]
     let _ = (key, value);
 }
 
@@ -1131,15 +1176,16 @@ pub fn take_files(input_id: &str, first_key: u64) -> Vec<PickedFile> {
 pub async fn upload_file(
     key: u64,
     filename_header: &str,
+    project_id: &str,
     on_progress: impl FnMut(u8) + 'static,
 ) -> Result<ArtifactMeta, ApiError> {
     #[cfg(target_arch = "wasm32")]
     {
-        js::upload(key, filename_header, on_progress).await
+        js::upload(key, filename_header, project_id, on_progress).await
     }
     #[cfg(not(target_arch = "wasm32"))]
     {
-        let _ = (key, filename_header, on_progress);
+        let _ = (key, filename_header, project_id, on_progress);
         Err(ApiError {
             status: 0,
             code: "NOT_IN_BROWSER".to_owned(),
@@ -1638,6 +1684,7 @@ mod js {
     pub(super) async fn upload(
         key: u64,
         filename_header: &str,
+        project_id: &str,
         mut on_progress: impl FnMut(u8) + 'static,
     ) -> Result<super::ArtifactMeta, ApiError> {
         let file = super::FILES
@@ -1654,6 +1701,7 @@ mod js {
                 &file,
                 &JsValue::from_str(filename_header),
                 progress.as_ref(),
+                &JsValue::from_str(project_id),
             ],
         )?;
         let abort = get_fn(&upload, "abort");

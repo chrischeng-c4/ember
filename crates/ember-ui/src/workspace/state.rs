@@ -9,6 +9,7 @@ use ember_domain::{
 use weave::{ReadSignal, WriteSignal, signal};
 
 use super::composer::Staged;
+use super::projects::Link;
 use crate::bridge::{self, AuthUser};
 
 /// What the access check said about the signed-in account.
@@ -174,6 +175,15 @@ pub(super) struct WorkspaceState {
     pub(super) new_agent_project: SignalPair<String>,
     pub(super) new_mem_project: SignalPair<String>,
     pub(super) thread_project_error: SignalPair<Option<String>>,
+    /// What the address asked to open and is not open yet.
+    pub(super) pending_link: SignalPair<Option<Link>>,
+    /// The `?project=` next to a thread or task link.
+    pub(super) link_project: SignalPair<Option<String>>,
+    /// The server has been asked about the linked item.
+    pub(super) link_asked: SignalPair<bool>,
+    /// A thread or task of an archived project, opened from a link.
+    pub(super) linked_thread: SignalPair<Option<Thread>>,
+    pub(super) linked_task: SignalPair<Option<Task>>,
 
     // Threads & messages.
     pub(super) threads: SignalPair<Vec<Thread>>,
@@ -304,6 +314,11 @@ impl WorkspaceState {
             new_agent_project: signal(String::new()),
             new_mem_project: signal(String::new()),
             thread_project_error: signal(None),
+            pending_link: signal(None),
+            link_project: signal(None),
+            link_asked: signal(false),
+            linked_thread: signal(None),
+            linked_task: signal(None),
 
             threads: signal(Vec::new()),
             selected_thread_id: signal(None),
@@ -394,6 +409,10 @@ impl WorkspaceState {
         }
         if old != tab {
             self.release_banner();
+        }
+        // The Tasks screen goes back to all tasks.
+        if self.linked_task.0.with_untracked(Option::is_some) {
+            self.linked_task.1.set(None);
         }
         self.active_tab.1.set(tab);
     }

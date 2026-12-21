@@ -10,6 +10,9 @@ use weave_surface::{
 use super::agents::load_agents;
 use super::confirm::{open_confirm, render_confirm};
 use super::icons::{self, outline};
+use super::projects::{
+    empty_text, project_field, project_for_new, project_tag, shows, tagged, thread_project,
+};
 use super::shared::{
     failure_message, form_alert, form_dialog, new_button, parse_csv_list, screen_header,
 };
@@ -112,6 +115,7 @@ fn clear_memory_form(state: WorkspaceState) {
     state.new_mem_title.1.set(String::new());
     state.new_mem_summary.1.set(String::new());
     state.new_mem_tags.1.set(String::new());
+    state.new_mem_project.1.set(String::new());
     state.new_mem_nonce.1.update(|n| *n += 1);
 }
 
@@ -324,6 +328,12 @@ fn render_memory_form(state: WorkspaceState) -> View {
     view! {
         <h3 class="ember-form-title">"Add Shared Memory"</h3>
         {View::from(line_fields)}
+        {project_field(
+            state,
+            "ember-memory-project",
+            state.new_mem_project,
+            errors.project.as_deref(),
+        )}
         {summary}
         {form_alert(errors.form)}
         <div class="ember-form-actions">{submit}</div>
@@ -337,31 +347,44 @@ pub(super) fn begin_save(state: WorkspaceState) -> Option<(PutMemoryRequest, u64
     }
     let title = state.new_mem_title.0.get_untracked().trim().to_owned();
     let summary = state.new_mem_summary.0.get_untracked().trim().to_owned();
-    if title.is_empty() || summary.is_empty() {
+    let project = project_for_new(state, &state.new_mem_project.0.get_untracked());
+    if title.is_empty() || summary.is_empty() || project.is_err() {
         state.memory_errors.1.set(MemoryErrors {
-            project: None,
             title: title.is_empty().then(|| "Title is required.".into()),
             summary: summary.is_empty().then(|| "Summary is required.".into()),
+            project: project
+                .is_err()
+                .then(|| "Choose a project for this memory.".into()),
             form: None,
         });
         bridge::focus(if title.is_empty() {
             TITLE_ID
-        } else {
+        } else if summary.is_empty() {
             SUMMARY_ID
+        } else {
+            "ember-memory-project"
         });
         return None;
     }
+    let project_id = project.unwrap_or_default();
+    // A thread of another project is not a source of this memory.
+    let source_thread_id = state.selected_thread_id.0.get_untracked().filter(|thread| {
+        project_id.as_ref().is_none_or(|project| {
+            weave::untrack(|| thread_project(state, thread))
+                .is_none_or(|of| ember_domain::same_project(&of, project))
+        })
+    });
     state.clear_error();
     state.memory_errors.1.set(MemoryErrors::default());
     state.memory_saving.1.set(true);
     let request = PutMemoryRequest {
-        project_id: None,
+        project_id,
         id: None,
         scope: MemoryScope::Shared,
         title,
         summary,
         tags: parse_csv_list(&state.new_mem_tags.0.get_untracked()),
-        source_thread_id: state.selected_thread_id.0.get_untracked(),
+        source_thread_id,
         embedding: None,
     };
     Some((request, state.session.0.get_untracked()))
@@ -419,10 +442,19 @@ fn render_memory_status(state: WorkspaceState) -> View {
             move || retry_memories(state),
         );
     }
-    if state.memories.0.with(Vec::is_empty) {
-        empty_state(icons::MEMORIES, None, "No memories found.")
-    } else {
-        View::Empty
+    let any = state
+        .memories
+        .0
+        .get()
+        .iter()
+        .any(|m| shows(state, &m.project_id));
+    if any {
+        return View::Empty;
+    }
+    let searching = !state.memory_searched.0.get().trim().is_empty();
+    match empty_text(state, "has no memories yet.").filter(|_| !searching) {
+        Some(text) => empty_state(icons::MEMORIES, None, text),
+        None => empty_state(icons::MEMORIES, None, "No memories found."),
     }
 }
 
@@ -437,6 +469,7 @@ fn render_memory_cards(state: WorkspaceState) -> View {
             .0
             .get()
             .into_iter()
+            .filter(|memory| shows(state, &memory.project_id))
             .map(|memory| render_memory_card(state, memory))
             .collect(),
     )
@@ -492,9 +525,14 @@ fn render_memory_card(state: WorkspaceState, memory: MemoryEntry) -> View {
         View::Empty
     };
     let scope = match memory.scope {
-        MemoryScope::Shared => view! {
-            <span class="ember-tag ember-tag-scope">"Shared"</span>
-        },
+        MemoryScope::Shared => {
+            let text = if tagged(state) {
+                "Shared in project"
+            } else {
+                "Shared"
+            };
+            view! { <span class="ember-tag ember-tag-scope">{text}</span> }
+        }
         // The agents may arrive after the memories.
         MemoryScope::Agent(agent_id) => {
             let name = move || {
@@ -506,6 +544,7 @@ fn render_memory_card(state: WorkspaceState, memory: MemoryEntry) -> View {
             view! { <span class="ember-tag ember-tag-scope">{name}</span> }
         }
     };
+    let project = project_tag(state, &memory.project_id);
     let tags: Vec<View> = memory
         .tags
         .iter()
@@ -519,7 +558,7 @@ fn render_memory_card(state: WorkspaceState, memory: MemoryEntry) -> View {
                 {scope}
             </div>
             <p class="ember-item-text">{memory.summary}</p>
-            <div class="ember-tags">{author}{tags}</div>
+            <div class="ember-tags">{project}{author}{tags}</div>
             <div class="ember-item-foot">
                 <span class="ember-timestamp">{time_view(memory.updated_at)}</span>
                 {View::from(delete)}
