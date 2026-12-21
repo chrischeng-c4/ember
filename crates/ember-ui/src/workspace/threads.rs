@@ -37,7 +37,7 @@ pub(super) fn load_threads(state: WorkspaceState) {
     });
 }
 
-fn apply_threads(
+pub(super) fn apply_threads(
     state: WorkspaceState,
     session: u64,
     reply: Result<Vec<Thread>, bridge::ApiError>,
@@ -79,7 +79,7 @@ pub(super) fn load_messages(state: WorkspaceState, thread_id: String) {
     });
 }
 
-fn apply_messages(
+pub(super) fn apply_messages(
     state: WorkspaceState,
     session: u64,
     thread_id: String,
@@ -122,7 +122,7 @@ fn mark_thread_read(state: WorkspaceState, thread_id: String) {
     });
 }
 
-fn select_thread(state: WorkspaceState, thread_id: String) {
+pub(super) fn select_thread(state: WorkspaceState, thread_id: String) {
     if state.selected_thread_id.0.get_untracked().as_ref() != Some(&thread_id) {
         // Where the caret was and what to dispatch belong to the thread being left.
         state.composer_caret.1.set(0);
@@ -152,7 +152,7 @@ fn draft_text(state: WorkspaceState, thread_id: &str) -> String {
         .unwrap_or_default()
 }
 
-fn set_draft_text(state: WorkspaceState, thread_id: &str, text: String) {
+pub(super) fn set_draft_text(state: WorkspaceState, thread_id: &str, text: String) {
     state.composer_texts.1.update(|texts| {
         if text.is_empty() {
             texts.remove(thread_id);
@@ -297,7 +297,20 @@ pub(super) fn render_threads_tab(state: WorkspaceState) -> View {
     }
 }
 
-fn create_thread(state: WorkspaceState) {
+/// The request for a new thread. `None` if nothing is to be sent.
+pub(super) fn new_thread_request(
+    _state: WorkspaceState,
+    title: String,
+) -> Option<CreateThreadRequest> {
+    Some(CreateThreadRequest {
+        project_id: None,
+        title,
+        participants: Vec::new(),
+        active_agent_id: None,
+    })
+}
+
+pub(super) fn create_thread(state: WorkspaceState) {
     let title = state.new_thread_title.0.get_untracked().trim().to_owned();
     if title.is_empty() {
         state.set_error("Thread title cannot be empty.");
@@ -305,19 +318,20 @@ fn create_thread(state: WorkspaceState) {
     }
     state.clear_error();
     let session = state.session.0.get_untracked();
+    let Some(req) = new_thread_request(state, title) else {
+        return;
+    };
     bridge::spawn_local(async move {
-        let req = CreateThreadRequest {
-            project_id: None,
-            title,
-            participants: Vec::new(),
-            active_agent_id: None,
-        };
         let reply = bridge::api_post::<_, Thread>("/api/v1/threads", &req).await;
         apply_new_thread(state, session, reply);
     });
 }
 
-fn apply_new_thread(state: WorkspaceState, session: u64, reply: Result<Thread, bridge::ApiError>) {
+pub(super) fn apply_new_thread(
+    state: WorkspaceState,
+    session: u64,
+    reply: Result<Thread, bridge::ApiError>,
+) {
     if session != state.session.0.get_untracked() {
         return;
     }
@@ -990,11 +1004,18 @@ fn on_composer_key(state: WorkspaceState, ev: &weave::Event) {
 fn stage_picked_files(state: WorkspaceState) {
     let first = state.next_staged_key.0.get_untracked();
     let picked = bridge::take_files(FILE_INPUT_ID, first);
+    stage_files(state, picked);
+}
+
+/// Adds picked files to the draft of the open thread and uploads them.
+pub(super) fn stage_files(state: WorkspaceState, picked: Vec<bridge::PickedFile>) {
+    let first = state.next_staged_key.0.get_untracked();
     state.next_staged_key.1.set(first + picked.len() as u64);
     for file in picked {
         let item = Staged {
             key: file.key,
             thread_id: selected_untracked(state),
+            project_id: None,
             name: file.name,
             size_bytes: file.size_bytes,
             status: composer::initial_status(file.size_bytes),
@@ -1385,6 +1406,7 @@ mod tests {
         Staged {
             key,
             thread_id: "t1".into(),
+            project_id: None,
             name: name.into(),
             size_bytes: 2048,
             status,

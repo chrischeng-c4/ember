@@ -33,13 +33,17 @@ pub(super) fn load_agents(state: WorkspaceState) {
     });
 }
 
-fn begin_agents_load(state: WorkspaceState) -> u64 {
+pub(super) fn begin_agents_load(state: WorkspaceState) -> u64 {
     let seq = state.agents_requested.0.get_untracked() + 1;
     state.agents_requested.1.set(seq);
     seq
 }
 
-fn apply_agents(state: WorkspaceState, seq: u64, reply: Result<Vec<AgentProfile>, ApiError>) {
+pub(super) fn apply_agents(
+    state: WorkspaceState,
+    seq: u64,
+    reply: Result<Vec<AgentProfile>, ApiError>,
+) {
     // A slow reply must not undo a newer one.
     if seq <= state.agents_applied.0.get_untracked() {
         return;
@@ -344,13 +348,14 @@ fn render_agent_form(state: WorkspaceState) -> View {
 }
 
 /// Checks the form and marks it as being sent. `None` if nothing is to be sent.
-fn begin_create(state: WorkspaceState) -> Option<(CreateAgentRequest, Ticket)> {
+pub(super) fn begin_create(state: WorkspaceState) -> Option<(CreateAgentRequest, Ticket)> {
     if state.agent_creating.0.get_untracked() {
         return None;
     }
     let name = state.new_agent_name.0.get_untracked().trim().to_owned();
     if name.is_empty() {
         state.agent_errors.1.set(AgentErrors {
+            project: None,
             name: Some("Agent name is required.".into()),
             form: None,
         });
@@ -383,7 +388,7 @@ fn create_agent(state: WorkspaceState) {
     });
 }
 
-fn apply_created(
+pub(super) fn apply_created(
     state: WorkspaceState,
     ticket: Ticket,
     reply: Result<CreateAgentResponse, ApiError>,
@@ -409,11 +414,13 @@ fn apply_created(
                 state.set_error(failure_message("Create agent", &err));
             } else if err.status == 400 && err.message.contains("name") {
                 state.agent_errors.1.set(AgentErrors {
+                    project: None,
                     name: Some(err.message),
                     form: None,
                 });
             } else {
                 state.agent_errors.1.set(AgentErrors {
+                    project: None,
                     name: None,
                     form: Some(failure_message("Create agent", &err)),
                 });

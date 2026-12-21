@@ -826,6 +826,25 @@ pub fn on_resize(changed: impl Fn() + 'static) {
     let _ = changed;
 }
 
+/// What the browser remembers for this page (`localStorage`).
+pub fn storage_get(key: &str) -> Option<String> {
+    #[cfg(test)]
+    return test_dom::stored(key);
+    #[cfg(not(test))]
+    {
+        let _ = key;
+        None
+    }
+}
+
+/// Remembers `value`, or forgets the key with `None`.
+pub fn storage_set(key: &str, value: Option<&str>) {
+    #[cfg(test)]
+    test_dom::store(key, value);
+    #[cfg(not(test))]
+    let _ = (key, value);
+}
+
 /// The focus and pointer of native tests.
 #[cfg(test)]
 pub mod test_dom {
@@ -835,6 +854,19 @@ pub mod test_dom {
         static FOCUSED: RefCell<Option<String>> = const { RefCell::new(None) };
         static HOVERED: RefCell<Option<String>> = const { RefCell::new(None) };
         static HIDDEN: RefCell<Option<String>> = const { RefCell::new(None) };
+        static STORED: RefCell<std::collections::BTreeMap<String, String>> =
+            const { RefCell::new(std::collections::BTreeMap::new()) };
+    }
+
+    pub fn stored(key: &str) -> Option<String> {
+        STORED.with_borrow(|s| s.get(key).cloned())
+    }
+
+    pub fn store(key: &str, value: Option<&str>) {
+        STORED.with_borrow_mut(|s| match value {
+            Some(value) => drop(s.insert(key.to_owned(), value.to_owned())),
+            None => drop(s.remove(key)),
+        });
     }
 
     /// Says that the element with this id is not displayed.

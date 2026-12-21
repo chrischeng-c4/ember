@@ -24,13 +24,17 @@ pub(super) fn load_tasks(state: WorkspaceState) {
     });
 }
 
-fn begin_load(state: WorkspaceState) -> u64 {
+pub(super) fn begin_load(state: WorkspaceState) -> u64 {
     let seq = state.tasks_requested.0.get_untracked() + 1;
     state.tasks_requested.1.set(seq);
     seq
 }
 
-fn apply_tasks(state: WorkspaceState, seq: u64, reply: Result<Vec<Task>, bridge::ApiError>) {
+pub(super) fn apply_tasks(
+    state: WorkspaceState,
+    seq: u64,
+    reply: Result<Vec<Task>, bridge::ApiError>,
+) {
     // A slow reply must not undo a newer one.
     if seq <= state.tasks_applied.0.get_untracked() {
         return;

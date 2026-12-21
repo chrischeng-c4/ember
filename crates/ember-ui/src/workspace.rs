@@ -9,6 +9,9 @@ mod composer;
 mod confirm;
 mod icons;
 mod memories;
+mod projects;
+#[cfg(test)]
+mod projects_tests;
 mod shared;
 mod shell;
 mod state;

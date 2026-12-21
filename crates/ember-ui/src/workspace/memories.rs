@@ -35,13 +35,17 @@ pub(super) fn load_memories(state: WorkspaceState) {
     });
 }
 
-fn begin_memories_load(state: WorkspaceState) -> u64 {
+pub(super) fn begin_memories_load(state: WorkspaceState) -> u64 {
     let seq = state.memories_requested.0.get_untracked() + 1;
     state.memories_requested.1.set(seq);
     seq
 }
 
-fn apply_memories(state: WorkspaceState, seq: u64, reply: Result<Vec<MemoryEntry>, ApiError>) {
+pub(super) fn apply_memories(
+    state: WorkspaceState,
+    seq: u64,
+    reply: Result<Vec<MemoryEntry>, ApiError>,
+) {
     // A slow reply must not undo a newer one.
     if seq <= state.memories_applied.0.get_untracked() {
         return;
@@ -327,7 +331,7 @@ fn render_memory_form(state: WorkspaceState) -> View {
 }
 
 /// Checks the form and marks it as being sent. `None` if nothing is to be sent.
-fn begin_save(state: WorkspaceState) -> Option<(PutMemoryRequest, u64)> {
+pub(super) fn begin_save(state: WorkspaceState) -> Option<(PutMemoryRequest, u64)> {
     if state.memory_saving.0.get_untracked() {
         return None;
     }
@@ -335,6 +339,7 @@ fn begin_save(state: WorkspaceState) -> Option<(PutMemoryRequest, u64)> {
     let summary = state.new_mem_summary.0.get_untracked().trim().to_owned();
     if title.is_empty() || summary.is_empty() {
         state.memory_errors.1.set(MemoryErrors {
+            project: None,
             title: title.is_empty().then(|| "Title is required.".into()),
             summary: summary.is_empty().then(|| "Summary is required.".into()),
             form: None,
