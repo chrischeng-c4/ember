@@ -116,6 +116,10 @@ impl Records {
         self.machines.get_mut(id)
     }
 
+    pub(super) fn forget(&mut self, machine_id: &str) {
+        self.machines.remove(machine_id);
+    }
+
     pub(super) fn alter(&mut self, machine_id: &str, revoked: bool, places_used: u32) {
         if let Some(machine) = self.machines.get_mut(machine_id) {
             machine.revoked_at = revoked.then(Utc::now);

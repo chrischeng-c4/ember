@@ -6,11 +6,11 @@
 use std::sync::Arc;
 
 use chrono::{DateTime, Duration, TimeZone, Utc};
-use ember_domain::enrollment::{Allowlist, AuditAction, NewMachineRequest, Verdict};
+use ember_domain::enrollment::{Actor, Allowlist, AuditAction, NewMachineRequest, Verdict};
 use ember_domain::{
-    AgentScope, AskApprovalRequest, CheckpointTaskRequest, DecideApprovalRequest, DomainError,
-    FailTaskRequest, HandMadeAgents, NewProject, RegisterRequest, Registered, Task, WorkRules,
-    hash_api_key,
+    AgentProfile, AgentScope, AgentSecret, AskApprovalRequest, CheckpointTaskRequest,
+    DecideApprovalRequest, DomainError, FailTaskRequest, HandMadeAgents, NewProject,
+    RegisterRequest, Registered, Task, WorkRules, hash_api_key,
 };
 use uuid::Uuid;
 
@@ -539,6 +539,153 @@ pub(crate) async fn registrations_at_once_keep_the_limit(
     assert_eq!(places(one.as_ref(), &machine.0).await, 3);
 }
 
+/// A hand-made agent and the hash of its key.
+pub(crate) async fn hand_made(repo: &dyn Repository, slug: &str) -> (AgentProfile, String) {
+    let id = Uuid::new_v4().to_string();
+    let hash = hash_api_key(&Uuid::new_v4().to_string());
+    let profile: AgentProfile = serde_json::from_value(serde_json::json!({
+        "id": id, "project_id": ATLAS, "name": slug, "slug": slug, "status": "active",
+        "key_prefix": "emb_0123abcd", "created_by": "alex", "created_at": start(),
+        "updated_at": start(),
+    }))
+    .expect("profile");
+    let secret = AgentSecret {
+        agent_id: id,
+        key_hash: hash.clone(),
+        key_prefix: "emb_0123abcd".into(),
+        created_at: start(),
+        revoked_at: None,
+    };
+    let made = repo.create_agent(profile, secret).await.expect("create");
+    (made, hash)
+}
+
+/// Section 8.3 in the claim and in the request for an approval, the reserved
+/// slug and the keys of others.
+pub(crate) async fn the_store_refuses_what_an_agent_may_not_have(repo: &dyn Repository) {
+    seed(repo).await;
+    let machine = connected(repo, &[ATLAS]).await;
+    let request = registration(ATLAS);
+    let made = register_on(repo, &machine, &request)
+        .await
+        .expect("register");
+    let scope = AgentScope {
+        id: &made.agent.id,
+        project_id: ATLAS,
+    };
+    let mut open = task_for(scope.id, "alex");
+    open.assigned_agent_id = None;
+    open.started_by_uid = None;
+    let open = repo.create_task(open).await.expect("unassigned");
+    let claim = repo.claim_task(&open.id, scope, 60, start()).await;
+    assert_eq!(code_of(claim), "TASK_NOT_CLAIMABLE");
+
+    let task = repo
+        .create_task(task_for(scope.id, "alex"))
+        .await
+        .expect("assign");
+    repo.claim_task(&task.id, scope, 60, start())
+        .await
+        .expect("claim");
+    let without_alex = repo.with_rules(WorkRules {
+        hand_made: HandMadeAgents::On,
+        allowed: Allowlist {
+            uids: vec!["bea".into()],
+            everybody: false,
+        },
+    });
+    let ask = AskApprovalRequest {
+        summary: "s".into(),
+        action_type: "a".into(),
+        payload: None,
+    };
+    let refused = without_alex
+        .request_task_approval(&task.id, scope, ask, start())
+        .await;
+    assert_eq!(code_of(refused), "CLAIM_NOT_PERMITTED");
+
+    // A person cannot make an agent with the slug of a registered one.
+    let slug = made.agent.slug.clone();
+    let taken = serde_json::from_value::<AgentProfile>(serde_json::json!({
+        "id": Uuid::new_v4().to_string(), "project_id": ATLAS, "name": "x", "slug": slug,
+        "status": "active", "key_prefix": "emb_0123abcd", "created_at": start(),
+        "updated_at": start(),
+    }))
+    .expect("profile");
+    let secret = AgentSecret {
+        agent_id: taken.id.clone(),
+        key_hash: hash_api_key("another"),
+        key_prefix: "emb_0123abcd".into(),
+        created_at: start(),
+        revoked_at: None,
+    };
+    assert!(repo.create_agent(taken, secret).await.is_err());
+
+    let (_, hash) = hand_made(repo, "reviewer").await;
+    let mut theirs = registration(ATLAS);
+    theirs.key_hash = hash;
+    let refused = register_on(repo, &machine, &theirs).await;
+    assert_eq!(code_of(refused), "KEY_IN_USE");
+}
+
+/// The counts of section 5.1 are stored: 100 new agents a day, and no more.
+pub(crate) async fn the_counts_of_a_day_are_stored(repo: &dyn Repository) {
+    seed(repo).await;
+    let machine = connected(repo, &[ATLAS]).await;
+    let mut request = registration(ATLAS);
+    let made = register_on(repo, &machine, &request)
+        .await
+        .expect("register");
+    request.key_hash = hash_api_key("second");
+    request.replace_key_version = Some(1);
+    register_on(repo, &machine, &request)
+        .await
+        .expect("replace");
+    let stored = repo.machine(&machine.0).await.expect("read").expect("it");
+    let today = stored.today.expect("counts");
+    assert_eq!((today.new_agents, today.key_replacements), (1, 1));
+    repo.revoke_agent_as(&made.agent.id, "alex", start())
+        .await
+        .expect("revoke");
+    for _ in 1..100 {
+        let made = register_on(repo, &machine, &registration(ATLAS))
+            .await
+            .expect("register");
+        repo.revoke_agent_as(&made.agent.id, "alex", start())
+            .await
+            .expect("revoke");
+    }
+    let refused = register_on(repo, &machine, &registration(ATLAS)).await;
+    assert_eq!(code_of(refused), "REGISTRATION_LIMIT");
+}
+
+/// Section 14.5: a key that the owner replaced has its event.
+pub(crate) async fn a_replacement_by_the_owner_is_in_the_log(repo: &dyn Repository) {
+    seed(repo).await;
+    let machine = connected(repo, &[ATLAS]).await;
+    let made = register_on(repo, &machine, &registration(ATLAS))
+        .await
+        .expect("register");
+    let secret = AgentSecret {
+        agent_id: made.agent.id.clone(),
+        key_hash: hash_api_key("by the owner"),
+        key_prefix: "emb_0123abcd".into(),
+        created_at: start(),
+        revoked_at: None,
+    };
+    repo.rotate_agent_key_as(&made.agent.id, "alex", secret)
+        .await
+        .expect("replace");
+    let events = repo.machine_events(&machine.0).await.expect("events");
+    let replaced: Vec<_> = events
+        .iter()
+        .filter(|event| event.action == AuditAction::AgentKeyReplaced)
+        .collect();
+    assert_eq!(replaced.len(), 1);
+    assert_eq!(replaced[0].actor, Actor::User("alex".into()));
+    assert_eq!(replaced[0].agent_id.as_deref(), Some(&*made.agent.id));
+}
+
 #[cfg(test)]
 mod memory {
     use super::*;
@@ -561,8 +708,25 @@ mod memory {
         an_archived_project_is_not_added,
         an_old_code_does_not_find_a_later_request,
         a_registered_agent_is_stored_and_revoked,
-        a_registered_agent_works_only_for_its_owner
+        a_registered_agent_works_only_for_its_owner,
+        the_store_refuses_what_an_agent_may_not_have,
+        the_counts_of_a_day_are_stored,
+        a_replacement_by_the_owner_is_in_the_log
     );
+
+    /// A hash that only `agent_secrets` has, as before E1.
+    #[tokio::test]
+    async fn a_key_that_only_the_secrets_have_is_in_use() {
+        let repo = InMemoryRepository::new();
+        super::seed(&repo).await;
+        let machine = super::connected(&repo, &[super::ATLAS]).await;
+        let (_, hash) = super::hand_made(&repo, "reviewer").await;
+        repo.forget_agent_key(&hash).await;
+        let mut theirs = super::registration(super::ATLAS);
+        theirs.key_hash = hash;
+        let refused = super::register_on(&repo, &machine, &theirs).await;
+        assert_eq!(super::code_of(refused), "KEY_IN_USE");
+    }
 
     #[tokio::test]
     async fn registrations_at_once_keep_the_limit() {

@@ -125,6 +125,7 @@ pub struct InMemoryRepository {
 #[derive(Default)]
 struct Hooks {
     pauses: HashMap<&'static str, Gate>,
+    no_system_messages: bool,
     uncancellable: HashSet<String>,
     refuse_first: Option<Refusals>,
     cancel_takes: Option<std::time::Duration>,
@@ -257,6 +258,40 @@ impl InMemoryRepository {
         if let Some(task) = state.tasks.get_mut(task_id) {
             task.started_by_uid = None;
         }
+    }
+
+    /// For tests: a record that an older server wrote again, and so without
+    /// its machine id or its key version.
+    pub async fn damage_agent(&self, agent_id: &str, machine_id: bool) {
+        let mut state = self.state.write().await;
+        if let Some(agent) = state.agents.get_mut(agent_id) {
+            if machine_id {
+                agent.machine_id = None;
+            } else {
+                agent.key_version = None;
+            }
+        }
+    }
+
+    /// For tests: General before its document was written.
+    pub async fn forget_document_of_general(&self) {
+        let mut state = self.state.write().await;
+        state.projects.remove(ember_domain::DEFAULT_PROJECT_ID);
+    }
+
+    /// For tests: the record of a machine is gone.
+    pub async fn forget_machine(&self, id: &str) {
+        self.state.write().await.enrollment.forget(id);
+    }
+
+    /// For tests: a hash that only `agent_secrets` has, as before E1.
+    pub async fn forget_agent_key(&self, hash: &str) {
+        self.state.write().await.agent_keys.remove(hash);
+    }
+
+    /// For tests: the system messages after this cannot be stored.
+    pub async fn refuse_system_messages(&self) {
+        self.hooks.lock().await.no_system_messages = true;
     }
 
     async fn pause(&self, point: &'static str) {
@@ -656,6 +691,11 @@ impl Repository for InMemoryRepository {
         msg: Message,
         unread_uids: &[String],
     ) -> Result<Message, DomainError> {
+        if msg.role == ember_domain::MessageRole::System
+            && self.hooks.lock().await.no_system_messages
+        {
+            return Err(DomainError::Conflict("the message is not stored".into()));
+        }
         let mut state = self.state.write().await;
         // The preview is the one of the message that `list_messages` puts last.
         let key = (msg.created_at, &msg.id);

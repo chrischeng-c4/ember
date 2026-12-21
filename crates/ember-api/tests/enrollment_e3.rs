@@ -146,6 +146,33 @@ struct Hub {
 }
 
 impl World {
+    /// Takes the project out of the stored record of a file.
+    fn forget_file_project(&self, id: &str) {
+        let mut found = 0;
+        let mut folders = vec![self.data_dir.clone()];
+        while let Some(folder) = folders.pop() {
+            for entry in std::fs::read_dir(folder).unwrap() {
+                let path = entry.unwrap().path();
+                if path.is_dir() {
+                    folders.push(path);
+                    continue;
+                }
+                let Ok(text) = std::fs::read_to_string(&path) else {
+                    continue;
+                };
+                let Ok(mut record) = serde_json::from_str::<Value>(&text) else {
+                    continue;
+                };
+                if record["id"] == id && record.get("project_id").is_some() {
+                    record["project_id"] = json!("");
+                    std::fs::write(&path, record.to_string()).unwrap();
+                    found += 1;
+                }
+            }
+        }
+        assert_eq!(found, 1, "the record of the file");
+    }
+
     fn server(&self, setup: Setup) -> Hub {
         let allowed: Vec<String> = setup.allowed.iter().map(|s| (*s).to_owned()).collect();
         let config = EmberRuntimeConfig {
@@ -621,6 +648,13 @@ async fn after_the_owner_set_a_key_the_machine_cannot_replace_it() {
     hub.register(&machine, &agent.tab)
         .await
         .is(409, "KEY_SET_BY_OWNER");
+    // The machine that has the new key repeats it, and nothing changes.
+    let mut same = agent.tab.clone();
+    same.key.clone_from(&new_key);
+    let repeated = hub.register(&machine, &same).await.ok(200);
+    assert_eq!(repeated["key_version"], 2);
+    hub.replace(&machine, &same, 1).await.ok(200);
+    hub.me(&new_key).await.ok(200);
     let found = world
         .repo
         .find_agent_by_key_hash(&hash_api_key(&new_key))
@@ -1542,4 +1576,210 @@ async fn a_revoked_agent_gets_no_work_and_nothing_is_written() {
     hub.person(ALEX, Method::POST, &cancel, Some(json!({})))
         .await
         .ok(200);
+}
+
+// ---------------------------------------------------------------------------
+// Review of E3
+// ---------------------------------------------------------------------------
+
+/// Section 14.6: a registered agent without its machine id or its key version
+/// counts as revoked, before its project is compared.
+#[tokio::test]
+async fn a_damaged_record_counts_as_revoked() {
+    for machine_id in [true, false] {
+        let world = world().await;
+        let hub = world.hub();
+        let machine = hub.machine_of(ALEX).await;
+        let agent = hub.registered(&machine).await;
+        world.repo.damage_agent(&agent.id, machine_id).await;
+        let mut elsewhere = agent.tab.clone();
+        elsewhere.project = Some(BEACON.into());
+        for reply in [
+            hub.register(&machine, &agent.tab).await,
+            hub.register(&machine, &elsewhere).await,
+            hub.replace(&machine, &agent.tab.with_new_key(), 1).await,
+        ] {
+            let reply = reply.is(409, "AGENT_REVOKED");
+            assert_eq!(reply.body["revoked_by"], "unknown");
+        }
+    }
+}
+
+#[tokio::test]
+async fn a_registered_agent_without_its_records_is_refused() {
+    let world = world().await;
+    let hub = world.hub();
+    let machine = hub.machine_of(ALEX).await;
+    let agent = hub.registered(&machine).await;
+    let thread = hub.thread(ATLAS).await;
+    let task = hub.assigned(&thread, &agent.id).await;
+    world.repo.forget_machine(&machine.id).await;
+    hub.me(agent.key()).await.is(401, "UNAUTHORIZED");
+    hub.assign(ALEX, &thread, &agent.id)
+        .await
+        .is(401, "UNAUTHORIZED");
+    let damaged = hub.machine_of(ALEX).await;
+    let other = hub.registered(&damaged).await;
+    world.repo.damage_agent(&other.id, true).await;
+    hub.me(other.key()).await.is(401, "UNAUTHORIZED");
+    assert_eq!(hub.tasks().await.len(), 1);
+    drop(task);
+}
+
+#[tokio::test]
+async fn general_needs_no_stored_document() {
+    let world = world().await;
+    let hub = world.hub();
+    let machine = hub.connected(ALEX, &["default"], 5).await;
+    world.repo.forget_document_of_general().await;
+    hub.register(&machine, &Tab::in_project("default"))
+        .await
+        .ok(201);
+}
+
+#[tokio::test]
+async fn an_agent_downloads_the_files_of_its_tasks() {
+    let world = world().await;
+    let hub = world.hub();
+    let machine = hub.machine_of(ALEX).await;
+    let agent = hub.registered(&machine).await;
+    let thread = hub.thread(ATLAS).await;
+    let task = hub.assigned(&thread, &agent.id).await;
+    let (_, key, _) = hub.hand_made("Reviewer").await;
+    let file = hub.upload(&key).await;
+    hub.claim(agent.key(), &task).await.ok(200);
+    let scope = ember_domain::AgentScope {
+        id: &agent.id,
+        project_id: ATLAS,
+    };
+    let done = ember_domain::CompleteTaskRequest {
+        result_summary: "r".into(),
+        artifact_ids: vec![file.clone()],
+    };
+    world
+        .repo
+        .complete_task(&task, scope, done, Utc::now())
+        .await
+        .unwrap();
+    hub.agent(
+        agent.key(),
+        Method::GET,
+        &format!("/artifacts/{file}"),
+        None,
+    )
+    .await
+    .ok(200);
+}
+
+/// A file from before projects is of General, which is not the project of a
+/// registered agent without a stored one.
+#[tokio::test]
+async fn a_file_without_a_project_is_not_for_a_registered_agent() {
+    let world = world().await;
+    let hub = world.hub();
+    let machine = hub.connected(ALEX, &["default"], 5).await;
+    let agent = hub
+        .registered_as(&machine, Tab::in_project("default"))
+        .await;
+    let own = hub.upload(agent.key()).await;
+    world.forget_file_project(&own);
+    hub.agent(agent.key(), Method::GET, &format!("/artifacts/{own}"), None)
+        .await
+        .is(404, "NOT_FOUND");
+}
+
+#[tokio::test]
+async fn an_expired_machine_leaves_its_agents_running() {
+    let world = world().await;
+    let hub = world.hub();
+    let machine = hub.machine_of(ALEX).await;
+    let agent = hub.registered(&machine).await;
+    world.clock.pass(Duration::days(91));
+    hub.register(&machine, &agent.tab)
+        .await
+        .is(401, "MACHINE_EXPIRED");
+    hub.me(agent.key()).await.ok(200);
+    hub.poll(agent.key()).await;
+}
+
+#[tokio::test]
+async fn a_replaced_credential_does_not_register() {
+    let world = world().await;
+    let hub = world.hub();
+    let machine = hub.machine_of(ALEX).await;
+    let renewed = Machine {
+        secret: Machine::new()
+            .secret
+            .replacen(&Machine::new().secret[4..36], &machine.id, 1),
+        id: machine.id.clone(),
+    };
+    let tail = format!("{}{}", Uuid::new_v4().simple(), Uuid::new_v4().simple());
+    let renewed = Machine {
+        secret: format!("emm_{}_{tail}", renewed.id),
+        ..renewed
+    };
+    let body = json!({
+        "machine_name": "Build Mini",
+        "machine_id": renewed.id,
+        "credential_hash": hash_api_key(&renewed.secret),
+    });
+    let created = hub
+        .raw(
+            Method::POST,
+            "/machine-requests",
+            Some(&machine.secret),
+            &[],
+            Some(body.to_string()),
+        )
+        .await
+        .ok(201);
+    let decision = json!({
+        "user_code": created["user_code"], "approve": true,
+        "project_ids": [ATLAS], "projects_version": 1,
+    });
+    hub.person(
+        ALEX,
+        Method::POST,
+        "/machine-requests/decide",
+        Some(decision),
+    )
+    .await
+    .ok(200);
+    hub.register(&machine, &Tab::new())
+        .await
+        .is(401, "CREDENTIAL_REPLACED");
+    hub.register(&renewed, &Tab::new()).await.ok(201);
+}
+
+#[tokio::test]
+async fn a_notice_that_is_not_stored_does_not_fail_the_message() {
+    let world = world().await;
+    let hub = world.hub();
+    let (_, _, slug) = hub.hand_made("Reviewer").await;
+    let thread = hub.thread(ATLAS).await;
+    let off = world.server(hand_made_off());
+    world.repo.refuse_system_messages().await;
+    let body = json!({"content": format!("@{slug} look")});
+    off.say(ALEX, &thread, body).await.ok(201);
+    assert_eq!(off.messages(&thread).await.len(), 1);
+}
+
+#[tokio::test]
+async fn a_dispatch_to_another_agent_still_says_who_is_turned_off() {
+    let world = world().await;
+    let hub = world.hub();
+    let (_, _, slug) = hub.hand_made("Reviewer").await;
+    let thread = hub.thread(ATLAS).await;
+    let machine = hub.machine_of(ALEX).await;
+    let agent = hub.registered(&machine).await;
+    let off = world.server(hand_made_off());
+    let body = json!({
+        "content": format!("@{slug} look"),
+        "dispatch_task": {"assigned_agent_id": agent.id},
+    });
+    off.say(ALEX, &thread, body).await.ok(201);
+    let messages = off.messages(&thread).await;
+    let said = messages.iter().filter(|m| m["role"] == "system").count();
+    assert_eq!((messages.len(), said), (2, 1));
+    assert_eq!(off.tasks().await.len(), 1);
 }

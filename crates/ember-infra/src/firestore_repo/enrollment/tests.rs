@@ -11,8 +11,8 @@ use uuid::Uuid;
 use super::{COL_CODES, COL_EVENTS, COL_REQUESTS};
 use crate::enrollment::EnrollmentStore;
 use crate::enrollment_tests::{
-    self as scenarios, ATLAS, BEACON, approval, ask, code_of, connected, decide, machine_id,
-    register_on, registration, request, seed, start,
+    self as scenarios, ATLAS, BEACON, approval, ask, code_of, connected, decide, hand_made,
+    machine_id, register_on, registration, request, seed, start,
 };
 use crate::firestore_repo::FirestoreRepository;
 use crate::projects::ProjectAdmin;
@@ -46,7 +46,10 @@ scenarios!(
     an_archived_project_is_not_added,
     an_old_code_does_not_find_a_later_request,
     a_registered_agent_is_stored_and_revoked,
-    a_registered_agent_works_only_for_its_owner
+    a_registered_agent_works_only_for_its_owner,
+    the_store_refuses_what_an_agent_may_not_have,
+    the_counts_of_a_day_are_stored,
+    a_replacement_by_the_owner_is_in_the_log
 );
 
 #[tokio::test]
@@ -436,4 +439,71 @@ async fn replacing_and_revoking_a_registered_agent_writes_no_secrets() {
         .await
         .expect("revoke");
     assert!(!secrets().await, "after a revoke");
+}
+
+#[tokio::test]
+#[ignore = "needs the Firestore emulator"]
+async fn a_registration_reserves_its_slug() {
+    let repo = repo().await;
+    seed(&repo).await;
+    let machine = connected(&repo, &[ATLAS]).await;
+    let made = register_on(&repo, &machine, &registration(ATLAS))
+        .await
+        .expect("register");
+    let holder = repo
+        .db()
+        .fluent()
+        .select()
+        .by_id_in("agent_slugs")
+        .one(&made.agent.slug)
+        .await
+        .expect("read");
+    assert!(holder.is_some());
+}
+
+/// A hash that only `agent_secrets` has, as before E1.
+#[tokio::test]
+#[ignore = "needs the Firestore emulator"]
+async fn a_key_that_only_the_secrets_have_is_in_use() {
+    let repo = repo().await;
+    seed(&repo).await;
+    let machine = connected(&repo, &[ATLAS]).await;
+    let (_, hash) = hand_made(&repo, "reviewer").await;
+    repo.db()
+        .fluent()
+        .delete()
+        .from("agent_keys")
+        .document_id(&hash)
+        .execute()
+        .await
+        .expect("delete");
+    let mut theirs = registration(ATLAS);
+    theirs.key_hash = hash;
+    let refused = register_on(&repo, &machine, &theirs).await;
+    assert_eq!(code_of(refused), "KEY_IN_USE");
+}
+
+/// One stored task that cannot be read takes nothing from an agent.
+#[tokio::test]
+#[ignore = "needs the Firestore emulator"]
+async fn a_broken_task_does_not_hide_the_tasks_of_an_agent() {
+    let repo = repo().await;
+    for (id, agent) in [("broken-mine", "bot"), ("broken-theirs", "other")] {
+        put(
+            &repo,
+            "tasks",
+            id,
+            &serde_json::json!({"assigned_agent_id": agent, "title": 7}),
+        )
+        .await;
+    }
+    let good: ember_domain::Task = serde_json::from_value(serde_json::json!({
+        "id": "good", "project_id": ATLAS, "thread_id": "th", "title": "t",
+        "status": "queued", "max_steps": 5, "assigned_agent_id": "bot",
+        "created_by": "alex", "created_at": start(), "updated_at": start(),
+    }))
+    .expect("task");
+    put(&repo, "tasks", "good", &good).await;
+    let tasks = repo.tasks_of_agent("bot").await.expect("read");
+    assert_eq!(tasks, [good]);
 }

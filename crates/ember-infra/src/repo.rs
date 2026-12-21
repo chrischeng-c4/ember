@@ -200,6 +200,24 @@ pub trait Repository: ProjectStore + ProjectAdmin + EnrollmentStore {
 
     async fn get_task(&self, task_id: &str) -> Result<Task, DomainError>;
 
+    /// The tasks assigned to `agent_id`. One that cannot be read is left out.
+    async fn tasks_of_agent(&self, agent_id: &str) -> Result<Vec<Task>, DomainError> {
+        let mut tasks = self.list_tasks(None, None).await?;
+        tasks.retain(|task| task.assigned_agent_id.as_deref() == Some(agent_id));
+        Ok(tasks)
+    }
+
+    /// A replacement of a key by the person `uid`.
+    async fn rotate_agent_key_as(
+        &self,
+        agent_id: &str,
+        uid: &str,
+        new_secret: AgentSecret,
+    ) -> Result<AgentProfile, DomainError> {
+        let _ = uid;
+        self.rotate_agent_key(agent_id, new_secret).await
+    }
+
     async fn list_tasks(
         &self,
         status: Option<TaskStatus>,
