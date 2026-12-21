@@ -958,7 +958,7 @@ async fn only_the_owner_assigns_a_task_to_a_registered_agent() {
     }
     assert!(hub.tasks().await.is_empty() && hub.messages(&thread).await.is_empty());
     let task = hub.assigned(&thread, &agent.id).await;
-    assert_eq!(hub.polled(agent.key()).await, [task.clone()]);
+    assert_eq!(hub.polled(agent.key()).await, std::slice::from_ref(&task));
     hub.claim(agent.key(), &task).await.ok(200);
     let body = json!({"content": format!("@{} go", agent.slug), "dispatch_task": {}});
     hub.say(ALEX, &thread, body).await.ok(201);
