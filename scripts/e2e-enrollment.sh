@@ -48,37 +48,37 @@ done
 
 # Registration (E3): the machine makes an agent in General, its owner gives it
 # a task, and a revoke gives the place back.
-AGENT_KEY="emb_$(random_hex 4)_$(random_hex 16)"
-AGENT_KEY_HASH="$(printf '%s' "${AGENT_KEY}" | shasum -a 256 | cut -d' ' -f1)"
-INSTALLATION="$(uuidgen | tr '[:upper:]' '[:lower:]')"
-register() {
+E3_AGENT_KEY="emb_$(random_hex 4)_$(random_hex 16)"
+E3_AGENT_KEY_HASH="$(printf '%s' "${E3_AGENT_KEY}" | shasum -a 256 | cut -d' ' -f1)"
+E3_INSTALLATION="$(uuidgen | tr '[:upper:]' '[:lower:]')"
+register_worker() {
   curl -sS -X POST "${HUB_URL}/api/v1/machine/agents" \
     -H "Authorization: Bearer ${CREDENTIAL}" -H "Content-Type: application/json" \
-    -d "{\"installation_id\":\"${INSTALLATION}\",\"name\":\"Worker\",\"key_prefix\":\"${AGENT_KEY:0:12}\",\"key_hash\":\"${AGENT_KEY_HASH}\",\"accepts_tasks\":true,\"project_id\":\"default\"}"
+    -d "{\"installation_id\":\"${E3_INSTALLATION}\",\"name\":\"Worker\",\"key_prefix\":\"${E3_AGENT_KEY:0:12}\",\"key_hash\":\"${E3_AGENT_KEY_HASH}\",\"accepts_tasks\":true,\"project_id\":\"default\"}"
 }
-REGISTERED="$(register)"
-echo "${REGISTERED}" | jq -e '.key_version == 1 and .places.used == 1' >/dev/null
-AGENT_ID="$(echo "${REGISTERED}" | jq -er '.agent.id')"
-register | jq -e --arg id "${AGENT_ID}" '.agent.id == $id and .places.used == 1' >/dev/null
-agent() {
-  curl -sS -X "$1" "${HUB_URL}/api/v1$2" -H "Authorization: Bearer ${AGENT_KEY}" \
+E3_REGISTERED="$(register_worker)"
+echo "${E3_REGISTERED}" | jq -e '.key_version == 1 and .places.used == 1' >/dev/null
+E3_AGENT_ID="$(echo "${E3_REGISTERED}" | jq -er '.agent.id')"
+register_worker | jq -e --arg id "${E3_AGENT_ID}" '.agent.id == $id and .places.used == 1' >/dev/null
+worker() {
+  curl -sS -X "$1" "${HUB_URL}/api/v1$2" -H "Authorization: Bearer ${E3_AGENT_KEY}" \
     -H "Content-Type: application/json" ${3:+-d "$3"}
 }
-THREAD_ID="$(person POST /threads '{"title":"For the worker","project_id":"default"}' | jq -er '.id')"
-TASK_ID="$(person POST /tasks "{\"thread_id\":\"${THREAD_ID}\",\"title\":\"Do\",\"assigned_agent_id\":\"${AGENT_ID}\"}" | jq -er '.id')"
-agent GET /agent/poll | jq -e --arg id "${TASK_ID}" '[.tasks[].id] == [$id]' >/dev/null
-agent POST "/agent/tasks/${TASK_ID}/claim" '{}' | jq -e '.status == "running"' >/dev/null
-agent POST "/agent/tasks/${TASK_ID}/complete" '{"result_summary":"done"}' |
+E3_THREAD_ID="$(person POST /threads '{"title":"For the worker","project_id":"default"}' | jq -er '.id')"
+E3_TASK_ID="$(person POST /tasks "{\"thread_id\":\"${E3_THREAD_ID}\",\"title\":\"Do\",\"assigned_agent_id\":\"${E3_AGENT_ID}\"}" | jq -er '.id')"
+worker GET /agent/poll | jq -e --arg id "${E3_TASK_ID}" '[.tasks[].id] == [$id]' >/dev/null
+worker POST "/agent/tasks/${E3_TASK_ID}/claim" '{}' | jq -e '.status == "running"' >/dev/null
+worker POST "/agent/tasks/${E3_TASK_ID}/complete" '{"result_summary":"done"}' |
   jq -e '.status == "completed"' >/dev/null
-person POST "/agents/${AGENT_ID}/revoke" '{}' | jq -e '.status == "revoked"' >/dev/null
+person POST "/agents/${E3_AGENT_ID}/revoke" '{}' | jq -e '.status == "revoked"' >/dev/null
 machine GET /machine | jq -e '.places_used == 0' >/dev/null
-register | jq -e '.code == "AGENT_REVOKED" and .revoked_by == "person"' >/dev/null
+register_worker | jq -e '.code == "AGENT_REVOKED" and .revoked_by == "person"' >/dev/null
 echo "PASS [enrollment]: registration, a task of the owner, and revoke"
 
 # The hub wrote no secret into its log, at the log level of this run. A more
 # talkative level, such as trace, is not tried here.
 for secret in "${CREDENTIAL}" "${CREDENTIAL_HASH}" "${CODE}" "${CODE/-/}" \
-  "${AGENT_KEY}" "${AGENT_KEY_HASH}"; do
+  "${E3_AGENT_KEY}" "${E3_AGENT_KEY_HASH}"; do
   if grep -qF -- "${secret}" "${TMP_DIR}/hub.log"; then
     echo "FAIL [enrollment]: the hub log has a secret of the machine" >&2
     exit 1
