@@ -265,7 +265,11 @@ async fn within<T>(work: impl Future<Output = T>) -> T {
 /// An approved machine: its id and its credential.
 async fn machine(hub: &Hub) -> (String, String) {
     let id = Uuid::new_v4().simple().to_string();
-    let credential = format!("emm_{id}_{}{}", Uuid::new_v4().simple(), Uuid::new_v4().simple());
+    let credential = format!(
+        "emm_{id}_{}{}",
+        Uuid::new_v4().simple(),
+        Uuid::new_v4().simple()
+    );
     let body = json!({
         "machine_name": "Mini",
         "machine_id": id,
