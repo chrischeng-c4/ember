@@ -50,6 +50,11 @@ CLI 和網頁都直接顯示回應裡的 `code` 和 `message`，不會自動重�
 
 ## 交易一定要結束
 
+呼叫端斷線時，HTTP server 會丟掉這個請求的 future，裡面的交易就不會結束。
+所以 `ember_api::router` 的最外層讓每個請求在自己的 task 執行（`detach.rs`），
+斷線後 handler 仍會跑完。請求本文沒送完時，讀取會失敗，handler 隨之結束；
+任何請求最長 10 分鐘。
+
 讀取失敗時要 rollback。`FirestoreTransaction` 被丟棄時不會自動 rollback，
 文件會一直鎖到逾時，期間其他寫入都會失敗。
 

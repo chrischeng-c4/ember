@@ -17,6 +17,7 @@ use super::{
     COL_PROJECT_COUNTERS, COL_PROJECTS, COL_TASKS, DOC_COUNTER, End, FirestoreRepository, end_tx,
     map_fs_err, read_in, retry_contention,
 };
+use crate::enrollment::machine_set;
 use crate::projects::{
     ProjectAdmin, archivable, backfill_required, default_project, no_free_slug, prepare_project,
     project_limit, project_not_found, repeated_creation, room_for_project,
@@ -88,6 +89,18 @@ impl FirestoreRepository {
             return refuse(no_free_slug());
         };
         project.slug = slug;
+        // Refused machines leave nothing written.
+        let machines = check!(
+            Self::add_to_machines(
+                tx_db,
+                &project.created_machines,
+                &project.created_by,
+                &project.id,
+                project.created_at,
+            )
+            .await?
+        );
+        self.stage_machines(tx, machines)?;
         self.stage_project_and_slug(tx, &project)?;
         self.stage_set(tx, COL_PROJECT_COUNTERS, DOC_COUNTER, &counter)?;
         Ok(End::Commit(Ok((project, true))))
@@ -237,8 +250,13 @@ macro_rules! transaction {
 
 #[async_trait]
 impl ProjectAdmin for FirestoreRepository {
-    async fn create_project_as(&self, new: NewProject) -> Result<(Project, bool), DomainError> {
-        let (project, candidates) = prepare_project(new)?;
+    async fn create_project_with_machines(
+        &self,
+        new: NewProject,
+        machine_ids: &[String],
+    ) -> Result<(Project, bool), DomainError> {
+        let (mut project, candidates) = prepare_project(new)?;
+        project.created_machines = machine_set(machine_ids);
         transaction!(self, |tx, tx_db| self.stage_creation(
             &mut tx,
             &tx_db,

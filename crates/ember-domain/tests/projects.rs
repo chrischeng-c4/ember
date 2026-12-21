@@ -90,6 +90,7 @@ fn a_project_record_round_trips() {
         archive_seq: 0,
         backfilled_at: None,
         backfill_failed_at: None,
+        created_machines: Vec::new(),
     };
     let stored = serde_json::to_value(&project).expect("serialize");
     assert_eq!(stored["status"], "active");

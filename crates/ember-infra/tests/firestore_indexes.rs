@@ -55,3 +55,36 @@ fn the_poll_query_has_a_composite_index() {
     });
     assert!(config()["indexes"].as_array().unwrap().contains(&expected));
 }
+
+/// The events of a machine, newest first, and what is deleted by TTL (agent
+/// enrollment, section 14.3).
+#[test]
+fn enrollment_has_its_index_and_ttl_policies() {
+    let config = config();
+    let expected = json!({
+        "collectionGroup": "audit_events",
+        "queryScope": "COLLECTION",
+        "fields": [
+            {"fieldPath": "machine_id", "order": "ASCENDING"},
+            {"fieldPath": "at", "order": "DESCENDING"},
+        ],
+    });
+    assert!(config["indexes"].as_array().unwrap().contains(&expected));
+    for collection in [
+        "machine_requests",
+        "machine_codes",
+        "enrollment_limits",
+        "audit_events",
+    ] {
+        let policy = config["fieldOverrides"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|o| {
+                o["collectionGroup"] == collection
+                    && o["fieldPath"] == "delete_at"
+                    && o["ttl"] == true
+            });
+        assert!(policy, "no TTL policy for {collection}");
+    }
+}

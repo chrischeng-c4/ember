@@ -68,6 +68,10 @@ pub enum DomainError {
     #[error("busy: {0}")]
     Busy(String),
 
+    /// What enrollment refuses.
+    #[error(transparent)]
+    Enrollment(#[from] crate::enrollment::EnrollmentError),
+
     #[error("internal error: {0}")]
     Internal(String),
 }
@@ -99,6 +103,7 @@ impl DomainError {
             | Self::BackfillRequired(_) => 409,
             Self::PayloadTooLarge(_) => 413,
             Self::Busy(_) => 503,
+            Self::Enrollment(refused) => refused.status_code(),
             Self::Internal(_) => 500,
         }
     }
@@ -125,6 +130,7 @@ impl DomainError {
             Self::MaxStepsExceeded { .. } => "MAX_STEPS_EXCEEDED",
             Self::PayloadTooLarge(_) => "PAYLOAD_TOO_LARGE",
             Self::Busy(_) => "BUSY",
+            Self::Enrollment(refused) => refused.error_code(),
             Self::Internal(_) => "INTERNAL_ERROR",
         }
     }

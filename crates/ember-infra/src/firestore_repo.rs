@@ -67,7 +67,7 @@ pub struct FirestoreRepository {
     /// See [`Self::thread_turn`].
     thread_turns: Arc<[Mutex<()>]>,
     /// See [`Self::pause_next`].
-    #[cfg(test)]
+    #[cfg(any(test, feature = "test-hooks"))]
     held: Arc<std::sync::Mutex<Option<crate::memory_repo::Gate>>>,
     /// For tests: a request is about to wait for its turn.
     #[cfg(test)]
@@ -216,7 +216,7 @@ impl FirestoreRepository {
         Self {
             db,
             thread_turns: new_thread_turns(),
-            #[cfg(test)]
+            #[cfg(any(test, feature = "test-hooks"))]
             held: Arc::default(),
             #[cfg(test)]
             queued: Arc::default(),
@@ -239,14 +239,14 @@ impl FirestoreRepository {
     /// For tests: the next transaction that gets to a point where it can be
     /// held waits there: after it has read the status of a project, or, for the
     /// first request of a key, before it writes.
-    #[cfg(test)]
-    fn pause_next(&self) -> crate::memory_repo::Gate {
+    #[cfg(any(test, feature = "test-hooks"))]
+    pub fn pause_next(&self) -> crate::memory_repo::Gate {
         let gate = crate::memory_repo::Gate::default();
         *self.held.lock().expect("gate") = Some(gate.clone());
         gate
     }
 
-    #[cfg(test)]
+    #[cfg(any(test, feature = "test-hooks"))]
     async fn hold_if_asked(&self) {
         let gate = self.held.lock().expect("gate").take();
         if let Some(gate) = gate {
@@ -2069,7 +2069,7 @@ impl FirestoreRepository {
             return Ok(());
         }
         let project: Option<Project> = read_in(tx_db, COL_PROJECTS, id).await?;
-        #[cfg(test)]
+        #[cfg(any(test, feature = "test-hooks"))]
         self.hold_if_asked().await;
         ensure_project_open(project.as_ref())
     }
@@ -2396,6 +2396,7 @@ impl ProjectStore for FirestoreRepository {
 }
 
 mod agent_keys;
+mod enrollment;
 mod projects;
 
 #[cfg(test)]

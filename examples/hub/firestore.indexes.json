@@ -1,6 +1,20 @@
 {
   "indexes": [
     {
+      "collectionGroup": "audit_events",
+      "queryScope": "COLLECTION",
+      "fields": [
+        {
+          "fieldPath": "machine_id",
+          "order": "ASCENDING"
+        },
+        {
+          "fieldPath": "at",
+          "order": "DESCENDING"
+        }
+      ]
+    },
+    {
       "collectionGroup": "task_runs",
       "queryScope": "COLLECTION",
       "fields": [
@@ -62,6 +76,30 @@
     }
   ],
   "fieldOverrides": [
+    {
+      "collectionGroup": "machine_requests",
+      "fieldPath": "delete_at",
+      "ttl": true,
+      "indexes": []
+    },
+    {
+      "collectionGroup": "machine_codes",
+      "fieldPath": "delete_at",
+      "ttl": true,
+      "indexes": []
+    },
+    {
+      "collectionGroup": "enrollment_limits",
+      "fieldPath": "delete_at",
+      "ttl": true,
+      "indexes": []
+    },
+    {
+      "collectionGroup": "audit_events",
+      "fieldPath": "delete_at",
+      "ttl": true,
+      "indexes": []
+    },
     {
       "collectionGroup": "devices",
       "fieldPath": "fcm_token",

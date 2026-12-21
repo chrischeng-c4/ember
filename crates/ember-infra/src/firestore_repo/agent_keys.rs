@@ -401,7 +401,7 @@ impl FirestoreRepository {
             return Ok(self.judge(key_hash, &key).await);
         }
         let between = async {
-            #[cfg(test)]
+            #[cfg(any(test, feature = "test-hooks"))]
             self.hold_if_asked().await;
         };
         self.try_adopt_key(&secret.agent_id, key_hash, between)
