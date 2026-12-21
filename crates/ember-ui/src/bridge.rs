@@ -1185,6 +1185,8 @@ pub fn take_files(input_id: &str, first_key: u64) -> Vec<PickedFile> {
 }
 
 /// Uploads a picked file to `POST /api/v1/artifacts`, reporting the percent sent.
+// Not an `async fn`: the record above the future must happen at the call.
+#[allow(clippy::manual_async_fn)]
 pub fn upload_file(
     key: u64,
     filename_header: String,
