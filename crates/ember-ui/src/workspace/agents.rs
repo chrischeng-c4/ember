@@ -12,7 +12,7 @@ use weave_surface::{
 
 use super::confirm::{open_confirm, render_confirm};
 use super::icons::{self, outline};
-use super::projects::{empty_text, project_field, project_for_new, project_tag, shows};
+use super::projects::{NoProject, empty_text, project_field, project_for_new, project_tag, shows};
 use super::shared::{
     failure_message, form_alert, form_dialog, new_button, parse_csv_list, screen_header,
 };
@@ -374,10 +374,13 @@ pub(super) fn begin_create(state: WorkspaceState) -> Option<(CreateAgentRequest,
     if name.is_empty() || project.is_err() {
         state.agent_errors.1.set(AgentErrors {
             name: name.is_empty().then(|| "Agent name is required.".into()),
-            project: project
-                .is_err()
+            project: (project == Err(NoProject::NotChosen))
                 .then(|| "Choose a project for this agent.".into()),
-            form: None,
+            form: project
+                .as_ref()
+                .err()
+                .filter(|why| **why != NoProject::NotChosen)
+                .map(|why| why.message().into()),
         });
         bridge::focus(if name.is_empty() {
             NAME_ID
@@ -390,7 +393,7 @@ pub(super) fn begin_create(state: WorkspaceState) -> Option<(CreateAgentRequest,
     state.agent_errors.1.set(AgentErrors::default());
     state.agent_creating.1.set(true);
     let request = CreateAgentRequest {
-        project_id: project.unwrap_or_default(),
+        project_id: project.ok(),
         name,
         description: state.new_agent_desc.0.get_untracked().trim().to_owned(),
         capabilities: parse_csv_list(&state.new_agent_caps.0.get_untracked()),
@@ -620,6 +623,8 @@ mod tests {
 
     fn loaded(agents: Vec<AgentProfile>) -> WorkspaceState {
         let state = WorkspaceState::new();
+        // Creating needs the project list; none stored means General.
+        state.projects_loaded.1.set(true);
         state.active_tab.1.set(Tab::Agents);
         let seq = begin_agents_load(state);
         apply_agents(state, seq, Ok(agents));

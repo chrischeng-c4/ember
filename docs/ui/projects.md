@@ -11,6 +11,13 @@ With fewer than two active projects, nothing on any screen says anything about p
 - The browser keeps it for each account, in `localStorage` as `ember.project.<uid>`.
 - A last choice that is archived opens All projects and says so. One that is gone opens All projects without a word.
 - While the list is loading, the screens already show the last choice. If the list does not load, they show everything, and the switcher offers Retry.
+- An empty stored value counts as no choice.
+
+## Creating
+
+- Until the list has loaded, a new thread, agent or memory is not sent, because the page cannot name its project. The last choice is not used before the list confirms it. The message is "Projects are not loaded yet. Try again.", or after a failed load "Could not load projects. Use Retry in the project switcher, then try again."
+- With fewer than two active projects, the content goes to that project, without a field.
+- With two or more, a new memory names the open thread as its source only if the page knows that the thread is in the memory's project.
 
 ## No wrong content after a switch
 

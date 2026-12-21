@@ -11,7 +11,8 @@ use super::agents::load_agents;
 use super::confirm::{open_confirm, render_confirm};
 use super::icons::{self, outline};
 use super::projects::{
-    empty_text, project_field, project_for_new, project_tag, shows, tagged, thread_project,
+    NoProject, empty_text, multi, project_field, project_for_new, project_tag, shows, tagged,
+    thread_project,
 };
 use super::shared::{
     failure_message, form_alert, form_dialog, new_button, parse_csv_list, screen_header,
@@ -352,10 +353,13 @@ pub(super) fn begin_save(state: WorkspaceState) -> Option<(PutMemoryRequest, u64
         state.memory_errors.1.set(MemoryErrors {
             title: title.is_empty().then(|| "Title is required.".into()),
             summary: summary.is_empty().then(|| "Summary is required.".into()),
-            project: project
-                .is_err()
+            project: (project == Err(NoProject::NotChosen))
                 .then(|| "Choose a project for this memory.".into()),
-            form: None,
+            form: project
+                .as_ref()
+                .err()
+                .filter(|why| **why != NoProject::NotChosen)
+                .map(|why| why.message().into()),
         });
         bridge::focus(if title.is_empty() {
             TITLE_ID
@@ -366,12 +370,15 @@ pub(super) fn begin_save(state: WorkspaceState) -> Option<(PutMemoryRequest, u64
         });
         return None;
     }
-    let project_id = project.unwrap_or_default();
-    // A thread of another project is not a source of this memory.
+    let project_id = project.ok();
+    // A thread of another project is not a source of this memory, nor is one
+    // whose project is not known while there are several.
     let source_thread_id = state.selected_thread_id.0.get_untracked().filter(|thread| {
-        project_id.as_ref().is_none_or(|project| {
-            weave::untrack(|| thread_project(state, thread))
-                .is_none_or(|of| ember_domain::same_project(&of, project))
+        weave::untrack(|| {
+            !multi(state)
+                || thread_project(state, thread)
+                    .zip(project_id.as_ref())
+                    .is_some_and(|(of, project)| ember_domain::same_project(&of, project))
         })
     });
     state.clear_error();
@@ -594,6 +601,8 @@ mod tests {
 
     fn loaded(memories: Vec<MemoryEntry>) -> WorkspaceState {
         let state = WorkspaceState::new();
+        // Creating needs the project list; none stored means General.
+        state.projects_loaded.1.set(true);
         state.active_tab.1.set(Tab::Memories);
         let seq = begin_memories_load(state);
         apply_memories(state, seq, Ok(memories));

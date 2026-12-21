@@ -903,9 +903,17 @@ pub mod test_dom {
             const { RefCell::new(std::collections::BTreeMap::new()) };
     }
 
+    thread_local! {
+        static UPLOADS: RefCell<Vec<String>> = const { RefCell::new(Vec::new()) };
+    }
+
+    pub(super) fn record_upload(project: &str) {
+        UPLOADS.with_borrow_mut(|u| u.push(project.to_owned()));
+    }
+
     /// The project of each upload that was started, in order.
     pub fn uploads() -> Vec<String> {
-        Vec::new()
+        UPLOADS.with_borrow(Clone::clone)
     }
 
     pub fn stored(key: &str) -> Option<String> {
@@ -1177,25 +1185,29 @@ pub fn take_files(input_id: &str, first_key: u64) -> Vec<PickedFile> {
 }
 
 /// Uploads a picked file to `POST /api/v1/artifacts`, reporting the percent sent.
-#[allow(clippy::unused_async)]
-pub async fn upload_file(
+pub fn upload_file(
     key: u64,
-    filename_header: &str,
-    project_id: &str,
+    filename_header: String,
+    project_id: String,
     on_progress: impl FnMut(u8) + 'static,
-) -> Result<ArtifactMeta, ApiError> {
-    #[cfg(target_arch = "wasm32")]
-    {
-        js::upload(key, filename_header, project_id, on_progress).await
-    }
-    #[cfg(not(target_arch = "wasm32"))]
-    {
-        let _ = (key, filename_header, project_id, on_progress);
-        Err(ApiError {
-            status: 0,
-            code: "NOT_IN_BROWSER".to_owned(),
-            message: "uploads run only in the browser".to_owned(),
-        })
+) -> impl Future<Output = Result<ArtifactMeta, ApiError>> {
+    // Recorded at the call: native tests never run the future.
+    #[cfg(test)]
+    test_dom::record_upload(&project_id);
+    async move {
+        #[cfg(target_arch = "wasm32")]
+        {
+            js::upload(key, &filename_header, &project_id, on_progress).await
+        }
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            let _ = (key, filename_header, project_id, on_progress);
+            Err(ApiError {
+                status: 0,
+                code: "NOT_IN_BROWSER".to_owned(),
+                message: "uploads run only in the browser".to_owned(),
+            })
+        }
     }
 }
 

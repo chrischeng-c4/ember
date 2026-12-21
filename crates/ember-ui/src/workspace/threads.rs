@@ -17,8 +17,8 @@ use super::composer::{
 };
 use super::icons::{self, outline};
 use super::projects::{
-    agents_here, chosen, chosen_name, is_archived, multi, name_of, project_field, project_for_new,
-    project_tag, reconcile, resolve_link, shows, strangers, thread_project,
+    NoProject, agents_here, chosen, chosen_name, is_archived, multi, name_of, project_field,
+    project_for_new, project_tag, reconcile, resolve_link, shows, strangers, thread_project,
 };
 use super::shared::{format_bytes, render_attachment_button};
 use super::shell::render_inline_banners;
@@ -321,13 +321,20 @@ pub(super) fn new_thread_request(
         Some(_) => String::new(),
         None => state.new_thread_project.0.get_untracked(),
     };
-    let Ok(project_id) = project_for_new(state, &picked) else {
-        state
-            .thread_project_error
-            .1
-            .set(Some("Choose a project for this thread.".to_owned()));
-        bridge::focus("ember-new-thread-project");
-        return None;
+    let project_id = match project_for_new(state, &picked) {
+        Ok(project_id) => Some(project_id),
+        Err(NoProject::NotChosen) => {
+            state
+                .thread_project_error
+                .1
+                .set(Some("Choose a project for this thread.".to_owned()));
+            bridge::focus("ember-new-thread-project");
+            return None;
+        }
+        Err(unknown) => {
+            state.set_error(unknown.message());
+            return None;
+        }
     };
     Some(CreateThreadRequest {
         project_id,
@@ -367,6 +374,10 @@ pub(super) fn apply_new_thread(
             state.new_thread_title.1.set(String::new());
             state.new_thread_project.1.set(String::new());
             state.new_thread_nonce.1.update(|n| *n += 1);
+            // Known until the list has it, for what is added to it at once.
+            state.created_threads.1.update(|created| {
+                created.insert(thread.id.clone(), thread.project_id.clone());
+            });
             load_threads(state);
             // Another project may have been chosen in the meantime.
             if shows(state, &thread.project_id) {
@@ -1194,18 +1205,19 @@ fn upload(state: WorkspaceState, key: u64, name: String) {
         })
         .unwrap_or_default();
     set_status(state, key, UploadStatus::Uploading(0));
+    let header = composer::filename_header(&name);
+    let mut shown = 0;
+    let progress = move |percent: u8| {
+        // Whole steps only: each change draws the list again.
+        let step = percent / 10 * 10;
+        if step > shown {
+            shown = step;
+            set_status(state, key, UploadStatus::Uploading(step));
+        }
+    };
+    let request = bridge::upload_file(key, header, project, progress);
     bridge::spawn_local(async move {
-        let header = composer::filename_header(&name);
-        let mut shown = 0;
-        let progress = move |percent: u8| {
-            // Whole steps only: each change draws the list again.
-            let step = percent / 10 * 10;
-            if step > shown {
-                shown = step;
-                set_status(state, key, UploadStatus::Uploading(step));
-            }
-        };
-        let status = match bridge::upload_file(key, &header, &project, progress).await {
+        let status = match request.await {
             Ok(meta) => UploadStatus::Done(AttachmentRef {
                 artifact_id: meta.id,
                 filename: meta.filename,

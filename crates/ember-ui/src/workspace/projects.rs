@@ -4,7 +4,7 @@
 //! The browser loads the content of all projects and filters it while it draws,
 //! so a reply that arrives after a switch cannot show the wrong project.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 
 use ember_domain::{
     AgentProfile, DEFAULT_PROJECT_ID, Project, ProjectStatus, Task, TaskStatus, Thread,
@@ -104,6 +104,7 @@ pub(super) fn reset_projects(state: WorkspaceState) {
     clear_form_choices(state);
     state.linked_thread.1.set(None);
     state.linked_task.1.set(None);
+    state.created_threads.1.set(BTreeMap::new());
 }
 
 fn active_ids(projects: &[Project]) -> BTreeSet<String> {
@@ -161,7 +162,7 @@ pub(super) fn restore_choice(state: WorkspaceState, uid: &str) {
     state
         .chosen_project
         .1
-        .set(bridge::storage_get(&storage_key(uid)));
+        .set(bridge::storage_get(&storage_key(uid)).filter(|id| !id.is_empty()));
 }
 
 fn set_choice(state: WorkspaceState, project: Option<String>) {
@@ -475,19 +476,43 @@ pub(super) fn apply_linked_task(
 // Forms
 // -----------------------------------------------------------------------------
 
+/// Why there is no project for new content, so nothing is sent.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum NoProject {
+    /// The person has to choose one.
+    NotChosen,
+    NotLoaded,
+    LoadFailed,
+}
+
+impl NoProject {
+    /// What to say while the list of projects is not known.
+    pub(super) fn message(self) -> &'static str {
+        match self {
+            Self::NotChosen => "Choose a project.",
+            Self::NotLoaded => "Projects are not loaded yet. Try again.",
+            Self::LoadFailed => {
+                "Could not load projects. Use Retry in the project switcher, then try again."
+            }
+        }
+    }
+}
+
 /// The project of new content, from the form's field (`picked`) or the choice.
-/// `Err` when the person has to choose one. `Ok(None)` while the list is not
-/// known: the server then refuses to guess between several projects.
-pub(super) fn project_for_new(state: WorkspaceState, picked: &str) -> Result<Option<String>, ()> {
+/// A remembered choice does not count until the list confirms it.
+pub(super) fn project_for_new(state: WorkspaceState, picked: &str) -> Result<String, NoProject> {
     if !state.projects_loaded.0.get_untracked() {
-        return Ok(None);
+        return Err(if state.projects_failed.0.get_untracked() {
+            NoProject::LoadFailed
+        } else {
+            NoProject::NotLoaded
+        });
     }
     let list = active(state);
     if list.len() < 2 {
-        return Ok(Some(
-            list.first()
-                .map_or_else(|| DEFAULT_PROJECT_ID.to_owned(), |p| p.id.clone()),
-        ));
+        return Ok(list
+            .first()
+            .map_or_else(|| DEFAULT_PROJECT_ID.to_owned(), |p| p.id.clone()));
     }
     let wanted = if picked.is_empty() {
         chosen(state)
@@ -496,8 +521,7 @@ pub(super) fn project_for_new(state: WorkspaceState, picked: &str) -> Result<Opt
     };
     wanted
         .filter(|id| list.iter().any(|p| &p.id == id))
-        .map(Some)
-        .ok_or(())
+        .ok_or(NoProject::NotChosen)
 }
 
 /// Two active projects with one name are told apart by their slug.
@@ -571,14 +595,21 @@ pub(super) fn thread_project(state: WorkspaceState, thread_id: &str) -> Option<S
             .find(|t| t.id == thread_id)
             .map(|t| t.project_id.clone())
     });
-    listed.or_else(|| {
-        state.linked_thread.0.with(|linked| {
-            linked
-                .as_ref()
-                .filter(|t| t.id == thread_id)
-                .map(|t| t.project_id.clone())
+    listed
+        .or_else(|| {
+            state.linked_thread.0.with(|linked| {
+                linked
+                    .as_ref()
+                    .filter(|t| t.id == thread_id)
+                    .map(|t| t.project_id.clone())
+            })
         })
-    })
+        .or_else(|| {
+            state
+                .created_threads
+                .0
+                .with(|created| created.get(thread_id).cloned())
+        })
 }
 
 /// The agents that can be mentioned or assigned in the open thread.

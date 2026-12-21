@@ -181,6 +181,8 @@ pub(super) struct WorkspaceState {
     pub(super) link_project: SignalPair<Option<String>>,
     /// The server has been asked about the linked item.
     pub(super) link_asked: SignalPair<bool>,
+    /// The project of each thread made on this page, by thread id.
+    pub(super) created_threads: SignalPair<BTreeMap<String, String>>,
     /// A thread or task of an archived project, opened from a link.
     pub(super) linked_thread: SignalPair<Option<Thread>>,
     pub(super) linked_task: SignalPair<Option<Task>>,
@@ -317,6 +319,7 @@ impl WorkspaceState {
             pending_link: signal(None),
             link_project: signal(None),
             link_asked: signal(false),
+            created_threads: signal(BTreeMap::new()),
             linked_thread: signal(None),
             linked_task: signal(None),
 

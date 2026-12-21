@@ -14,20 +14,25 @@
 .ember-project-switch {
   display: inline-flex;
   align-items: center;
-  gap: 10px;
+  gap: 8px;
   max-width: 280px;
   min-width: 0;
   height: 40px;
-  padding: 0 12px 0 14px;
+  padding: 0 12px;
   border: 1px solid var(--md-sys-color-outline);
   border-radius: 8px;
-  background: var(--md-sys-color-surface-container);
+  background: transparent;
   color: var(--md-sys-color-on-surface);
   font-family: inherit;
   font-size: 14px;
   font-weight: 500;
   cursor: pointer;
   anchor-name: --ember-project-switch;
+}
+
+/* Filled while its list is open. */
+.ember-header:has(.ember-project-menu:popover-open) .ember-project-switch {
+  background: var(--md-sys-color-secondary-container);
 }
 
 .ember-project-switch svg {
@@ -328,6 +333,8 @@
 
   .ember-project-switch {
     height: 48px;
+    padding: 0 8px;
+    border-color: transparent;
     font-size: 16px;
   }
 
