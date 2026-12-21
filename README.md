@@ -21,7 +21,7 @@ For the development workflow and the rules for contributors and agents, see [AGE
 - Rust `1.99.1` (`rustfmt`, `clippy`, and `wasm32-unknown-unknown` target; configured via `rust-toolchain.toml`)
 - Firebase CLI (`npm install -g firebase-tools`) + Java 25 or later for local Auth/Firestore Emulators
 - `weave` CLI, to build the browser package:
-  `cargo install --git https://github.com/chrischeng-c4/weave --rev d34a36f4ee9befa72110295d1e2514ab832bc629 --locked weave-cli`
+  `cargo install --git https://github.com/chrischeng-c4/weave --rev bae4eee6471d7305e229b826cdd894c643b86a0d --locked weave-cli`
 
 ## Local Development
 
@@ -54,6 +54,8 @@ This repository has only the app. Project IDs, infrastructure and deployment
 workflows belong in a separate private repository. The server reads its
 configuration from environment variables and from an optional JSON file at
 `EMBER_CONFIG_PATH`; see `crates/ember-infra/src/config.rs`.
+
+Deploy the whole package folder that `weave build` writes (`weave-manifest.json` and the hash folder), and the `public` folder. See [Weave upgrades](docs/design/weave-upgrades.md).
 
 Set `EMBER_ALLOWED_UIDS` (comma-separated) or `allowed_uids` in the config file to the Firebase Auth UIDs that may use the hub. Without a list, every signed-in user gets `403 Forbidden` and the server writes a warning at startup. Only emulator mode works without a list. This also applies to a local run that does not use the Auth emulator.
 
