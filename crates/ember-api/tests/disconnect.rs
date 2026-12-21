@@ -320,34 +320,29 @@ async fn one_source_cannot_crowd_out_the_others() {
     assert_eq!(within(late).await.unwrap(), 429);
 }
 
-/// A request for a known machine without its credential has the same limit.
+/// A request for a known machine without its credential is refused before the
+/// queue: it takes no place and uses none of the requests of its source.
 #[tokio::test]
 #[ignore = "needs the Firestore emulator"]
-async fn a_known_machine_id_without_a_credential_has_the_limit_too() {
+async fn a_known_machine_id_without_a_credential_takes_no_place() {
     let hub = hub_with(ClientIpFromRight::Position(1)).await;
     let (id, _) = machine(&hub).await;
     let gate = hub.repo.pause_next();
     let first = send_from(&hub.app, "192.0.2.1", None, &connection());
     within(gate.reached()).await;
-    let mut burst = JoinSet::new();
-    for _ in 0..10 {
+    for _ in 0..40 {
         let body = json!({
             "machine_name": "Mini",
             "machine_id": id,
             "credential_hash": hash_api_key(&Uuid::new_v4().to_string()),
         });
-        let call = send_from(&hub.app, "192.0.2.1", None, &body);
-        burst.spawn(async move { call.await.unwrap() });
-    }
-    for _ in 0..6 {
-        assert_eq!(within(burst.join_next()).await.unwrap().unwrap(), 429);
+        let refused = send_from(&hub.app, "192.0.2.1", None, &body);
+        assert_eq!(within(refused).await.unwrap(), 409);
     }
     gate.resume();
     assert_eq!(within(first).await.unwrap(), 201);
-    while let Some(status) = within(burst.join_next()).await {
-        let status = status.unwrap();
-        assert!((400..500).contains(&status) && status != 429, "{status}");
-    }
+    let next = send_from(&hub.app, "192.0.2.1", None, &connection());
+    assert_eq!(within(next).await.unwrap(), 201);
 }
 
 /// A source that has used its requests can still repeat one of them.
