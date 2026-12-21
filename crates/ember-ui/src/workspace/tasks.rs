@@ -125,7 +125,7 @@ fn render_archived_task(state: WorkspaceState, task: Task) -> View {
     );
     view! {
         <section class="ember-tasks">
-            <h2 id="ember-screen-title" tabindex="-1">"Tasks"</h2>
+            <h2 id="ember-screen-title" tabindex="-1">"Tasks & Approvals"</h2>
             <p class="ember-archive-notice" role="status">{text}</p>
             <div class="ember-task-grid">{task_card(state, task, true)}</div>
         </section>

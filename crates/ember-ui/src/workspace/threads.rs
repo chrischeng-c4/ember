@@ -490,8 +490,10 @@ fn render_thread_list(state: WorkspaceState) -> View {
                         }}
                     </span>
                     <span class="ember-thread-preview">{preview}</span>
-                    {project}
-                    <span class="ember-timestamp">{time}</span>
+                    <span class="ember-thread-item-foot">
+                        {project}
+                        <span class="ember-timestamp">{time}</span>
+                    </span>
                 </button>
             }
         })
@@ -608,6 +610,7 @@ fn render_active_thread(state: WorkspaceState) -> View {
     let reload_id = thread_id.clone();
     let copy_id = thread_id.clone();
     let archive_id = thread_id.clone();
+    let tag_id = thread_id.clone();
     // A memo, so a change of the lists does not draw the composer again.
     let archived =
         memo(move || thread_project(state, &archive_id).filter(|id| is_archived(state, id)));
@@ -629,15 +632,9 @@ fn render_active_thread(state: WorkspaceState) -> View {
                             .map(|t| t.title.clone())
                     });
                     let title = title.or(linked).unwrap_or_else(|| title_id.clone());
-                    let project = thread_project(state, &title_id).map_or(View::Empty, |id| {
-                        if is_archived(state, &id) {
-                            super::projects::name_tag(state, &id)
-                        } else {
-                            project_tag(state, &id)
-                        }
-                    });
-                    view! { <span>{title}</span>{project} }
+                    view! { <span>{title}</span> }
                 })}
+                {reactive_slot("div", "ember-stage-project", move || stage_tag(state, &tag_id))}
             </div>
             <button
                 type="button"
@@ -678,6 +675,17 @@ fn render_composer_or_archive(state: WorkspaceState, archived: Option<String>) -
         name_of(state, &project)
     );
     view! { <p class="ember-archive-notice" role="status">{text}</p> }
+}
+
+/// The project of the open thread, next to its title and not cut off with it.
+fn stage_tag(state: WorkspaceState, thread_id: &str) -> View {
+    thread_project(state, thread_id).map_or(View::Empty, |id| {
+        if is_archived(state, &id) {
+            super::projects::name_tag(state, &id)
+        } else {
+            project_tag(state, &id)
+        }
+    })
 }
 
 fn render_message_stream(state: WorkspaceState) -> View {

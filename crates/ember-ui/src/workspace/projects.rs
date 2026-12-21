@@ -12,15 +12,15 @@ use ember_domain::{
 };
 use weave::{View, el, view};
 use weave_surface::{
-    ButtonAction, ButtonAppearance, ButtonOptions, ProgressIndicatorOptions, SelectOptions,
-    TextFieldKind, TextFieldOptions, WeaveHandler, button, linear_progress, select, text_field,
+    ButtonAction, ButtonAppearance, ButtonOptions, SelectOptions, TextFieldKind, TextFieldOptions,
+    WeaveHandler, button, select, text_field,
 };
 
 use super::agents::load_agents;
 use super::icons::{self, outline};
 use super::memories::load_memories;
 use super::state::{AgentErrors, MemoryErrors, Tab, WorkspaceState};
-use super::threads::{load_messages, load_threads, select_thread};
+use super::threads::{load_messages, load_threads, select_thread, skeleton};
 use crate::bridge::{self, ApiError, encode_uri_component};
 use crate::reactive::reactive_slot;
 
@@ -825,12 +825,7 @@ fn render_project_list(state: WorkspaceState) -> View {
                 </div>
             };
         }
-        let progress = linear_progress(ProgressIndicatorOptions::linear(
-            "ember-projects-loading",
-            "Loading projects",
-        ))
-        .unwrap_or(View::Empty);
-        return view! { <div class="ember-project-loading">{progress}</div> };
+        return skeleton("Loading projects");
     }
     let list = active(state);
     let search = if list.len() > FILTER_ABOVE {
