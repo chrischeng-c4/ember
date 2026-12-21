@@ -3,10 +3,13 @@
 use chrono::{DateTime, Utc};
 use std::collections::{BTreeMap, BTreeSet};
 
-use ember_domain::{AgentProfile, ClientConfig, MemoryEntry, Message, Task, TaskStatus, Thread};
+use ember_domain::{
+    AgentProfile, ClientConfig, MemoryEntry, Message, Project, Task, TaskStatus, Thread,
+};
 use weave::{ReadSignal, WriteSignal, signal};
 
 use super::composer::Staged;
+use super::projects::Link;
 use crate::bridge::{self, AuthUser};
 
 /// What the access check said about the signed-in account.
@@ -87,6 +90,7 @@ pub(super) struct IssuedKeyBanner {
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub(super) struct AgentErrors {
     pub(super) name: Option<String>,
+    pub(super) project: Option<String>,
     pub(super) form: Option<String>,
 }
 
@@ -95,6 +99,7 @@ pub(super) struct AgentErrors {
 pub(super) struct MemoryErrors {
     pub(super) title: Option<String>,
     pub(super) summary: Option<String>,
+    pub(super) project: Option<String>,
     pub(super) form: Option<String>,
 }
 
@@ -153,6 +158,34 @@ pub(super) struct WorkspaceState {
     pub(super) manual_token: SignalPair<String>,
     pub(super) manual_name: SignalPair<String>,
     pub(super) token_error: SignalPair<Option<String>>,
+
+    // Projects.
+    /// Every project, archived ones too.
+    pub(super) projects: SignalPair<Vec<Project>>,
+    pub(super) projects_loaded: SignalPair<bool>,
+    pub(super) projects_failed: SignalPair<bool>,
+    pub(super) projects_requested: SignalPair<u64>,
+    pub(super) projects_applied: SignalPair<u64>,
+    /// What the person picked in the switcher; `None` is All projects.
+    pub(super) chosen_project: SignalPair<Option<String>>,
+    /// The text of the field that filters a long list of projects.
+    pub(super) project_search: SignalPair<String>,
+    /// What the forms have in their project field; empty is nothing.
+    pub(super) new_thread_project: SignalPair<String>,
+    pub(super) new_agent_project: SignalPair<String>,
+    pub(super) new_mem_project: SignalPair<String>,
+    pub(super) thread_project_error: SignalPair<Option<String>>,
+    /// What the address asked to open and is not open yet.
+    pub(super) pending_link: SignalPair<Option<Link>>,
+    /// The `?project=` next to a thread or task link.
+    pub(super) link_project: SignalPair<Option<String>>,
+    /// The server has been asked about the linked item.
+    pub(super) link_asked: SignalPair<bool>,
+    /// The project of each thread made on this page, by thread id.
+    pub(super) created_threads: SignalPair<BTreeMap<String, String>>,
+    /// A thread or task of an archived project, opened from a link.
+    pub(super) linked_thread: SignalPair<Option<Thread>>,
+    pub(super) linked_task: SignalPair<Option<Task>>,
 
     // Threads & messages.
     pub(super) threads: SignalPair<Vec<Thread>>,
@@ -272,6 +305,24 @@ impl WorkspaceState {
             manual_name: signal("Local Owner".to_owned()),
             token_error: signal(None),
 
+            projects: signal(Vec::new()),
+            projects_loaded: signal(false),
+            projects_failed: signal(false),
+            projects_requested: signal(0),
+            projects_applied: signal(0),
+            chosen_project: signal(None),
+            project_search: signal(String::new()),
+            new_thread_project: signal(String::new()),
+            new_agent_project: signal(String::new()),
+            new_mem_project: signal(String::new()),
+            thread_project_error: signal(None),
+            pending_link: signal(None),
+            link_project: signal(None),
+            link_asked: signal(false),
+            created_threads: signal(BTreeMap::new()),
+            linked_thread: signal(None),
+            linked_task: signal(None),
+
             threads: signal(Vec::new()),
             selected_thread_id: signal(None),
             messages: signal(Vec::new()),
@@ -361,6 +412,10 @@ impl WorkspaceState {
         }
         if old != tab {
             self.release_banner();
+        }
+        // The Tasks screen goes back to all tasks.
+        if self.linked_task.0.with_untracked(Option::is_some) {
+            self.linked_task.1.set(None);
         }
         self.active_tab.1.set(tab);
     }

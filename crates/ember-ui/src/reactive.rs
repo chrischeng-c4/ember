@@ -32,9 +32,29 @@ pub fn reactive_slot(
             *mounted.borrow_mut() = Some(handle);
         });
     });
-    #[cfg(not(target_arch = "wasm32"))]
+    #[cfg(all(not(target_arch = "wasm32"), not(test)))]
     let _ = render_fn;
+    #[cfg(all(not(target_arch = "wasm32"), test))]
+    let container = if EXPAND.get() {
+        container.child(render_fn())
+    } else {
+        container
+    };
     container.into()
+}
+
+#[cfg(test)]
+thread_local! {
+    static EXPAND: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// Renders `view` with the content of every slot, for tests of whole screens.
+#[cfg(test)]
+pub(crate) fn render_expanded(view: impl FnOnce() -> View) -> String {
+    EXPAND.set(true);
+    let html = weave::render(view()).html;
+    EXPAND.set(false);
+    html
 }
 
 #[cfg(test)]

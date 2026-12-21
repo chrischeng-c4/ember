@@ -1,0 +1,51 @@
+# Projects in the web UI
+
+The rules are in [Projects](../design/projects.md), section 5. This page says how the web UI keeps them and where it differs from the design.
+
+## When projects show
+
+With fewer than two active projects, nothing on any screen says anything about projects: no switcher, no tag, no field. This does not depend on `EMBER_PROJECTS`. A hub with two or more active projects shows them also when the flag is off, because a new thread, agent or memory needs one.
+
+## The choice
+
+- The browser keeps it for each account, in `localStorage` as `ember.project.<uid>`.
+- A last choice that is archived opens All projects and says so. One that is gone opens All projects without a word.
+- While the list is loading, the screens already show the last choice. If the list does not load, they show everything, and the switcher offers Retry.
+- An empty stored value counts as no choice.
+
+## Creating
+
+- Until the list has loaded, a new thread, agent or memory is not sent, because the page cannot name its project. The last choice is not used before the list confirms it. The message is "Projects are not loaded yet. Try again.", or after a failed load "Could not load projects. Use Retry in the project switcher, then try again."
+- With fewer than two active projects, the content goes to that project, without a field.
+- With two or more, a new memory names the open thread as its source only if the page knows that the thread is in the memory's project.
+
+## No wrong content after a switch
+
+The browser loads the content of all projects and filters it when it draws. A reply that arrives after a switch can therefore add only what the new choice shows. Besides that:
+
+- A switch closes a conversation that the new choice does not show, including one of an archived project opened from a link, and a new thread that is not yet in the list.
+- A thread that is created while another project is chosen is not opened. A notice says where it went.
+- An upload names the project of the thread of its draft.
+- A switch counts as leaving the Agents screen: a new API key is not shown in the other project, and a notice says to rotate it.
+
+## Links
+
+`?thread=` and `?task=` choose the project of the item and say "Switched to …". `?project=` alone chooses that project. A thread or task of an archived project opens read only, and the stored choice does not change. A link to nothing says so and changes nothing.
+
+## Keyboard and screen readers
+
+The switcher is a button that opens a popover: Enter or Space opens it, Escape closes it, and after a choice the focus goes back to the button. The button's name is "Project: …". The chosen entry has `aria-current`. Counts read "N need attention", and the dot "Another project needs attention".
+
+## Differences from the design
+
+| Design | Built | Reason |
+|---|---|---|
+| "New project" and "Manage projects" in the list | Left out | They belong to P5b. |
+| "Unarchive" next to the archived notice | Left out | P5b. |
+| Projects in the order General, then others | By name, then slug | The order of the API. |
+| Phone: "Assign to" opens a sheet "Agents in …" | The select as before | The list has only agents of the project. A sheet would need a component of its own. |
+| "Accepts tasks", "Not accepting tasks" | Left out | Agent enrollment. |
+| "No project" tag | Not reachable | Content without a project counts as General until P6. |
+| "No projects yet" | Not shown | See "When projects show". P5b decides how to reach the first new project. |
+
+The design gives an empty text only for Threads. The other three screens say "… has no tasks yet.", "… has no agents yet. Register one for this project." and "… has no memories yet."

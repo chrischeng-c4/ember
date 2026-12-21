@@ -13,6 +13,8 @@ pub(super) struct Staged {
     pub(super) key: u64,
     /// The thread whose draft holds the file.
     pub(super) thread_id: String,
+    /// The project of that thread, which the upload is stored in.
+    pub(super) project_id: Option<String>,
     pub(super) name: String,
     pub(super) size_bytes: u64,
     pub(super) status: UploadStatus,
@@ -229,6 +231,7 @@ mod tests {
         Staged {
             key: 1,
             thread_id: "t1".into(),
+            project_id: None,
             name: "報告.txt".into(),
             size_bytes: 3,
             status,

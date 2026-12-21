@@ -1,0 +1,413 @@
+/* Projects: the switcher in the header, its list, and the project of a card. */
+
+.ember-project-slot {
+  display: flex;
+  flex: 1;
+  min-width: 0;
+}
+
+/* Without a switcher the header is as it was. */
+.ember-project-slot:empty {
+  display: none;
+}
+
+.ember-project-switch {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  max-width: 280px;
+  min-width: 0;
+  height: 40px;
+  padding: 0 12px;
+  border: 1px solid var(--md-sys-color-outline);
+  border-radius: 8px;
+  background: transparent;
+  color: var(--md-sys-color-on-surface);
+  font-family: inherit;
+  font-size: 14px;
+  font-weight: 500;
+  cursor: pointer;
+  anchor-name: --ember-project-switch;
+}
+
+/* Filled while its list is open. */
+.ember-header:has(.ember-project-menu:popover-open) .ember-project-switch {
+  background: var(--md-sys-color-secondary-container);
+}
+
+.ember-project-switch svg {
+  flex: none;
+  width: 18px;
+  height: 18px;
+}
+
+.ember-project-switch-icon,
+.ember-project-dot-slot {
+  display: inline-flex;
+  flex: none;
+}
+
+.ember-project-dot-slot:empty {
+  display: none;
+}
+
+.ember-project-switch-name {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.ember-project-dot {
+  width: 8px;
+  height: 8px;
+  border-radius: 50%;
+  background: var(--md-sys-color-primary);
+}
+
+.ember-project-menu {
+  position: fixed;
+  inset: auto;
+  top: 60px;
+  left: 20px;
+  width: 320px;
+  max-height: calc(100dvh - 76px);
+  margin: 0;
+  padding: 8px;
+  overflow-y: auto;
+  border: 1px solid var(--md-sys-color-outline-variant);
+  border-radius: 12px;
+  background: var(--md-sys-color-surface-container);
+  color: var(--md-sys-color-on-surface);
+  box-shadow: 0 8px 24px rgb(0 0 0 / 0.5);
+}
+
+/* Under the button, where the browser can say where that is. */
+@supports (position-anchor: --ember-project-switch) {
+  .ember-project-menu {
+    position-anchor: --ember-project-switch;
+    top: calc(anchor(bottom) + 8px);
+    left: anchor(left);
+  }
+}
+
+.ember-project-menu-head {
+  display: none;
+}
+
+.ember-project-search:has(*) {
+  /* Room for the label on the outline. */
+  flex: none;
+  padding: 12px 0 8px;
+}
+
+.ember-project-search .sm-text-field {
+  width: 100%;
+  --sm-text-field-default-width: 100%;
+  --md-sys-color-surface: var(--md-sys-color-surface-container);
+}
+
+.ember-project-list {
+  display: flex;
+  flex-direction: column;
+}
+
+.ember-project-list hr {
+  width: 100%;
+  margin: 4px 0;
+  border: 0;
+  border-top: 1px solid var(--md-sys-color-outline-variant);
+}
+
+.ember-project-item {
+  display: flex;
+  flex: none;
+  align-items: center;
+  gap: 12px;
+  min-height: 48px;
+  padding: 4px 14px;
+  border: 0;
+  border-radius: 8px;
+  background: transparent;
+  color: var(--md-sys-color-on-surface);
+  font-family: inherit;
+  font-size: 14px;
+  text-align: left;
+  cursor: pointer;
+}
+
+.ember-project-item:hover {
+  background: var(--md-sys-color-surface-container-high);
+}
+
+.ember-project-item[aria-current="true"] {
+  background: var(--md-sys-color-secondary-container);
+}
+
+.ember-project-item:focus-visible {
+  outline-offset: -3px;
+}
+
+.ember-project-item svg {
+  flex: none;
+  width: 18px;
+  height: 18px;
+}
+
+.ember-project-item-name {
+  display: flex;
+  flex: 1;
+  flex-direction: column;
+  min-width: 0;
+}
+
+.ember-project-item-name > span {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.ember-project-slug {
+  color: var(--md-sys-color-on-surface-variant);
+  font-size: 12px;
+}
+
+.ember-project-count {
+  display: inline-flex;
+  flex: none;
+  align-items: center;
+  justify-content: center;
+  min-width: 20px;
+  height: 20px;
+  padding: 0 6px;
+  border-radius: 999px;
+  background: var(--md-sys-color-primary);
+  color: var(--md-sys-color-on-primary);
+  font-size: 11px;
+  font-weight: 500;
+}
+
+/* The states of the list: not there yet, or not loaded. */
+.ember-project-list .ember-load-failure {
+  justify-content: space-between;
+  margin: 0;
+  border-radius: 8px;
+  background: var(--md-sys-color-error-container);
+  color: var(--md-sys-color-on-error-container);
+}
+
+/* The project of a card, in All projects. */
+.ember-project-tag {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  /* Not stretched across a column. */
+  width: fit-content;
+  max-width: 100%;
+  min-width: 0;
+  height: 24px;
+  padding: 0 8px;
+  border: 1px solid var(--md-sys-color-outline);
+  border-radius: 8px;
+  color: var(--md-sys-color-on-surface-variant);
+  font-size: 12px;
+  font-weight: 500;
+  line-height: 16px;
+}
+
+.ember-project-tag svg {
+  flex: none;
+  width: 14px;
+  height: 14px;
+}
+
+.ember-project-tag span {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.ember-thread-item-foot {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  min-width: 0;
+}
+
+
+/* A field for the project takes the whole width, and the button follows. */
+.ember-new-thread-form:has(.ember-project-field) {
+  flex-wrap: wrap;
+  justify-content: flex-end;
+}
+
+.ember-new-thread-form:has(.ember-project-field) > * {
+  flex: 1 0 100%;
+}
+
+.ember-new-thread-form:has(.ember-project-field) > :last-child {
+  flex: 0 0 auto;
+}
+
+.ember-project-field .sm-select {
+  width: 100%;
+}
+
+.ember-project-field .sm-select select {
+  width: 100%;
+}
+
+.ember-project-field-error select {
+  border-color: var(--md-sys-color-error);
+}
+
+.ember-field-error {
+  padding: 4px 16px 0;
+  color: var(--md-sys-color-error);
+  font-size: 12px;
+  line-height: 16px;
+}
+
+.ember-empty-actions {
+  display: flex;
+  flex-wrap: wrap;
+  justify-content: center;
+  gap: 8px;
+  padding-top: 8px;
+}
+
+.ember-archive-notice {
+  margin: 12px 20px;
+  padding: 14px 16px;
+  border-radius: 8px;
+  background: var(--md-sys-color-secondary-container);
+  color: var(--md-sys-color-on-secondary-container);
+  font-size: 14px;
+}
+
+.ember-tasks .ember-archive-notice {
+  margin-inline: 0;
+}
+
+.ember-strangers:empty {
+  display: none;
+}
+
+.ember-stranger {
+  padding: 0 16px;
+  color: var(--md-sys-color-on-surface-variant);
+  font-size: 12px;
+  line-height: 16px;
+}
+
+.ember-no-agents {
+  display: flex;
+  flex-direction: column;
+  align-items: flex-start;
+  gap: 8px;
+  color: var(--md-sys-color-on-surface-variant);
+  font-size: 12px;
+}
+
+.ember-no-agents select {
+  align-self: stretch;
+  min-height: 56px;
+  min-width: 220px;
+  padding: 0 12px;
+  border: 1px solid var(--md-sys-color-outline-variant);
+  border-radius: 4px;
+  background: transparent;
+  color: var(--md-sys-color-on-surface-variant);
+  font-family: inherit;
+  font-size: 16px;
+}
+
+@media (max-width: 860px) {
+  /* The switcher takes the place of the app name. */
+  .ember-header:has(.ember-project-switch) :is(.ember-brand-name, .ember-badge) {
+    display: none;
+  }
+
+  .ember-header:has(.ember-project-switch) .ember-brand {
+    flex: 1;
+  }
+
+  .ember-project-switch {
+    height: 48px;
+    padding: 0 8px;
+    border-color: transparent;
+    font-size: 16px;
+  }
+
+  /* A sheet from the bottom. */
+  .ember-project-menu {
+    top: auto;
+    bottom: 0;
+    left: 0;
+    width: 100%;
+    max-width: 100%;
+    max-height: 80dvh;
+    padding: 12px 12px calc(12px + env(safe-area-inset-bottom));
+    border: 0;
+    border-radius: 24px 24px 0 0;
+  }
+
+  .ember-project-menu::backdrop {
+    background: rgb(0 0 0 / 0.5);
+  }
+
+  .ember-project-menu-head {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    padding: 4px 0 4px 12px;
+  }
+
+  .ember-project-menu-head h2 {
+    font-size: 22px;
+    font-weight: 400;
+  }
+
+  .ember-project-menu-head button {
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    width: 48px;
+    height: 48px;
+    border: 0;
+    border-radius: 50%;
+    background: transparent;
+    color: var(--md-sys-color-on-surface);
+    cursor: pointer;
+  }
+
+  .ember-project-menu-head svg {
+    width: 22px;
+    height: 22px;
+  }
+
+  .ember-project-item {
+    min-height: 56px;
+  }
+}
+
+.ember-stage-project {
+  display: flex;
+  flex: 0 1 auto;
+  min-width: 0;
+  max-width: 45%;
+}
+
+.ember-stage-project:empty {
+  display: none;
+}
+
+/* The title and the tag share a line; without a tag the header is as it was. */
+.ember-stage-title:has(.ember-stage-project > *) {
+  flex-direction: row;
+  align-items: center;
+  gap: 8px;
+}
+
+.ember-stage-title:has(.ember-stage-project > *) .ember-stage-name {
+  min-width: 0;
+}

@@ -12,6 +12,7 @@ use weave_surface::{
 
 use super::confirm::{open_confirm, render_confirm};
 use super::icons::{self, outline};
+use super::projects::{NoProject, empty_text, project_field, project_for_new, project_tag, shows};
 use super::shared::{
     failure_message, form_alert, form_dialog, new_button, parse_csv_list, screen_header,
 };
@@ -33,13 +34,17 @@ pub(super) fn load_agents(state: WorkspaceState) {
     });
 }
 
-fn begin_agents_load(state: WorkspaceState) -> u64 {
+pub(super) fn begin_agents_load(state: WorkspaceState) -> u64 {
     let seq = state.agents_requested.0.get_untracked() + 1;
     state.agents_requested.1.set(seq);
     seq
 }
 
-fn apply_agents(state: WorkspaceState, seq: u64, reply: Result<Vec<AgentProfile>, ApiError>) {
+pub(super) fn apply_agents(
+    state: WorkspaceState,
+    seq: u64,
+    reply: Result<Vec<AgentProfile>, ApiError>,
+) {
     // A slow reply must not undo a newer one.
     if seq <= state.agents_applied.0.get_untracked() {
         return;
@@ -84,6 +89,14 @@ pub(super) fn apply_presence(state: WorkspaceState, changed: Vec<(String, serde_
     }
 }
 
+/// Shows the form for a new agent, once the Agents screen is drawn.
+pub(super) fn open_agent_form() {
+    bridge::after(0, || {
+        bridge::show_modal(DIALOG_ID);
+        bridge::focus(NAME_ID);
+    });
+}
+
 /// Forgets what belongs to the user who signs out.
 pub(super) fn reset_agents(state: WorkspaceState) {
     state.session.1.update(|n| *n += 1);
@@ -106,6 +119,7 @@ fn clear_agent_form(state: WorkspaceState) {
     state.new_agent_name.1.set(String::new());
     state.new_agent_desc.1.set(String::new());
     state.new_agent_caps.1.set(String::new());
+    state.new_agent_project.1.set(String::new());
     state.new_agent_nonce.1.update(|n| *n += 1);
 }
 
@@ -163,7 +177,8 @@ pub(super) fn show_key(state: WorkspaceState, ticket: Ticket, agent: &AgentProfi
         || state.active_tab.0.get_untracked() != Tab::Agents
     {
         state.set_lasting_notice(format!(
-            "A new API key for {} was not shown because you left the Agents screen. \
+            "A new API key for {} was not shown because you left the Agents screen or \
+             switched projects. \
              Rotate the key to get another one.",
             agent.name
         ));
@@ -307,6 +322,12 @@ fn render_agent_form(state: WorkspaceState) -> View {
             state.new_agent_name,
             errors.name.as_deref(),
         ))
+        .child(project_field(
+            state,
+            "ember-agent-project",
+            state.new_agent_project,
+            errors.project.as_deref(),
+        ))
         .child(field(
             "ember-agent-caps",
             "capabilities",
@@ -344,24 +365,35 @@ fn render_agent_form(state: WorkspaceState) -> View {
 }
 
 /// Checks the form and marks it as being sent. `None` if nothing is to be sent.
-fn begin_create(state: WorkspaceState) -> Option<(CreateAgentRequest, Ticket)> {
+pub(super) fn begin_create(state: WorkspaceState) -> Option<(CreateAgentRequest, Ticket)> {
     if state.agent_creating.0.get_untracked() {
         return None;
     }
     let name = state.new_agent_name.0.get_untracked().trim().to_owned();
-    if name.is_empty() {
+    let project = project_for_new(state, &state.new_agent_project.0.get_untracked());
+    if name.is_empty() || project.is_err() {
         state.agent_errors.1.set(AgentErrors {
-            name: Some("Agent name is required.".into()),
-            form: None,
+            name: name.is_empty().then(|| "Agent name is required.".into()),
+            project: (project == Err(NoProject::NotChosen))
+                .then(|| "Choose a project for this agent.".into()),
+            form: project
+                .as_ref()
+                .err()
+                .filter(|why| **why != NoProject::NotChosen)
+                .map(|why| why.message().into()),
         });
-        bridge::focus(NAME_ID);
+        bridge::focus(if name.is_empty() {
+            NAME_ID
+        } else {
+            "ember-agent-project"
+        });
         return None;
     }
     state.clear_error();
     state.agent_errors.1.set(AgentErrors::default());
     state.agent_creating.1.set(true);
     let request = CreateAgentRequest {
-        project_id: None,
+        project_id: project.ok(),
         name,
         description: state.new_agent_desc.0.get_untracked().trim().to_owned(),
         capabilities: parse_csv_list(&state.new_agent_caps.0.get_untracked()),
@@ -383,7 +415,7 @@ fn create_agent(state: WorkspaceState) {
     });
 }
 
-fn apply_created(
+pub(super) fn apply_created(
     state: WorkspaceState,
     ticket: Ticket,
     reply: Result<CreateAgentResponse, ApiError>,
@@ -409,11 +441,13 @@ fn apply_created(
                 state.set_error(failure_message("Create agent", &err));
             } else if err.status == 400 && err.message.contains("name") {
                 state.agent_errors.1.set(AgentErrors {
+                    project: None,
                     name: Some(err.message),
                     form: None,
                 });
             } else {
                 state.agent_errors.1.set(AgentErrors {
+                    project: None,
                     name: None,
                     form: Some(failure_message("Create agent", &err)),
                 });
@@ -431,10 +465,20 @@ fn render_agent_status(state: WorkspaceState) -> View {
             retry_agents(state);
         });
     }
-    if state.agents.0.with(Vec::is_empty) {
-        empty_state(icons::AGENTS, None, "No agents registered yet.")
-    } else {
+    let any = state
+        .agents
+        .0
+        .get()
+        .iter()
+        .any(|a| shows(state, &a.project_id));
+    if any {
         View::Empty
+    } else if let Some(text) =
+        empty_text(state, "has no agents yet. Register one for this project.")
+    {
+        empty_state(icons::AGENTS, None, text)
+    } else {
+        empty_state(icons::AGENTS, None, "No agents registered yet.")
     }
 }
 
@@ -449,6 +493,7 @@ fn render_agent_cards(state: WorkspaceState) -> View {
             .0
             .get()
             .into_iter()
+            .filter(|agent| shows(state, &agent.project_id))
             .map(|agent| {
                 let seen = state
                     .agent_presence
@@ -517,6 +562,7 @@ fn render_agent_card(
         .iter()
         .map(|c| view! { <span class="ember-tag">{c.clone()}</span> })
         .collect();
+    let project = project_tag(state, &agent.project_id);
     let description = if agent.description.is_empty() {
         View::Empty
     } else {
@@ -537,7 +583,7 @@ fn render_agent_card(
                 <span class="ember-tag ember-tag-mono">{format!("Key: {}...", agent.key_prefix)}</span>
                 <span class="ember-tag"><span>{polled}</span></span>
             </div>
-            <div class="ember-tags">{caps}</div>
+            <div class="ember-tags">{project}{caps}</div>
             <div class="ember-item-foot">
                 <span class="ember-timestamp">{time_view(agent.created_at)}</span>
                 {actions}
@@ -578,6 +624,8 @@ mod tests {
 
     fn loaded(agents: Vec<AgentProfile>) -> WorkspaceState {
         let state = WorkspaceState::new();
+        // Creating needs the project list; none stored means General.
+        state.projects_loaded.1.set(true);
         state.active_tab.1.set(Tab::Agents);
         let seq = begin_agents_load(state);
         apply_agents(state, seq, Ok(agents));

@@ -1,7 +1,7 @@
 //! Workspace frame: header, banners and navigation around the four screens.
 
 use ember_domain::{DevicePlatform, RegisterDeviceRequest, Task, TaskStatus, Thread};
-use weave::{View, el, view};
+use weave::{View, el, memo, view};
 use weave_surface::{
     BannerOptions, BannerSeverity, ButtonAction, ButtonAppearance, ButtonOptions,
     IconButtonOptions, MaterialSymbol, MenuOptions, MenuPlacement, ProgressIndicatorOptions,
@@ -13,6 +13,7 @@ use weave_surface::{
 use super::agents::render_agents_tab;
 use super::icons::{self, logo, outline};
 use super::memories::render_memories_tab;
+use super::projects::{has_switcher, render_switcher, shows};
 use super::state::{Access, Hold, Tab, WorkspaceState};
 use super::tasks::render_tasks_tab;
 use super::threads::render_threads_tab;
@@ -27,12 +28,22 @@ pub(super) fn render_header(app_name: String, state: WorkspaceState) -> View {
         None => "Connecting".to_owned(),
     };
 
+    // Drawn again only when it comes or goes, so an open list stays open.
+    let switcher = memo(move || has_switcher(state));
+
     view! {
         <header class="ember-header">
             <div class="ember-brand">
                 {logo()}
                 <span class="ember-brand-name">{app_name}</span>
                 <span class="ember-badge">{badge_text}</span>
+                {reactive_slot("div", "ember-project-slot", move || {
+                    if switcher.get() && state.access.0.get() == Access::Allowed {
+                        weave::untrack(|| render_switcher(state))
+                    } else {
+                        View::Empty
+                    }
+                })}
             </div>
             {reactive_slot("div", "ember-header-actions", move || {
                 render_header_actions(state)
@@ -416,14 +427,15 @@ fn unread_threads_count(state: WorkspaceState) -> usize {
     let Some(uid) = uid else {
         return 0;
     };
-    state
-        .threads
-        .0
-        .with(|list| count_unread_threads(list, &uid))
+    let mut threads = state.threads.0.get();
+    threads.retain(|t| shows(state, &t.project_id));
+    count_unread_threads(&threads, &uid)
 }
 
 fn pending_approvals_count(state: WorkspaceState) -> usize {
-    state.tasks.0.with(|list| count_pending_approvals(list))
+    let mut tasks = state.tasks.0.get();
+    tasks.retain(|t| shows(state, &t.project_id));
+    count_pending_approvals(&tasks)
 }
 
 /// Counts threads marked unread for `uid`.

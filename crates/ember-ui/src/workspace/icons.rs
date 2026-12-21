@@ -32,6 +32,9 @@ pub(super) const TASKS: &str =
 pub(super) const AGENTS: &str = "M8 8h8a3 3 0 0 1 3 3v5a3 3 0 0 1-3 3H8a3 3 0 0 1-3-3v-5\
 a3 3 0 0 1 3-3zM12 4v4M9 13v1.5M15 13v1.5M3 12.5v2M21 12.5v2";
 pub(super) const MEMORIES: &str = "M6 4h10.5A1.5 1.5 0 0 1 18 5.5V20l-6-3.5L6 20zM9 8.5h6";
+pub(super) const FOLDER: &str = "M3.5 7A1.5 1.5 0 0 1 5 5.5h4.2l2 2.5H19a1.5 1.5 0 0 1 1.5 1.5v8A1.5 1.5 0 0 1 19 19H5a1.5 1.5 0 0 1-1.5-1.5z";
+pub(super) const GRID: &str =
+    "M4.5 4.5h6v6h-6zM13.5 4.5h6v6h-6zM4.5 13.5h6v6h-6zM13.5 13.5h6v6h-6z";
 pub(super) const CHEVRON: &str = "m6 9.5 6 6 6-6";
 pub(super) const REFRESH: &str = "M19.5 12a7.5 7.5 0 1 1-2.3-5.4M19.5 4.5v4h-4";
 pub(super) const BACK: &str = "m14.5 5-7 7 7 7M8 12h12";
