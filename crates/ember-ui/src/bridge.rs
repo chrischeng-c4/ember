@@ -903,6 +903,11 @@ pub mod test_dom {
             const { RefCell::new(std::collections::BTreeMap::new()) };
     }
 
+    /// The project of each upload that was started, in order.
+    pub fn uploads() -> Vec<String> {
+        Vec::new()
+    }
+
     pub fn stored(key: &str) -> Option<String> {
         STORED.with_borrow(|s| s.get(key).cloned())
     }

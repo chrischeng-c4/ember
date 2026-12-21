@@ -14,6 +14,7 @@ use super::agents::{
     apply_agents, apply_created, begin_agents_load, begin_create, render_agents_tab,
 };
 use super::composer::Staged;
+use super::forget_user;
 use super::memories::{apply_memories, begin_memories_load, begin_save, render_memories_tab};
 use super::projects::{
     Link, apply_linked_task, apply_linked_thread, apply_projects, begin_projects_load, choose,
@@ -913,4 +914,147 @@ fn switching_leaves_a_new_thread_that_the_list_does_not_have_yet() {
         state.selected_thread_id.0.get_untracked().as_deref(),
         Some("t-billing")
     );
+}
+
+/// Fills the three forms and tries to create from each.
+fn try_to_create(state: WorkspaceState) {
+    state.new_agent_name.1.set("Helper".into());
+    state.new_mem_title.1.set("Note".into());
+    state.new_mem_summary.1.set("Text".into());
+    assert!(new_thread_request(state, "Plan".into()).is_none(), "thread");
+    assert!(begin_create(state).is_none(), "agent");
+    assert!(begin_save(state).is_none(), "memory");
+}
+
+fn assert_all_three_say(state: WorkspaceState, message: &str) {
+    assert_eq!(
+        state.error_banner.0.get_untracked().as_deref(),
+        Some(message)
+    );
+    assert_eq!(
+        state.agent_errors.0.get_untracked().form.as_deref(),
+        Some(message)
+    );
+    assert_eq!(
+        state.memory_errors.0.get_untracked().form.as_deref(),
+        Some(message)
+    );
+}
+
+#[test]
+fn nothing_is_created_before_the_projects_are_loaded() {
+    let state = signed_in();
+    // The last choice is not confirmed yet, so it is not used.
+    bridge::test_dom::store("ember.project.user-a", Some(ATLAS));
+    restore_choice(state, "user-a");
+    begin_projects_load(state);
+    try_to_create(state);
+    assert_all_three_say(state, "Projects are not loaded yet. Try again.");
+}
+
+#[test]
+fn nothing_is_created_when_the_projects_did_not_load() {
+    let state = signed_in();
+    let seq = begin_projects_load(state);
+    apply_projects(
+        state,
+        seq,
+        Err(ApiError {
+            status: 500,
+            code: "INTERNAL".into(),
+            message: "broken".into(),
+        }),
+    );
+    try_to_create(state);
+    assert_all_three_say(
+        state,
+        "Could not load projects. Use Retry in the project switcher, then try again.",
+    );
+}
+
+#[test]
+fn with_one_project_everything_is_created_in_it() {
+    let state = signed_in();
+    load_projects(state, vec![general()]);
+    state.new_agent_name.1.set("Helper".into());
+    state.new_mem_title.1.set("Note".into());
+    state.new_mem_summary.1.set("Text".into());
+    let thread = new_thread_request(state, "Plan".into()).expect("sent");
+    let (agent, _) = begin_create(state).expect("sent");
+    let (memory, _) = begin_save(state).expect("sent");
+    for project in [thread.project_id, agent.project_id, memory.project_id] {
+        assert_eq!(project.as_deref(), Some("default"));
+    }
+}
+
+fn pick_file(state: WorkspaceState) {
+    stage_files(
+        state,
+        vec![PickedFile {
+            key: 7,
+            name: "a.txt".into(),
+            size_bytes: 3,
+        }],
+    );
+}
+
+#[test]
+fn an_upload_right_after_a_new_thread_uses_its_project() {
+    let state = hub();
+    choose(state, Some(ATLAS.into()));
+    let session = state.session.0.get_untracked();
+    // The list does not have the new thread yet.
+    apply_new_thread(state, session, Ok(thread("t-new", ATLAS, false)));
+    pick_file(state);
+    let staged: Vec<Staged> = state.staged.0.get_untracked();
+    assert_eq!(staged[0].project_id.as_deref(), Some(ATLAS));
+}
+
+#[test]
+fn an_upload_sends_the_project_of_its_thread_to_the_server() {
+    let state = hub();
+    choose(state, Some(ATLAS.into()));
+    pick_file(state);
+    assert_eq!(bridge::test_dom::uploads(), [ATLAS]);
+}
+
+#[test]
+fn an_empty_stored_choice_is_no_choice() {
+    let state = signed_in();
+    bridge::test_dom::store("ember.project.user-a", Some(""));
+    restore_choice(state, "user-a");
+    load_projects(state, vec![atlas(), billing(), general()]);
+    assert_eq!(chosen(state), None);
+}
+
+#[test]
+fn a_memory_has_no_source_thread_when_the_project_of_the_thread_is_unknown() {
+    let state = hub();
+    choose(state, Some(ATLAS.into()));
+    state.selected_thread_id.1.set(Some("t-unknown".into()));
+    state.new_mem_title.1.set("Note".into());
+    state.new_mem_summary.1.set("Text".into());
+    let (saved, _) = begin_save(state).expect("sent");
+    assert_eq!(saved.source_thread_id, None);
+}
+
+#[test]
+fn with_one_project_a_memory_keeps_a_thread_that_the_list_does_not_have() {
+    let state = signed_in();
+    load_projects(state, vec![general()]);
+    state.selected_thread_id.1.set(Some("t-unknown".into()));
+    state.new_mem_title.1.set("Note".into());
+    state.new_mem_summary.1.set("Text".into());
+    let (saved, _) = begin_save(state).expect("sent");
+    assert_eq!(saved.source_thread_id.as_deref(), Some("t-unknown"));
+}
+
+#[test]
+fn signing_out_forgets_a_link_that_is_not_open_yet() {
+    let state = signed_in();
+    state.link_project.1.set(Some(ATLAS.into()));
+    open_link(state, Link::Thread("t-atlas".into()));
+    forget_user(state);
+    assert_eq!(state.pending_link.0.get_untracked(), None);
+    assert_eq!(state.link_project.0.get_untracked(), None);
 }
