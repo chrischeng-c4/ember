@@ -4,7 +4,7 @@
 //! Two endpoints need no sign-in, so nothing here echoes a body or puts a code,
 //! a credential or a hash into an error or a log.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::net::{IpAddr, SocketAddr};
 use std::sync::{Arc, Mutex, PoisonError};
 
@@ -78,6 +78,12 @@ struct Remembered {
     /// Requests that this instance has stored for a source in the present
     /// window.
     stored: Table<u32>,
+    /// Credential hashes of stored requests that were sent again less than 5
+    /// seconds ago.
+    repeated: Table<()>,
+    /// Credential hashes of the requests that run or wait. It has no more
+    /// entries than the queues have places.
+    waiting: HashSet<String>,
 }
 
 /// A place in a queue. Dropping it gives the place back.
@@ -85,9 +91,25 @@ struct Place<'a> {
     memory: &'a Memory,
     renewal: bool,
     source: Option<String>,
+    hash: Option<String>,
 }
 
 impl Place<'_> {
+    /// A request is in a queue only once. Before the first one is stored there
+    /// is nothing to answer the second one with.
+    fn only(mut self, credential_hash: &str) -> Result<Self, DomainError> {
+        if !self
+            .memory
+            .lock()
+            .waiting
+            .insert(credential_hash.to_owned())
+        {
+            return Err(limited(Limit::Status, poll_interval()));
+        }
+        self.hash = Some(credential_hash.to_owned());
+        Ok(self)
+    }
+
     /// Waits until the requests before this one in its queue are over.
     async fn turn(&self) -> tokio::sync::MutexGuard<'_, ()> {
         if self.renewal {
@@ -105,6 +127,9 @@ impl Drop for Place<'_> {
             memory.queued_renewals -= 1;
         } else {
             memory.queued_new -= 1;
+        }
+        if let Some(hash) = &self.hash {
+            memory.waiting.remove(hash);
         }
         let Some(source) = &self.source else { return };
         if let Some(count) = memory.in_flight.get_mut(source) {
@@ -238,7 +263,25 @@ impl Memory {
             memory: self,
             renewal,
             source: source.map(str::to_owned),
+            hash: None,
         })
+    }
+
+    /// Before a stored request is read for a repeat.
+    fn check_repeated(&self, hash: &str, now: DateTime<Utc>) -> Result<(), DomainError> {
+        match self.lock().repeated.until(hash, now) {
+            Some(until) => Err(limited(Limit::Status, until - now)),
+            None => Ok(()),
+        }
+    }
+
+    /// One answer to a repeat for each credential in 5 seconds.
+    fn count_repeated(&self, hash: &str, now: DateTime<Utc>) -> Result<(), DomainError> {
+        let until = now + poll_interval();
+        match self.lock().repeated.entry(hash, now, until) {
+            Some(()) => Ok(()),
+            None => Err(limited(Limit::Status, poll_interval())),
+        }
     }
 
     /// Counts a request that was stored for `source`.
@@ -492,6 +535,42 @@ fn new_request(body: &Bytes, old: Option<&Credential>) -> Result<NewMachineReque
     })
 }
 
+/// What needs no turn in a queue: a request that is stored already, and one
+/// for a known machine id without a credential. The transaction checks both
+/// again.
+async fn before_the_queue(
+    state: &AppState,
+    new: &NewMachineRequest,
+    now: DateTime<Utc>,
+) -> Result<Option<MachineRequest>, DomainError> {
+    let hash = &new.credential_hash;
+    state.machines.check_repeated(hash, now)?;
+    let stored = state.repo.machine_request(hash).await?;
+    if let Some(stored) = stored.filter(|stored| !stored.deleted(now)) {
+        state.machines.count_repeated(hash, now)?;
+        return if new.repeats(&stored) {
+            Ok(Some(stored))
+        } else {
+            Err(DomainError::Conflict(
+                "another request has this credential".into(),
+            ))
+        };
+    }
+    if new.old_hash.is_none() && state.repo.machine(&new.machine_id).await?.is_some() {
+        return Err(EnrollmentError::MachineExists.into());
+    }
+    Ok(None)
+}
+
+fn code_view(status: StatusCode, request: &MachineRequest) -> (StatusCode, Json<CodeView>) {
+    let view = CodeView {
+        user_code: show_user_code(&request.user_code),
+        expires_at: request.expires_at,
+        interval_secs: POLL_INTERVAL_SECS,
+    };
+    (status, Json(view))
+}
+
 /// `POST /machine-requests`: without a sign-in, or with the old credential.
 pub async fn create_request(
     State(state): State<Arc<AppState>>,
@@ -518,9 +597,13 @@ pub async fn create_request(
     for &(limit, key) in &limits {
         state.machines.check_full(limit, key, now)?;
     }
+    if let Some(stored) = before_the_queue(&state, &new, now).await? {
+        return Ok(code_view(StatusCode::OK, &stored));
+    }
     let place = state
         .machines
-        .enter(old.is_some(), source.as_deref(), now)?;
+        .enter(old.is_some(), source.as_deref(), now)?
+        .only(&new.credential_hash)?;
     let _turn = place.turn().await;
     // What was true before the wait may not be now.
     let now = (state.clock)();
@@ -566,14 +649,7 @@ pub async fn create_request(
     } else {
         StatusCode::OK
     };
-    Ok((
-        status,
-        Json(CodeView {
-            user_code: show_user_code(&request.user_code),
-            expires_at: request.expires_at,
-            interval_secs: POLL_INTERVAL_SECS,
-        }),
-    ))
+    Ok(code_view(status, &request))
 }
 
 /// What a machine sees of itself. Apart from this it can read nothing.
@@ -1107,3 +1183,6 @@ mod tests {
         ask("c", "new", 60).unwrap();
     }
 }
+
+#[cfg(test)]
+mod request_tests;

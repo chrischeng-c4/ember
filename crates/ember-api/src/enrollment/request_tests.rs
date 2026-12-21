@@ -1,0 +1,303 @@
+//! Requests for a connection that are sent again (section 3.3). The order is
+//! fixed by holding the turn of a queue, not by time.
+
+use std::future::Future;
+use std::pin::Pin;
+use std::sync::{Arc, Mutex};
+
+use axum::body::Bytes;
+use axum::extract::State;
+use axum::http::{HeaderMap, StatusCode};
+use chrono::{DateTime, Duration, TimeZone, Utc};
+use ember_domain::enrollment::Verdict;
+use ember_domain::{ClientIpFromRight, DEFAULT_PROJECT_ID, DomainError, Enrollment, hash_api_key};
+use ember_infra::{
+    AgentAuth, EmberInfra, EmberRuntimeConfig, EnrollmentStore, HumanAuth, InMemoryRepository,
+    LocalArtifactStore, ProjectStore, RecordingNotifier,
+};
+use serde_json::json;
+use uuid::Uuid;
+
+use super::{CodeView, create_request, normalize_user_code};
+use crate::error::ApiError;
+use crate::state::AppState;
+
+struct Hub {
+    state: Arc<AppState>,
+    repo: InMemoryRepository,
+    time: Arc<Mutex<DateTime<Utc>>>,
+}
+
+async fn hub(ip: ClientIpFromRight) -> Hub {
+    let repo = InMemoryRepository::new();
+    repo.ensure_default_project(Utc::now()).await.unwrap();
+    repo.ensure_project_counter().await.unwrap();
+    let data_dir = std::env::temp_dir().join(format!("ember-requests-{}", Uuid::new_v4()));
+    let config = EmberRuntimeConfig {
+        project_id: "demo-ember".into(),
+        region: "asia-east1".into(),
+        allowed_uids: vec!["demo-user-a".into()],
+        artifact_bucket: None,
+        local_data_dir: data_dir.clone(),
+        config_path: None,
+        app_check_project_number: None,
+        app_check_site_key: None,
+        firestore_emulator_host: None,
+        firestore_database: "(default)".into(),
+        firebase_auth_emulator_host: Some("127.0.0.1:9099".into()),
+        port: 8080,
+        firebase_api_key: String::new(),
+        firebase_auth_domain: String::new(),
+        firebase_storage_bucket: String::new(),
+        firebase_messaging_sender_id: String::new(),
+        firebase_app_id: String::new(),
+        vapid_key: None,
+        demo_users: Vec::new(),
+        use_in_memory_repo: true,
+        projects_enabled: true,
+        enrollment: Enrollment::On,
+        client_ip_from_right: Some(ip),
+    };
+    let client_config = config.client_config();
+    let infra = EmberInfra {
+        config,
+        repo: Arc::new(repo.clone()),
+        artifacts: Arc::new(LocalArtifactStore::new(&data_dir)),
+        push: Arc::new(RecordingNotifier::new()),
+        human_auth: HumanAuth::new("demo-ember", &["demo-user-a".to_owned()], true).expect("auth"),
+        agent_auth: AgentAuth::new(),
+        client_config,
+    };
+    let time = Arc::new(Mutex::new(
+        Utc.with_ymd_and_hms(2027, 1, 10, 12, 0, 0).unwrap(),
+    ));
+    let clock = Arc::clone(&time);
+    let state = AppState::from_infra(infra).with_clock(Arc::new(move || *clock.lock().unwrap()));
+    Hub {
+        state: Arc::new(state),
+        repo,
+        time,
+    }
+}
+
+#[derive(Clone)]
+struct Machine {
+    id: String,
+    secret: String,
+}
+
+impl Machine {
+    fn new() -> Self {
+        Self::of(Uuid::new_v4().simple().to_string())
+    }
+
+    /// A new credential of the machine `id`.
+    fn of(id: String) -> Self {
+        let tail = format!("{}{}", Uuid::new_v4().simple(), Uuid::new_v4().simple());
+        Self {
+            secret: format!("emm_{id}_{tail}"),
+            id,
+        }
+    }
+}
+
+type Answer = Result<(StatusCode, axum::Json<CodeView>), ApiError>;
+type Sent = Pin<Box<dyn Future<Output = Answer> + Send>>;
+
+impl Hub {
+    fn send(&self, machine: &Machine, old: Option<&Machine>, forwarded: Option<&str>) -> Sent {
+        let mut headers = HeaderMap::new();
+        if let Some(old) = old {
+            let value = format!("Bearer {}", old.secret);
+            headers.insert("authorization", value.parse().unwrap());
+        }
+        if let Some(forwarded) = forwarded {
+            headers.insert("x-forwarded-for", forwarded.parse().unwrap());
+        }
+        let body = json!({
+            "machine_name": "Build Mini",
+            "machine_id": machine.id,
+            "credential_hash": hash_api_key(&machine.secret),
+        });
+        Box::pin(tokio::task::unconstrained(create_request(
+            State(Arc::clone(&self.state)),
+            headers,
+            Bytes::from(body.to_string()),
+        )))
+    }
+
+    fn pass(&self, time: Duration) {
+        *self.time.lock().unwrap() += time;
+    }
+
+    /// A machine that the owner approved.
+    async fn connected(&self) -> Machine {
+        let machine = Machine::new();
+        let code = code_of(&self.send(&machine, None, None).await);
+        let verdict = Verdict {
+            approve: true,
+            uid: "demo-user-a".into(),
+            name: "Alex".into(),
+            days: None,
+            max_agents: None,
+            project_ids: vec![DEFAULT_PROJECT_ID.into()],
+            projects_version: None,
+        };
+        let now = *self.time.lock().unwrap();
+        self.repo
+            .decide_machine_request(&code, &verdict, &move || now)
+            .await
+            .unwrap();
+        machine
+    }
+}
+
+/// Runs `sent` as far as it goes without another one going on.
+async fn now_or_never(sent: &mut Sent) -> Option<Answer> {
+    tokio::select! {
+        biased;
+        answer = sent => Some(answer),
+        () = std::future::ready(()) => None,
+    }
+}
+
+#[track_caller]
+fn status_of(answer: &Answer) -> u16 {
+    match answer {
+        Ok((status, _)) => status.as_u16(),
+        Err(ApiError(refused)) => refused.status_code(),
+    }
+}
+
+#[track_caller]
+fn code_of(answer: &Answer) -> String {
+    match answer {
+        Ok((_, view)) => normalize_user_code(&view.user_code).unwrap(),
+        Err(ApiError(refused)) => panic!("refused: {refused}"),
+    }
+}
+
+fn error_code(answer: &Answer) -> String {
+    match answer {
+        Ok(_) => String::new(),
+        Err(ApiError(refused)) => DomainError::error_code(refused).to_owned(),
+    }
+}
+
+#[tokio::test]
+async fn a_request_sent_again_is_answered_once_in_5_seconds() {
+    let hub = hub(ClientIpFromRight::Off).await;
+    let machine = Machine::new();
+    let first = hub.send(&machine, None, None).await;
+    assert_eq!(status_of(&first), 201);
+    let again = hub.send(&machine, None, None).await;
+    assert_eq!((status_of(&again), code_of(&again)), (200, code_of(&first)));
+    hub.pass(Duration::seconds(4));
+    let soon = hub.send(&machine, None, None).await;
+    assert_eq!(
+        (status_of(&soon), error_code(&soon).as_str()),
+        (429, "RATE_LIMITED")
+    );
+    hub.pass(Duration::seconds(1));
+    assert_eq!(status_of(&hub.send(&machine, None, None).await), 200);
+}
+
+/// Many times the length of a queue, while another request runs: none of them
+/// waits, and a new request of somebody else still gets its turn.
+#[tokio::test]
+async fn requests_sent_again_leave_the_queue_to_new_ones() {
+    let hub = hub(ClientIpFromRight::Off).await;
+    let machine = Machine::new();
+    let first = hub.send(&machine, None, None).await;
+    assert_eq!(status_of(&first), 201);
+    let running = hub.state.machines.new_requests.lock().await;
+    let mut waiting = Vec::new();
+    for n in 0..40 {
+        let mut sent = hub.send(&machine, None, None);
+        match now_or_never(&mut sent).await {
+            Some(answer) if n == 0 => assert_eq!(code_of(&answer), code_of(&first)),
+            Some(answer) => assert_eq!(status_of(&answer), 429),
+            None => waiting.push(sent),
+        }
+    }
+    let other = Machine::new();
+    let mut new = hub.send(&other, None, None);
+    let early = now_or_never(&mut new).await;
+    assert!(early.is_none(), "a new request has to get a turn");
+    assert!(
+        waiting.is_empty(),
+        "{} requests sent again wait",
+        waiting.len()
+    );
+    drop(running);
+    assert_eq!(status_of(&new.await), 201);
+}
+
+#[tokio::test]
+async fn renewals_sent_again_leave_their_queue_to_others() {
+    let hub = hub(ClientIpFromRight::Off).await;
+    let old = hub.connected().await;
+    let new = Machine::of(old.id.clone());
+    assert_eq!(status_of(&hub.send(&new, Some(&old), None).await), 201);
+    let running = hub.state.machines.renewals.lock().await;
+    let mut sent = hub.send(&new, Some(&old), None);
+    let answer = now_or_never(&mut sent).await.expect("no turn for it");
+    assert_eq!(status_of(&answer), 200);
+    drop(running);
+}
+
+/// Before the first one is stored there is nothing to read.
+#[tokio::test]
+async fn the_same_request_waits_in_a_queue_only_once() {
+    let hub = hub(ClientIpFromRight::Off).await;
+    let machine = Machine::new();
+    let running = hub.state.machines.new_requests.lock().await;
+    let mut first = hub.send(&machine, None, None);
+    assert!(now_or_never(&mut first).await.is_none());
+    let mut second = hub.send(&machine, None, None);
+    let answer = now_or_never(&mut second).await.expect("it waits too");
+    assert_eq!(status_of(&answer), 429);
+    drop(running);
+    assert_eq!(status_of(&first.await), 201);
+    // Its place is free again.
+    assert_eq!(status_of(&hub.send(&machine, None, None).await), 200);
+}
+
+#[tokio::test]
+async fn a_known_machine_without_a_credential_takes_no_turn() {
+    let hub = hub(ClientIpFromRight::Off).await;
+    let known = hub.connected().await;
+    let running = hub.state.machines.new_requests.lock().await;
+    let mut sent = hub.send(&Machine::of(known.id.clone()), None, None);
+    let answer = now_or_never(&mut sent).await.expect("no turn for it");
+    assert_eq!(
+        (status_of(&answer), error_code(&answer).as_str()),
+        (409, "MACHINE_EXISTS")
+    );
+    // The request that was approved is still answered with its code.
+    let mut again = hub.send(&known, None, None);
+    let answer = now_or_never(&mut again).await.expect("no turn for it");
+    assert_eq!(status_of(&answer), 200);
+    drop(running);
+}
+
+#[tokio::test]
+async fn a_created_request_counts_for_its_source_and_one_sent_again_does_not() {
+    let hub = hub(ClientIpFromRight::Position(1)).await;
+    let count = || {
+        let memory = hub.state.machines.lock();
+        memory
+            .stored
+            .entries
+            .get("203.0.113.7")
+            .map(|(_, count)| *count)
+    };
+    let from = Some("203.0.113.7");
+    let machine = Machine::new();
+    assert_eq!(status_of(&hub.send(&machine, None, from).await), 201);
+    assert_eq!(count(), Some(1));
+    assert_eq!(status_of(&hub.send(&machine, None, from).await), 200);
+    assert_eq!(count(), Some(1));
+    assert_eq!(status_of(&hub.send(&Machine::new(), None, from).await), 201);
+    assert_eq!(count(), Some(2));
+}
