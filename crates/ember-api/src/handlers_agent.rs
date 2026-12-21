@@ -1,5 +1,6 @@
 use std::collections::HashMap;
 use std::sync::Arc;
+use tokio::sync::OnceCell;
 
 use axum::Json;
 use axum::extract::{Path, Query, State};
@@ -228,8 +229,9 @@ pub async fn complete_task(
         scope.ensure_task(&state.repo.get_task(&task_id).await?)?;
         state.ensure_open(&agent.project_id).await?;
         req.artifact_ids = task_artifact_ids(std::mem::take(&mut req.artifact_ids))?;
+        let tasks = OnceCell::new();
         for artifact_id in &req.artifact_ids {
-            let file = state.file_for_agent(artifact_id, &agent).await?;
+            let file = state.file_for_agent(artifact_id, &agent, &tasks).await?;
             if file.is_none() {
                 return Err(DomainError::InvalidInput(
                     "artifact_ids must be stored files of this project".into(),
@@ -390,6 +392,7 @@ async fn stored_attachments(
     state: &AppState,
     requested: Vec<AttachmentRef>,
     agent: &AgentProfile,
+    own_tasks: &OnceCell<Vec<Task>>,
 ) -> Result<Vec<AttachmentRef>, DomainError> {
     if requested.len() > MAX_ATTACHMENTS {
         return Err(DomainError::InvalidInput(format!(
@@ -403,7 +406,10 @@ async fn stored_attachments(
             stored.push(read.clone());
             continue;
         }
-        let Some(meta) = state.file_for_agent(&attachment.artifact_id, agent).await? else {
+        let Some(meta) = state
+            .file_for_agent(&attachment.artifact_id, agent, own_tasks)
+            .await?
+        else {
             return Err(DomainError::InvalidInput(
                 "attachment is not a stored artifact".into(),
             ));
@@ -436,12 +442,10 @@ pub async fn post_agent_message(
         return Err(DomainError::NotFound(format!("thread {thread_id}")).into());
     }
     state.ensure_open(&agent.project_id).await?;
+    let own_tasks = OnceCell::new();
     if is_registered_agent(&agent) {
-        let tasks = state.repo.list_tasks(None, Some(&thread_id)).await?;
-        if !tasks
-            .iter()
-            .any(|task| task.assigned_agent_id.as_deref() == Some(agent.id.as_str()))
-        {
+        let tasks = state.tasks_of(&agent, &own_tasks).await?;
+        if !tasks.iter().any(|task| task.thread_id == thread_id) {
             return Err(DomainError::Forbidden(
                 "this agent writes only in threads with a task for it".into(),
             )
@@ -451,7 +455,7 @@ pub async fn post_agent_message(
     if let Some(task_id) = req.task_id.as_deref() {
         check_message_task(&state, &agent.id, &thread_id, task_id, &thread.project_id).await?;
     }
-    let attachments = stored_attachments(&state, req.attachments, &agent).await?;
+    let attachments = stored_attachments(&state, req.attachments, &agent, &own_tasks).await?;
 
     let mentions = mentions_of(&state, &agent, &req.content, &thread.project_id).await?;
     let (content, content_offloaded, attachments) = state

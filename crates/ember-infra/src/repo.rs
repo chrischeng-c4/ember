@@ -97,6 +97,16 @@ pub trait Repository: ProjectStore + ProjectAdmin + EnrollmentStore {
         &self,
         agent_id: &str,
         new_secret: AgentSecret,
+    ) -> Result<AgentProfile, DomainError> {
+        self.rotate_agent_key_as(agent_id, "", new_secret).await
+    }
+
+    /// The same replacement by the person `uid`.
+    async fn rotate_agent_key_as(
+        &self,
+        agent_id: &str,
+        uid: &str,
+        new_secret: AgentSecret,
     ) -> Result<AgentProfile, DomainError>;
 
     /// [`Self::revoke_agent_as`] without a person.
@@ -205,17 +215,6 @@ pub trait Repository: ProjectStore + ProjectAdmin + EnrollmentStore {
         let mut tasks = self.list_tasks(None, None).await?;
         tasks.retain(|task| task.assigned_agent_id.as_deref() == Some(agent_id));
         Ok(tasks)
-    }
-
-    /// A replacement of a key by the person `uid`.
-    async fn rotate_agent_key_as(
-        &self,
-        agent_id: &str,
-        uid: &str,
-        new_secret: AgentSecret,
-    ) -> Result<AgentProfile, DomainError> {
-        let _ = uid;
-        self.rotate_agent_key(agent_id, new_secret).await
     }
 
     async fn list_tasks(

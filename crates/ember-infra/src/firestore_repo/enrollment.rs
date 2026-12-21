@@ -154,7 +154,7 @@ impl FirestoreRepository {
     /// The documents that this version can read. One that it cannot does not
     /// hide the others; the warning says nothing of its content, and names it
     /// only if [`loggable_id`] allows that.
-    fn readable<T>(collection: &str, documents: Vec<FirestoreDocument>) -> Vec<T>
+    pub(super) fn readable<T>(collection: &str, documents: Vec<FirestoreDocument>) -> Vec<T>
     where
         for<'de> T: Deserialize<'de>,
     {

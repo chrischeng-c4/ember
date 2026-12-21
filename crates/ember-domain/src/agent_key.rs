@@ -40,20 +40,15 @@ pub enum KeyCheck {
     Stale(KeyState),
 }
 
-/// Whether the agent was registered by a machine. The form of the id still
-/// tells it when a field of the record was lost.
 /// Whether `id` has the form of the id of a registered agent.
 pub fn is_registered_id(id: &str) -> bool {
     id.len() == 32 && id.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
 }
 
+/// Whether the agent was registered by a machine. The form of the id still
+/// tells it when a field of the record was lost.
 pub fn is_registered_agent(agent: &AgentProfile) -> bool {
-    agent.machine_id.is_some()
-        || (agent.id.len() == 32
-            && agent
-                .id
-                .bytes()
-                .all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f')))
+    agent.machine_id.is_some() || is_registered_id(&agent.id)
 }
 
 /// Whether the key with `key_hash`, whose document is `key`, is the current one

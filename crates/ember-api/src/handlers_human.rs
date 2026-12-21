@@ -154,12 +154,15 @@ pub async fn rotate_agent_key(
     State(state): State<Arc<AppState>>,
     Path(agent_id): Path<String>,
 ) -> Result<Json<RotateKeyResponse>, ApiError> {
-    // Neither the owner nor the machine of an agent changes.
-    let present = state.repo.get_agent(&agent_id).await?;
-    if !is_registered_agent(&present) {
+    // The id tells a registered agent, so another one is not read for this.
+    if !is_registered_id(&agent_id) {
         ensure_hand_made(&state)?;
-    } else if present.created_by.as_deref() != Some(user.uid()) {
-        return Err(DomainError::from(EnrollmentError::NotAgentOwner).into());
+    } else {
+        // Neither the owner nor the machine of an agent changes.
+        let present = state.repo.get_agent(&agent_id).await?;
+        if present.created_by.as_deref() != Some(user.uid()) {
+            return Err(DomainError::from(EnrollmentError::NotAgentOwner).into());
+        }
     }
     let (raw_key, key_prefix, key_hash) = generate_api_key();
     let new_secret = AgentSecret {
@@ -169,7 +172,10 @@ pub async fn rotate_agent_key(
         created_at: Utc::now(),
         revoked_at: None,
     };
-    let agent = state.repo.rotate_agent_key(&agent_id, new_secret).await?;
+    let agent = state
+        .repo
+        .rotate_agent_key_as(&agent_id, user.uid(), new_secret)
+        .await?;
     Ok(Json(RotateKeyResponse {
         agent: state.with_presence(agent).await,
         api_key: raw_key,
@@ -357,16 +363,15 @@ pub async fn post_human_message(
             .await?;
     }
     // A mention starts no work of a turned-off agent, and the thread says so.
-    let turned_off: Vec<String> =
-        if req.dispatch_task.is_none() && state.rules.hand_made == HandMadeAgents::Off {
-            called
-                .iter()
-                .filter(|(_, id)| !is_registered_id(id))
-                .map(|(slug, _)| format!("@{slug}"))
-                .collect()
-        } else {
-            Vec::new()
-        };
+    let turned_off: Vec<String> = if state.rules.hand_made == HandMadeAgents::Off {
+        called
+            .iter()
+            .filter(|(_, id)| !is_registered_id(id))
+            .map(|(slug, _)| format!("@{slug}"))
+            .collect()
+    } else {
+        Vec::new()
+    };
     let (content, content_offloaded, attachments) = state
         .maybe_offload_message(
             &req.content,
@@ -452,7 +457,7 @@ pub async fn post_human_message(
             author_name: "System".into(),
             mentions: Vec::new(),
             content: format!(
-                "{} is turned off in this hub: no task was created.",
+                "{} is turned off in this hub: no task was created for it.",
                 turned_off.join(", ")
             ),
             content_offloaded: false,
@@ -460,7 +465,10 @@ pub async fn post_human_message(
             task_id: None,
             created_at: Utc::now(),
         };
-        state.repo.append_message(notice, &[]).await?;
+        // The message of the person is stored, so the request has succeeded.
+        if let Err(err) = state.repo.append_message(notice, &[]).await {
+            tracing::warn!(%err, "the notice about turned-off agents was not stored");
+        }
     }
     Ok((StatusCode::CREATED, Json(saved)))
 }

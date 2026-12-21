@@ -241,7 +241,7 @@ Response `201` (new) or `200` (exists): `{"agent": {…}, "key_version": 1, "pla
 | Same id, other key hash, no `replace_key_version` | `409 KEY_MISMATCH` with the current `key_version` | — |
 | Same id, `replace_key_version` is the current version | `200`, the new key replaces the old one, version + 1 | no |
 | Same id, `replace_key_version` is not the current version | `409 KEY_MISMATCH` | — |
-| Same id, the owner set the current key | `409 KEY_SET_BY_OWNER` | — |
+| Same id, the owner set the current key, and the request has another hash | `409 KEY_SET_BY_OWNER`. The hash of the present key is a repeat: `200`, nothing changes | — |
 | Same id, agent is dormant (section 6) | As above, and it takes a place again, or `409 AGENT_LIMIT`. In an archived project `409 PROJECT_ARCHIVED`, as for a resume. | yes |
 | Same id, agent is revoked | `409 AGENT_REVOKED`, always, with `revoked_by`: `agent`, `machine`, `person` or `unknown` (section 11.5) | — |
 | The key hash belongs to another agent | `409 KEY_IN_USE` (section 5.2) | — |

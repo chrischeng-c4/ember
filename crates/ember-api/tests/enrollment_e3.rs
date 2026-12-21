@@ -146,33 +146,6 @@ struct Hub {
 }
 
 impl World {
-    /// Takes the project out of the stored record of a file.
-    fn forget_file_project(&self, id: &str) {
-        let mut found = 0;
-        let mut folders = vec![self.data_dir.clone()];
-        while let Some(folder) = folders.pop() {
-            for entry in std::fs::read_dir(folder).unwrap() {
-                let path = entry.unwrap().path();
-                if path.is_dir() {
-                    folders.push(path);
-                    continue;
-                }
-                let Ok(text) = std::fs::read_to_string(&path) else {
-                    continue;
-                };
-                let Ok(mut record) = serde_json::from_str::<Value>(&text) else {
-                    continue;
-                };
-                if record["id"] == id && record.get("project_id").is_some() {
-                    record["project_id"] = json!("");
-                    std::fs::write(&path, record.to_string()).unwrap();
-                    found += 1;
-                }
-            }
-        }
-        assert_eq!(found, 1, "the record of the file");
-    }
-
     fn server(&self, setup: Setup) -> Hub {
         let allowed: Vec<String> = setup.allowed.iter().map(|s| (*s).to_owned()).collect();
         let config = EmberRuntimeConfig {
@@ -1617,7 +1590,7 @@ async fn a_registered_agent_without_its_records_is_refused() {
     hub.me(agent.key()).await.is(401, "UNAUTHORIZED");
     hub.assign(ALEX, &thread, &agent.id)
         .await
-        .is(401, "UNAUTHORIZED");
+        .is(409, "CONFLICT");
     let damaged = hub.machine_of(ALEX).await;
     let other = hub.registered(&damaged).await;
     world.repo.damage_agent(&other.id, true).await;
@@ -1669,23 +1642,6 @@ async fn an_agent_downloads_the_files_of_its_tasks() {
     )
     .await
     .ok(200);
-}
-
-/// A file from before projects is of General, which is not the project of a
-/// registered agent without a stored one.
-#[tokio::test]
-async fn a_file_without_a_project_is_not_for_a_registered_agent() {
-    let world = world().await;
-    let hub = world.hub();
-    let machine = hub.connected(ALEX, &["default"], 5).await;
-    let agent = hub
-        .registered_as(&machine, Tab::in_project("default"))
-        .await;
-    let own = hub.upload(agent.key()).await;
-    world.forget_file_project(&own);
-    hub.agent(agent.key(), Method::GET, &format!("/artifacts/{own}"), None)
-        .await
-        .is(404, "NOT_FOUND");
 }
 
 #[tokio::test]

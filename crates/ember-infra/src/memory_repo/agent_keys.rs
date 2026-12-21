@@ -104,6 +104,7 @@ impl StoreState {
     pub(super) fn rotate_key(
         &mut self,
         agent_id: &str,
+        uid: &str,
         new_secret: AgentSecret,
     ) -> Result<AgentProfile, DomainError> {
         let mut agent = self
@@ -131,7 +132,7 @@ impl StoreState {
             self.active_keys(agent_id),
             KeyState::Replaced,
         );
-        replace_key(&mut agent, old, &new_secret)?;
+        let event = replace_key(&mut agent, old, &new_secret, uid)?;
         writes.push(KeyWrite {
             hash: new_secret.key_hash.clone(),
             key: active_key(&agent, key_version(&agent)),
@@ -142,6 +143,7 @@ impl StoreState {
         if !registered {
             self.agent_secrets.insert(agent_id.to_owned(), new_secret);
         }
+        self.enrollment.events.extend(event);
         Ok(agent)
     }
 

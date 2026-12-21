@@ -31,7 +31,7 @@ pub(super) struct Records {
     codes: HashMap<String, String>,
     machines: HashMap<String, Machine>,
     counters: HashMap<String, u32>,
-    events: Vec<AuditEvent>,
+    pub(super) events: Vec<AuditEvent>,
 }
 
 /// The machines that change with a new project, and their events.

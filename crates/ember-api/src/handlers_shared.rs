@@ -350,7 +350,11 @@ pub async fn download_artifact(
     if let Caller::Agent(agent) = &caller {
         // Says "not found" for a missing file as before.
         state.artifacts.meta(&artifact_id).await?;
-        if state.file_for_agent(&artifact_id, agent).await?.is_none() {
+        if state
+            .file_for_agent(&artifact_id, agent, &Default::default())
+            .await?
+            .is_none()
+        {
             return Err(DomainError::NotFound(format!("artifact {artifact_id}")).into());
         }
     }

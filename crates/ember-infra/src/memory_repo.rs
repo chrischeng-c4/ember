@@ -87,7 +87,7 @@ impl StoreState {
     /// to refuse here.
     fn may_work(&self, rules: &WorkRules, agent_id: &str, work: Work<'_>) -> Result<(), Refusal> {
         let Some(agent) = self.agents.get(agent_id) else {
-            return Ok(());
+            return missing_agent(agent_id);
         };
         let machine = agent
             .machine_id
@@ -109,6 +109,15 @@ impl StoreState {
         let agents: Vec<AgentProfile> = self.agents.values().cloned().collect();
         self.task_runs
             .insert(task.id.clone(), run_of(task, &agents));
+    }
+}
+
+/// Without its record a registered agent has no work.
+fn missing_agent(agent_id: &str) -> Result<(), Refusal> {
+    if ember_domain::is_registered_id(agent_id) {
+        Err(Refusal::Revoked)
+    } else {
+        Ok(())
     }
 }
 
@@ -572,12 +581,16 @@ impl Repository for InMemoryRepository {
         Ok(!self.state.read().await.agent_keys_incomplete)
     }
 
-    async fn rotate_agent_key(
+    async fn rotate_agent_key_as(
         &self,
         agent_id: &str,
+        uid: &str,
         new_secret: AgentSecret,
     ) -> Result<AgentProfile, DomainError> {
-        self.state.write().await.rotate_key(agent_id, new_secret)
+        self.state
+            .write()
+            .await
+            .rotate_key(agent_id, uid, new_secret)
     }
 
     fn with_rules(&self, rules: WorkRules) -> Arc<dyn Repository> {

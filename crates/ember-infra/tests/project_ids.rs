@@ -28,6 +28,7 @@ const OLD_BOT: AgentScope<'static> = AgentScope {
 const READS: &[&str] = &[
     // Writes nothing: the same store with its settings.
     "with_rules",
+    "tasks_of_agent",
     "get_agent",
     "get_agent_by_slug",
     "find_agents_by_slugs",
@@ -212,6 +213,10 @@ async fn keep_the_project(repo: &dyn Repository) -> BTreeSet<&'static str> {
     agent_kept!(call!(
         covered,
         repo.rotate_agent_key("bot", secret("bot", "second", now))
+    ));
+    agent_kept!(call!(
+        covered,
+        repo.rotate_agent_key_as("bot", "uid", secret("bot", "third", now))
     ));
     call!(covered, repo.mark_mentions_read("bot", now));
     agent_kept!(repo.get_agent("bot").await.expect("agent"));

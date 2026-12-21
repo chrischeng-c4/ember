@@ -191,12 +191,13 @@ impl FirestoreRepository {
     pub(super) async fn try_rotate_agent_key_between(
         &self,
         agent_id: &str,
+        uid: &str,
         new_secret: &AgentSecret,
         between: impl Future<Output = ()>,
     ) -> Outcome {
         let (mut tx, tx_db) = self.begin_tx().await?;
         let staged = self
-            .stage_replacement(&mut tx, &tx_db, agent_id, new_secret, between)
+            .stage_replacement(&mut tx, &tx_db, agent_id, uid, new_secret, between)
             .await;
         end_tx(tx, staged).await
     }
@@ -206,6 +207,7 @@ impl FirestoreRepository {
         tx: &mut FirestoreTransaction<'_>,
         tx_db: &FirestoreDb,
         agent_id: &str,
+        uid: &str,
         new_secret: &AgentSecret,
         between: impl Future<Output = ()>,
     ) -> Result<End<Result<AgentProfile, DomainError>>, DomainError> {
@@ -241,20 +243,24 @@ impl FirestoreRepository {
                 active,
                 KeyState::Replaced,
             );
-            if let Err(refused) = replace_key(&mut agent, old.as_ref(), new_secret) {
-                return Ok(Err(refused));
-            }
+            let event = match replace_key(&mut agent, old.as_ref(), new_secret, uid) {
+                Ok(event) => event,
+                Err(refused) => return Ok(Err(refused)),
+            };
             writes.push(KeyWrite {
                 hash: new_hash.to_owned(),
                 key: active_key(&agent, key_version(&agent)),
                 new: true,
             });
-            Ok::<_, DomainError>(Ok((agent, Some((writes, registered)))))
+            Ok::<_, DomainError>(Ok((agent, Some((writes, registered, event)))))
         }
         .await?;
         between.await;
         match planned {
-            Ok((agent, Some((writes, registered)))) => {
+            Ok((agent, Some((writes, registered, event)))) => {
+                if let Some(event) = event {
+                    self.stage_event(tx, event)?;
+                }
                 self.stage_keys(tx, &writes)?;
                 self.stage_set(tx, COL_AGENTS, agent_id, &agent)?;
                 if !registered {

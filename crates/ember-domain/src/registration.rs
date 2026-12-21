@@ -12,7 +12,7 @@ use crate::api_key::{API_KEY_PREFIX, hash_api_key};
 use crate::enrollment::{Actor, AuditAction, AuditEvent, DayCounts, EnrollmentError, Machine};
 use crate::error::DomainError;
 use crate::model::{AgentProfile, AgentStatus, Registration, RevokedBy};
-use crate::project::{Project, ProjectStatus, can_be_document_id, clean_name};
+use crate::project::{DEFAULT_PROJECT_ID, Project, ProjectStatus, can_be_document_id, clean_name};
 
 pub const NEW_AGENTS_PER_DAY: u32 = 100;
 pub const AGENTS_PER_MACHINE_EVER: u32 = 3000;
@@ -161,14 +161,17 @@ pub fn register(request: &RegisterRequest, state: &Registering<'_>) -> Result<St
             .unwrap_or(RevokedBy::Unknown);
         return Err(EnrollmentError::AgentRevoked { revoked_by }.into());
     }
+    // A record without one of these was written by an older server, and counts
+    // as revoked (section 14.6).
+    if present.machine_id.is_none() || present.key_version.is_none() {
+        let revoked_by = RevokedBy::Unknown;
+        return Err(EnrollmentError::AgentRevoked { revoked_by }.into());
+    }
     if project_id != present.project_id {
         return Err(EnrollmentError::ProjectMismatch {
             project_id: present.project_id.clone(),
         }
         .into());
-    }
-    if present.registration.key_set_by.is_some() {
-        return Err(EnrollmentError::KeySetByOwner.into());
     }
     let version = present.key_version.unwrap_or(1);
     let mut agent = present.clone();
@@ -179,6 +182,10 @@ pub fn register(request: &RegisterRequest, state: &Registering<'_>) -> Result<St
         .key
         .is_some_and(|key| key.agent_id == id && key.state == KeyState::Active);
     if !same {
+        // The owner made the present key: only a repeat of that one goes on.
+        if present.registration.key_set_by.is_some() {
+            return Err(EnrollmentError::KeySetByOwner.into());
+        }
         if state.key.is_some() || state.hash_in_secrets {
             return Err(key_in_use());
         }
@@ -201,7 +208,7 @@ pub fn register(request: &RegisterRequest, state: &Registering<'_>) -> Result<St
         events.push(event(AuditAction::AgentKeyReplaced, machine, &agent, now));
     }
     if agent.registration.dormant_at.is_some() {
-        ensure_active(state.project)?;
+        ensure_active(state.project, &project_id)?;
         take_place(&mut changed)?;
         agent.registration.dormant_at = None;
         agent.registration.holds_place = true;
@@ -225,7 +232,7 @@ fn new_agent(
     if !machine.project_ids.contains(&project_id) {
         return Err(EnrollmentError::ProjectNotAllowed.into());
     }
-    ensure_active(state.project)?;
+    ensure_active(state.project, &project_id)?;
     if state.key.is_some() || state.hash_in_secrets {
         return Err(key_in_use());
     }
@@ -304,11 +311,13 @@ fn key_in_use() -> DomainError {
     DomainError::KeyInUse("this key belongs to another agent".into())
 }
 
-fn ensure_active(project: Option<&Project>) -> Result<(), DomainError> {
+fn ensure_active(project: Option<&Project>, id: &str) -> Result<(), DomainError> {
     match project {
         Some(project) if project.status == ProjectStatus::Archived => Err(
             DomainError::ProjectArchived("this project is archived".into()),
         ),
+        // General needs no document.
+        None if id == DEFAULT_PROJECT_ID => Ok(()),
         // A machine lists it, but there is no such project.
         None => Err(EnrollmentError::ProjectNotAllowed.into()),
         Some(_) => Ok(()),

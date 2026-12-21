@@ -125,10 +125,11 @@ pub fn may_act(
         return Err(Refusal::Dormant);
     }
     match &agent.machine_id {
+        // The id still tells a registered agent that lost its machine id.
+        None if is_registered_id(&agent.id) => return Err(Refusal::Revoked),
         None if rules.hand_made == HandMadeAgents::Off => return Err(Refusal::HandMadeOff),
         None => {}
-        // Records of machines are never deleted, so only the mark refuses.
-        Some(_) if machine.is_some_and(|machine| machine.agents_disabled) => {
+        Some(_) if machine.is_none_or(|machine| machine.agents_disabled) => {
             return Err(Refusal::MachineRevoked);
         }
         Some(_) => {}

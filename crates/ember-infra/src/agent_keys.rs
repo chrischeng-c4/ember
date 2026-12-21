@@ -169,7 +169,8 @@ pub(crate) fn replace_key(
     agent: &mut AgentProfile,
     old: Option<&AgentSecret>,
     secret: &AgentSecret,
-) -> Result<(), DomainError> {
+    uid: &str,
+) -> Result<Option<AuditEvent>, DomainError> {
     let secret_revoked =
         !is_registered_agent(agent) && old.is_some_and(|old| old.revoked_at.is_some());
     if agent.status == AgentStatus::Revoked || secret_revoked {
@@ -185,5 +186,11 @@ pub(crate) fn replace_key(
     agent.key_version = Some(key_version(agent) + 1);
     agent.key_prefix.clone_from(&secret.key_prefix);
     agent.updated_at = secret.created_at;
-    Ok(())
+    Ok(agent.machine_id.as_ref().map(|machine| {
+        let action = AuditAction::AgentKeyReplaced;
+        let mut event = AuditEvent::new(action, uid, machine, secret.created_at);
+        event.agent_id = Some(agent.id.clone());
+        event.project_id = Some(agent.project_id.clone());
+        event
+    }))
 }

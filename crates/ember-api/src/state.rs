@@ -7,15 +7,16 @@ use chrono::{DateTime, Utc};
 use ember_domain::enrollment::{Allowlist, Machine};
 use ember_domain::{
     AgentPresence, AgentProfile, ArtifactMeta, AttachmentRef, ClientConfig, DEFAULT_PROJECT_ID,
-    DomainError, EnrollmentError, Project, ProjectStatus, ProjectSummary, Refusal, Work, WorkRules,
-    can_be_document_id, choose_project, ensure_assignable, ensure_project_open,
-    is_registered_agent, may_act, may_work, mention_candidates, mentioned_in_project, same_project,
-    should_offload_content,
+    DomainError, EnrollmentError, Project, ProjectStatus, ProjectSummary, Refusal, Task, Work,
+    WorkRules, can_be_document_id, choose_project, ensure_assignable, ensure_project_open,
+    in_project, is_registered_agent, may_act, may_work, mention_candidates, mentioned_in_project,
+    same_project, should_offload_content,
 };
 use ember_infra::{
     AgentAuth, ArtifactStore, EmberInfra, EmberRuntimeConfig, HumanAuth, PushEvent, PushNotifier,
     Repository,
 };
+use tokio::sync::OnceCell;
 use tracing::warn;
 
 use crate::enrollment::Memory;
@@ -239,8 +240,7 @@ impl AppState {
         project_id: &str,
         uid: &str,
     ) -> Result<(), DomainError> {
-        self.ensure_agent_in_project(agent_id, project_id).await?;
-        let agent = self.repo.get_agent(agent_id).await?;
+        let agent = self.assignable_agent(agent_id, project_id).await?;
         let machine = self.machine_of(&agent).await?;
         let work = Work {
             project_id,
@@ -251,23 +251,43 @@ impl AppState {
         may_work(&self.rules, &agent, machine.as_ref(), work).map_err(Refusal::for_person)
     }
 
+    /// The tasks of `agent`, read once for each request: `read` keeps them.
+    pub(crate) async fn tasks_of<'a>(
+        &self,
+        agent: &AgentProfile,
+        read: &'a OnceCell<Vec<Task>>,
+    ) -> Result<&'a [Task], DomainError> {
+        let tasks = read
+            .get_or_try_init(|| self.repo.tasks_of_agent(&agent.id))
+            .await?;
+        Ok(tasks)
+    }
+
     /// The metadata of a file that `agent` may reach: one of its project, and
     /// for a registered agent only its own or one of its tasks.
     pub(crate) async fn file_for_agent(
         &self,
         artifact_id: &str,
         agent: &AgentProfile,
+        read: &OnceCell<Vec<Task>>,
     ) -> Result<Option<ArtifactMeta>, DomainError> {
         let Some(meta) = self.file_in_project(artifact_id, &agent.project_id).await? else {
             return Ok(None);
         };
-        if !is_registered_agent(agent) || meta.created_by == agent.id {
+        if !is_registered_agent(agent) {
             return Ok(Some(meta));
         }
-        let of_its_task = self.repo.list_tasks(None, None).await?.iter().any(|task| {
-            task.assigned_agent_id.as_deref() == Some(agent.id.as_str())
-                && task.artifact_ids.iter().any(|id| id == artifact_id)
-        });
+        // A file without a project is of General, but not for this agent.
+        if !in_project(&agent.id, &agent.project_id, &meta.project_id) {
+            return Ok(None);
+        }
+        if meta.created_by == agent.id {
+            return Ok(Some(meta));
+        }
+        let tasks = self.tasks_of(agent, read).await?;
+        let of_its_task = tasks
+            .iter()
+            .any(|task| task.artifact_ids.iter().any(|id| id == artifact_id));
         Ok(of_its_task.then_some(meta))
     }
 
@@ -291,6 +311,15 @@ impl AppState {
         agent_id: &str,
         project_id: &str,
     ) -> Result<(), DomainError> {
+        self.assignable_agent(agent_id, project_id).await.map(drop)
+    }
+
+    /// The agent, if it is in `project_id`.
+    async fn assignable_agent(
+        &self,
+        agent_id: &str,
+        project_id: &str,
+    ) -> Result<AgentProfile, DomainError> {
         let agent = if can_be_document_id(agent_id) {
             match self.repo.get_agent(agent_id).await {
                 Ok(agent) => Some(agent),
@@ -300,7 +329,8 @@ impl AppState {
         } else {
             None
         };
-        ensure_assignable(agent.as_ref(), project_id)
+        ensure_assignable(agent.as_ref(), project_id)?;
+        agent.ok_or_else(|| DomainError::NotFound(format!("agent {agent_id}")))
     }
 
     /// The agents of `project_id` that a text calls: slug and agent id, in the

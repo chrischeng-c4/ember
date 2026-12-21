@@ -957,6 +957,15 @@ fn map_fs_err(err: FirestoreError) -> DomainError {
     shown
 }
 
+/// Without its record a registered agent has no work.
+fn missing_agent(agent_id: &str) -> Result<(), Refusal> {
+    if ember_domain::is_registered_id(agent_id) {
+        Err(Refusal::Revoked)
+    } else {
+        Ok(())
+    }
+}
+
 #[async_trait]
 impl Repository for FirestoreRepository {
     // -------------------------------------------------------------------------
@@ -1078,12 +1087,13 @@ impl Repository for FirestoreRepository {
         self.read_keys_mark().await
     }
 
-    async fn rotate_agent_key(
+    async fn rotate_agent_key_as(
         &self,
         agent_id: &str,
+        uid: &str,
         new_secret: AgentSecret,
     ) -> Result<AgentProfile, DomainError> {
-        retry_contention(|| self.try_rotate_agent_key_between(agent_id, &new_secret, async {}))
+        retry_contention(|| self.try_rotate_agent_key_between(agent_id, uid, &new_secret, async {}))
             .await?
     }
 
@@ -1334,6 +1344,19 @@ impl Repository for FirestoreRepository {
             .ok_or_else(|| DomainError::NotFound(format!("task {task_id}")))
     }
 
+    async fn tasks_of_agent(&self, agent_id: &str) -> Result<Vec<Task>, DomainError> {
+        let documents = self
+            .db
+            .fluent()
+            .select()
+            .from(COL_TASKS)
+            .filter(|q| q.field("assigned_agent_id").eq(agent_id))
+            .query()
+            .await
+            .map_err(map_fs_err)?;
+        Ok(Self::readable(COL_TASKS, documents))
+    }
+
     async fn list_tasks(
         &self,
         status: Option<TaskStatus>,
@@ -1556,7 +1579,7 @@ impl Repository for FirestoreRepository {
             let checked = async {
                 match read_in::<AgentProfile>(&tx_db, COL_AGENTS, agent_id).await? {
                     Some(agent) => self.may_work_in(&tx_db, &agent, work).await,
-                    None => Ok(Ok(())),
+                    None => Ok(missing_agent(agent_id)),
                 }
             }
             .await;
@@ -1885,7 +1908,7 @@ impl FirestoreRepository {
         }
         match read_in::<AgentProfile>(tx_db, COL_AGENTS, agent_id).await? {
             Some(agent) => self.may_work_in(tx_db, &agent, work).await,
-            None => Ok(Ok(())),
+            None => Ok(missing_agent(agent_id)),
         }
     }
 
