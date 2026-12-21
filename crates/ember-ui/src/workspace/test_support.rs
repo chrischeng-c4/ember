@@ -26,6 +26,7 @@ pub(super) fn sample_task(status: TaskStatus) -> Task {
         error_msg: None,
         cancel_reason: None,
         cancelled_while_running: false,
+        started_by_uid: None,
         created_by: "user-a".into(),
         created_at: now,
         updated_at: now,

@@ -993,6 +993,7 @@ mod tests {
             machine_id: None,
             created_by: None,
             key_version: None,
+            registration: Default::default(),
         }]);
         assert!(list(state).contains("Claimed by deploy-helper"));
     }
