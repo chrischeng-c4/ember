@@ -398,3 +398,42 @@ async fn an_archive_waits_for_a_registration() {
     let refused = register_on(&repo, &machine, &registration(ATLAS)).await;
     assert_eq!(code_of(refused), "PROJECT_ARCHIVED");
 }
+
+/// Section 5.2: the secrets of hand-made agents are never written for a
+/// registered one, whose keys an older server must not find.
+#[tokio::test]
+#[ignore = "needs the Firestore emulator"]
+async fn replacing_and_revoking_a_registered_agent_writes_no_secrets() {
+    let repo = repo().await;
+    seed(&repo).await;
+    let machine = connected(&repo, &[ATLAS]).await;
+    let made = register_on(&repo, &machine, &registration(ATLAS))
+        .await
+        .expect("register");
+    let secrets = async || {
+        repo.db()
+            .fluent()
+            .select()
+            .by_id_in("agent_secrets")
+            .one(&made.agent.id)
+            .await
+            .expect("read")
+            .is_some()
+    };
+    assert!(!secrets().await, "after registration");
+    let new = ember_domain::AgentSecret {
+        agent_id: made.agent.id.clone(),
+        key_hash: ember_domain::hash_api_key("by the owner"),
+        key_prefix: "emb_0123abcd".into(),
+        created_at: start(),
+        revoked_at: None,
+    };
+    repo.rotate_agent_key(&made.agent.id, new)
+        .await
+        .expect("replace");
+    assert!(!secrets().await, "after a replacement");
+    repo.revoke_agent_as(&made.agent.id, "bea", start())
+        .await
+        .expect("revoke");
+    assert!(!secrets().await, "after a revoke");
+}
