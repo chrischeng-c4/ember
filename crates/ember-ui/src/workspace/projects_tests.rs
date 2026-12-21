@@ -52,6 +52,7 @@ fn project(id: &str, name: &str, slug: &str, status: ProjectStatus) -> Project {
         archive_seq: 0,
         backfilled_at: None,
         backfill_failed_at: None,
+        created_machines: Vec::new(),
     }
 }
 
