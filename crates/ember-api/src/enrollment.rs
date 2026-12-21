@@ -16,8 +16,8 @@ use axum::http::{HeaderMap, StatusCode};
 use chrono::{DateTime, Duration, Utc};
 use ember_domain::enrollment::{
     Access, Allowlist, AuditEvent, LIMIT_WINDOW_SECS, Limit, Machine, MachineRequest,
-    NewMachineRequest, POLL_INTERVAL_SECS, RequestState, STATUS_PER_SOURCE_MINUTE, Verdict,
-    check_credential, limit_window, machine_projects,
+    NewMachineRequest, POLL_INTERVAL_SECS, REQUESTS_PER_SOURCE, RequestState,
+    STATUS_PER_SOURCE_MINUTE, Verdict, check_credential, limit_window, machine_projects,
 };
 use ember_domain::{
     ClientIpFromRight, DEFAULT_PROJECT_ID, DomainError, Enrollment, EnrollmentError,
@@ -37,11 +37,23 @@ use crate::state::AppState;
 /// The most entries that the memory of an instance keeps of one kind.
 const REMEMBERED: usize = 10_000;
 
+/// The most requests for a connection that one queue of an instance holds, with
+/// the one that runs.
+const QUEUE_LENGTH: u32 = 32;
+
 /// What this instance remembers of the public endpoints. It saves reads; the
 /// limits themselves are counted in the store, but for those of the status and
 /// of refused credentials.
+///
+/// It also makes the requests for a connection of this instance take turns, so
+/// that their transactions do not abort each other until they give up: one new
+/// request and one renewal run at a time.
 #[derive(Default)]
-pub(crate) struct Memory(Mutex<Remembered>);
+pub(crate) struct Memory {
+    remembered: Mutex<Remembered>,
+    new_requests: tokio::sync::Mutex<()>,
+    renewals: tokio::sync::Mutex<()>,
+}
 
 #[derive(Default)]
 struct Remembered {
@@ -57,6 +69,51 @@ struct Remembered {
     /// Refused credentials of a source in one minute.
     refusals: Table<u32>,
     warned: Option<DateTime<Utc>>,
+    /// New requests and renewals that run or wait.
+    queued_new: u32,
+    queued_renewals: u32,
+    /// New requests of a source that run or wait. It has no more entries than
+    /// the queue has places.
+    in_flight: HashMap<String, u32>,
+    /// Requests that this instance has stored for a source in the present
+    /// window.
+    stored: Table<u32>,
+}
+
+/// A place in a queue. Dropping it gives the place back.
+struct Place<'a> {
+    memory: &'a Memory,
+    renewal: bool,
+    source: Option<String>,
+}
+
+impl Place<'_> {
+    /// Waits until the requests before this one in its queue are over.
+    async fn turn(&self) -> tokio::sync::MutexGuard<'_, ()> {
+        if self.renewal {
+            self.memory.renewals.lock().await
+        } else {
+            self.memory.new_requests.lock().await
+        }
+    }
+}
+
+impl Drop for Place<'_> {
+    fn drop(&mut self) {
+        let mut memory = self.memory.lock();
+        if self.renewal {
+            memory.queued_renewals -= 1;
+        } else {
+            memory.queued_new -= 1;
+        }
+        let Some(source) = &self.source else { return };
+        if let Some(count) = memory.in_flight.get_mut(source) {
+            *count -= 1;
+            if *count == 0 {
+                memory.in_flight.remove(source);
+            }
+        }
+    }
 }
 
 /// Entries that end at a time. It never holds more than [`REMEMBERED`]. While
@@ -139,7 +196,58 @@ fn count_source(
 
 impl Memory {
     fn lock(&self) -> std::sync::MutexGuard<'_, Remembered> {
-        self.0.lock().unwrap_or_else(PoisonError::into_inner)
+        self.remembered
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// Before a request for a connection goes on to the store. A source may
+    /// have as many new requests here as it has left in its window, and one
+    /// even then: the store answers a repeated request, and refuses a new one.
+    fn enter(
+        &self,
+        renewal: bool,
+        source: Option<&str>,
+        now: DateTime<Utc>,
+    ) -> Result<Place<'_>, DomainError> {
+        let mut memory = self.lock();
+        if let Some(source) = source {
+            let stored = memory
+                .stored
+                .until(source, now)
+                .and_then(|_| memory.stored.entries.get(source))
+                .map_or(0, |(_, count)| *count);
+            let running = memory.in_flight.get(source).copied().unwrap_or(0);
+            if running >= REQUESTS_PER_SOURCE.saturating_sub(stored).max(1) {
+                return Err(limited(Limit::Source, poll_interval()));
+            }
+        }
+        let queued = if renewal {
+            &mut memory.queued_renewals
+        } else {
+            &mut memory.queued_new
+        };
+        if *queued >= QUEUE_LENGTH {
+            return Err(limited(Limit::Hub, poll_interval()));
+        }
+        *queued += 1;
+        if let Some(source) = source {
+            *memory.in_flight.entry(source.to_owned()).or_default() += 1;
+        }
+        Ok(Place {
+            memory: self,
+            renewal,
+            source: source.map(str::to_owned),
+        })
+    }
+
+    /// Counts a request that was stored for `source`.
+    fn count_stored(&self, source: &str, now: DateTime<Utc>) {
+        let (_, left) = limit_window(now);
+        let until = now + Duration::seconds(i64::try_from(left).unwrap_or(LIMIT_WINDOW_SECS));
+        if let Some(count) = self.lock().stored.entry(source, now, until) {
+            *count += 1;
+        }
     }
 
     fn check_full(&self, limit: Limit, key: &str, now: DateTime<Utc>) -> Result<(), DomainError> {
@@ -410,6 +518,15 @@ pub async fn create_request(
     for &(limit, key) in &limits {
         state.machines.check_full(limit, key, now)?;
     }
+    let place = state
+        .machines
+        .enter(old.is_some(), source.as_deref(), now)?;
+    let _turn = place.turn().await;
+    // What was true before the wait may not be now.
+    let now = (state.clock)();
+    for &(limit, key) in &limits {
+        state.machines.check_full(limit, key, now)?;
+    }
     // A renewal with a credential that was just refused is not read again.
     let renewal = match &old {
         Some(old) => {
@@ -441,6 +558,9 @@ pub async fn create_request(
         }
     }
     let (request, created) = stored?;
+    if let (true, Some(source)) = (created, &source) {
+        state.machines.count_stored(source, now);
+    }
     let status = if created {
         StatusCode::CREATED
     } else {
@@ -918,6 +1038,41 @@ mod tests {
 
     fn refused(outcome: Result<(), DomainError>) -> bool {
         outcome.is_err_and(|error| error.error_code() == "RATE_LIMITED")
+    }
+
+    #[test]
+    fn a_queue_takes_no_more_than_its_length() {
+        let memory = Memory::default();
+        let mut places: Vec<_> = (0..QUEUE_LENGTH)
+            .map(|_| memory.enter(false, None, second(0)).unwrap())
+            .collect();
+        assert!(memory.enter(false, None, second(0)).is_err());
+        assert!(memory.enter(false, Some("a"), second(0)).is_err());
+        // The other queue has its own places.
+        memory.enter(true, None, second(0)).unwrap();
+        places.pop();
+        memory.enter(false, None, second(0)).unwrap();
+    }
+
+    #[test]
+    fn a_source_has_as_many_places_as_requests_left() {
+        let memory = Memory::default();
+        let enter = |at| memory.enter(false, Some("a"), second(at));
+        memory.count_stored("a", second(0));
+        memory.count_stored("a", second(0));
+        let places: Vec<_> = (0..3).map(|_| enter(1).unwrap()).collect();
+        assert!(enter(1).is_err());
+        drop(places);
+        assert!(memory.lock().in_flight.is_empty());
+        for _ in 0..3 {
+            memory.count_stored("a", second(2));
+        }
+        let repeated = enter(3).unwrap();
+        assert!(enter(3).is_err());
+        drop(repeated);
+        // A new window.
+        let places: Vec<_> = (0..5).map(|_| enter(LIMIT_WINDOW_SECS).unwrap()).collect();
+        assert_eq!(places.len(), 5);
     }
 
     /// A full table refuses what it does not know, so that filling it takes no

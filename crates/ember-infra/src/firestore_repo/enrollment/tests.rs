@@ -277,6 +277,14 @@ async fn put<T: serde::Serialize + serde::de::DeserializeOwned + Send + Sync>(
         .expect("write");
 }
 
+#[test]
+fn only_the_id_of_a_machine_is_logged() {
+    let name = "projects/p/databases/d/documents/c/abc";
+    assert_eq!(super::loggable_id(super::COL_MACHINES, name), Some("abc"));
+    assert_eq!(super::loggable_id(super::COL_REQUESTS, name), None);
+    assert_eq!(super::loggable_id(super::COL_CODES, name), None);
+}
+
 /// One document that cannot be read does not hide the others.
 #[tokio::test]
 #[ignore = "needs the Firestore emulator"]

@@ -65,6 +65,18 @@ mod tests {
         assert_eq!(reply.status(), StatusCode::INTERNAL_SERVER_ERROR);
     }
 
+    #[tokio::test(start_paused = true)]
+    async fn a_handler_that_does_not_end_is_stopped_after_the_limit() {
+        let stuck = Router::new().route("/", post(std::future::pending::<()>));
+        let sent = tokio::time::Instant::now();
+        let reply = app(stuck)
+            .oneshot(request("/", Body::empty()))
+            .await
+            .unwrap();
+        assert_eq!(reply.status(), StatusCode::SERVICE_UNAVAILABLE);
+        assert!(sent.elapsed() >= LIMIT);
+    }
+
     #[tokio::test]
     async fn the_handler_keeps_the_span_of_the_request() {
         let log = Log::default();

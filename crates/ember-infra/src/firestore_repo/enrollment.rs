@@ -130,9 +130,16 @@ macro_rules! transaction {
     };
 }
 
+/// The id of a document, if a log may have it. That of a machine is no secret;
+/// those of other collections can be.
+fn loggable_id<'a>(collection: &str, name: &'a str) -> Option<&'a str> {
+    (collection == COL_MACHINES).then(|| name.rsplit('/').next().unwrap_or(name))
+}
+
 impl FirestoreRepository {
     /// The documents that this version can read. One that it cannot does not
-    /// hide the others; the warning says nothing of its content.
+    /// hide the others; the warning says nothing of its content, and names it
+    /// only if [`loggable_id`] allows that.
     fn readable<T>(collection: &str, documents: Vec<FirestoreDocument>) -> Vec<T>
     where
         for<'de> T: Deserialize<'de>,
@@ -142,7 +149,11 @@ impl FirestoreRepository {
             .filter_map(|document| {
                 let read = FirestoreDb::deserialize_doc_to::<T>(document).ok();
                 if read.is_none() {
-                    tracing::warn!(collection, "passed over a document that cannot be read");
+                    tracing::warn!(
+                        collection,
+                        id = loggable_id(collection, &document.name),
+                        "passed over a document that cannot be read"
+                    );
                 }
                 read
             })
