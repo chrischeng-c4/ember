@@ -1,7 +1,7 @@
 //! Fixtures shared by the screen tests.
 
 use chrono::Utc;
-use ember_domain::{Task, TaskStatus};
+use ember_domain::{AgentProfile, AgentStatus, Task, TaskStatus};
 
 pub(super) fn sample_task(status: TaskStatus) -> Task {
     let now = Utc::now();
@@ -40,4 +40,27 @@ pub(super) fn assert_download_button(html: &str, label: &str) {
     );
     assert!(!html.contains("/api/v1/artifacts"), "{html}");
     assert!(!html.contains("<a "), "{html}");
+}
+
+/// An agent with nothing but what every agent has; set the rest with `..`.
+pub(super) fn sample_agent() -> AgentProfile {
+    let now = Utc::now();
+    AgentProfile {
+        id: "agent-1".into(),
+        project_id: "default".into(),
+        name: "Research Bot".into(),
+        slug: "research-bot".into(),
+        description: String::new(),
+        capabilities: Vec::new(),
+        status: AgentStatus::Active,
+        key_prefix: "emb_abc".into(),
+        last_polled_at: None,
+        created_at: now,
+        updated_at: now,
+        revoked_at: None,
+        mentions_read_at: None,
+        machine_id: None,
+        created_by: None,
+        key_version: None,
+    }
 }

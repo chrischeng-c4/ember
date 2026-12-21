@@ -5,8 +5,8 @@
 
 use chrono::Utc;
 use ember_domain::{
-    AgentProfile, AgentStatus, ApprovalRequest, CreateAgentResponse, MemoryEntry, MemoryScope,
-    Message, MessageRole, Project, ProjectStatus, Task, TaskStatus, Thread, ThreadStatus,
+    AgentProfile, ApprovalRequest, CreateAgentResponse, MemoryEntry, MemoryScope, Message,
+    MessageRole, Project, ProjectStatus, Task, TaskStatus, Thread, ThreadStatus,
 };
 use weave::View;
 
@@ -22,7 +22,7 @@ use super::projects::{
 use super::shell::render_authenticated_layout;
 use super::state::{Access, Tab, WorkspaceState};
 use super::tasks::{apply_tasks, begin_load, render_tasks_tab};
-use super::test_support::sample_task;
+use super::test_support::{sample_agent, sample_task};
 use super::threads::{
     apply_messages, apply_new_thread, apply_threads, new_thread_request, render_threads_tab,
     select_thread, set_draft_text, stage_files,
@@ -117,18 +117,7 @@ fn agent(slug: &str, project: &str) -> AgentProfile {
         project_id: project.into(),
         name: format!("Name {slug}"),
         slug: slug.into(),
-        description: String::new(),
-        capabilities: Vec::new(),
-        status: AgentStatus::Active,
-        key_prefix: "emb_abc".into(),
-        last_polled_at: None,
-        created_at: Utc::now(),
-        updated_at: Utc::now(),
-        revoked_at: None,
-        mentions_read_at: None,
-        machine_id: None,
-        created_by: None,
-        key_version: None,
+        ..sample_agent()
     }
 }
 
