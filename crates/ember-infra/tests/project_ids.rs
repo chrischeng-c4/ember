@@ -26,6 +26,8 @@ const OLD_BOT: AgentScope<'static> = AgentScope {
 
 /// Methods of the trait that write nothing.
 const READS: &[&str] = &[
+    // Writes nothing: the same store with its settings.
+    "with_rules",
     "get_agent",
     "get_agent_by_slug",
     "find_agents_by_slugs",
@@ -88,6 +90,7 @@ fn agent(id: &str, now: DateTime<Utc>) -> (AgentProfile, AgentSecret) {
         machine_id: None,
         created_by: None,
         key_version: None,
+        registration: Default::default(),
     };
     (profile, secret(id, "first", now))
 }
@@ -141,6 +144,7 @@ fn task(id: &str, now: DateTime<Utc>) -> Task {
         error_msg: None,
         cancel_reason: None,
         cancelled_while_running: false,
+        started_by_uid: None,
         created_by: "uid".into(),
         created_at: now,
         updated_at: now,
@@ -211,7 +215,6 @@ async fn keep_the_project(repo: &dyn Repository) -> BTreeSet<&'static str> {
     ));
     call!(covered, repo.mark_mentions_read("bot", now));
     agent_kept!(repo.get_agent("bot").await.expect("agent"));
-    agent_kept!(call!(covered, repo.revoke_agent("bot", now)));
 
     thread_kept!(call!(covered, repo.create_thread(thread(now))));
     let change = UpdateThreadRequest {
@@ -299,6 +302,10 @@ async fn keep_the_project(repo: &dyn Repository) -> BTreeSet<&'static str> {
         covered,
         repo.decide_task_approval("four", "uid", decide(false), now)
     ));
+
+    // Last: a revoked agent gets no approval (agent enrollment, section 8.3).
+    agent_kept!(call!(covered, repo.revoke_agent("bot", now)));
+    agent_kept!(call!(covered, repo.revoke_agent_as("bot", "uid", now)));
 
     let human = MemoryActor::Human;
     for id in ["kept", "removed"] {

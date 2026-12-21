@@ -6,16 +6,21 @@ use std::collections::HashMap;
 use async_trait::async_trait;
 use chrono::{DateTime, Utc};
 use ember_domain::enrollment::{
-    Allowlist, AuditEvent, MAX_LISTED_EVENTS, Machine, MachineRequest, MachineWrite,
-    NewMachineRequest, Verdict, add_project, added_projects, change_projects, check_open, decide,
-    ensure_may_change, ensure_selectable, new_user_code,
+    Access, Allowlist, AuditEvent, MAX_LISTED_EVENTS, Machine, MachineRequest, MachineWrite,
+    NewMachineRequest, Verdict, add_project, added_projects, change_projects, check_credential,
+    check_open, decide, ensure_may_change, ensure_selectable, new_user_code,
 };
-use ember_domain::{DomainError, Project};
+use ember_domain::{
+    AgentProfile, DomainError, KeySlot, Project, RegisterRequest, Registered, Registering,
+    agent_id_of, register, slugs_of,
+};
 
 use super::InMemoryRepository;
+use crate::agent_keys::release_revoked;
 use crate::enrollment::{
     Counter, Decided, EnrollmentStore, TimeSource, active_of, code_not_found, no_free_code,
-    open_request, rate_limited, request_conflict, request_counters, wrong_codes,
+    open_request, rate_limited, request_conflict, request_counters, unknown_credential,
+    wrong_codes,
 };
 
 #[derive(Default)]
@@ -90,6 +95,25 @@ impl Records {
             self.machines.insert(machine.id.clone(), machine);
             self.events.push(event);
         }
+    }
+
+    /// The part of a revoke that is about the machine of the agent.
+    pub(super) fn revoked(&mut self, agent: &mut AgentProfile, uid: &str, now: DateTime<Utc>) {
+        let machine = agent
+            .machine_id
+            .as_deref()
+            .and_then(|id| self.machines.get_mut(id));
+        if let Some(event) = release_revoked(agent, machine, uid, now) {
+            self.events.push(event);
+        }
+    }
+
+    pub(super) fn machine(&self, id: &str) -> Option<&Machine> {
+        self.machines.get(id)
+    }
+
+    pub(super) fn machine_mut(&mut self, id: &str) -> Option<&mut Machine> {
+        self.machines.get_mut(id)
     }
 
     pub(super) fn alter(&mut self, machine_id: &str, revoked: bool, places_used: u32) {
@@ -239,6 +263,68 @@ impl EnrollmentStore for InMemoryRepository {
                 .write_changed(vec![(machine.clone(), event)]);
         }
         Ok(machine)
+    }
+
+    async fn register_agent(
+        &self,
+        machine_id: &str,
+        credential_hash: &str,
+        request: &RegisterRequest,
+        allowed: &Allowlist,
+        time: &TimeSource,
+    ) -> Result<Registered, DomainError> {
+        let mut state = self.state.write().await;
+        let now = time();
+        let state = &mut *state;
+        let machine = state
+            .enrollment
+            .machines
+            .get(machine_id)
+            .ok_or_else(unknown_credential)?;
+        check_credential(machine, credential_hash, Access::Use, now, allowed)?;
+        let id = agent_id_of(machine_id, &request.installation_id);
+        let slug = slugs_of(machine_id, request)
+            .into_iter()
+            .find(|slug| state.agents.values().all(|agent| &agent.slug != slug));
+        let step = register(
+            request,
+            &Registering {
+                machine,
+                agent: state.agents.get(&id),
+                key: state.agent_keys.get(&request.key_hash),
+                hash_in_secrets: state.holds_hash(&request.key_hash, &id),
+                project: request
+                    .project_id
+                    .as_ref()
+                    .and_then(|id| state.projects.get(id)),
+                slug,
+                now,
+            },
+        )?;
+        let (places_used, max_agents) = {
+            let machine = step.machine.as_ref().unwrap_or(machine);
+            (machine.places_used, machine.max_agents)
+        };
+        let key_version = step.agent.key_version.unwrap_or(1);
+        let created = step.is_new();
+        if step.key != KeySlot::Unchanged {
+            state.register_key(&step.agent, &request.key_hash);
+        }
+        if let Some(machine) = step.machine {
+            state
+                .enrollment
+                .machines
+                .insert(machine.id.clone(), machine);
+        }
+        state.enrollment.events.extend(step.events);
+        state.agents.insert(id, step.agent.clone());
+        Ok(Registered {
+            agent: step.agent,
+            key_version,
+            places_used,
+            max_agents,
+            created,
+        })
     }
 
     async fn machine_events(&self, machine_id: &str) -> Result<Vec<AuditEvent>, DomainError> {

@@ -283,7 +283,7 @@ impl Hub {
         method: Method,
         path: &str,
         bearer: Option<&str>,
-        forwarded: &[&str],
+        headers: &[(&str, &str)],
         body: Option<String>,
     ) -> Reply {
         let mut request = Request::builder()
@@ -293,8 +293,8 @@ impl Hub {
         if let Some(bearer) = bearer {
             request = request.header("authorization", format!("Bearer {bearer}"));
         }
-        for value in forwarded {
-            request = request.header("x-forwarded-for", *value);
+        for (name, value) in headers {
+            request = request.header(*name, *value);
         }
         let request = request
             .body(body.map_or_else(Body::empty, Body::from))
@@ -429,7 +429,7 @@ impl Hub {
 
     async fn claim(&self, key: &str, task: &str) -> Reply {
         let path = format!("/agent/tasks/{task}/claim");
-        self.agent(key, Method::POST, &path, None).await
+        self.agent(key, Method::POST, &path, Some(json!({}))).await
     }
 
     async fn thread(&self, project: &str) -> String {
@@ -771,7 +771,8 @@ async fn bad_fields_are_refused() {
             .is(400, "INVALID_INPUT");
     }
     let mut body = Tab::new().body();
-    body["capabilities"] = json!(vec!["能".repeat(40); 20]);
+    // All at once fits into 4 KiB only with short characters here.
+    body["capabilities"] = json!(vec!["c".repeat(40); 20]);
     body["description"] = json!("述".repeat(500));
     body["name"] = json!("小幫手");
     let reply = hub.register_body(&machine, &body).await.ok(201);
@@ -1045,17 +1046,21 @@ async fn only_the_owner_approves_and_everybody_rejects() {
         waiting.push(task);
     }
     let approve = format!("/tasks/{}/approve", waiting[0]);
-    hub.person(BEA, Method::POST, &approve, None)
+    hub.person(BEA, Method::POST, &approve, Some(json!({})))
         .await
         .is(403, "TRIGGER_NOT_ALLOWED");
     let decide = format!("/tasks/{}/decide", waiting[0]);
     hub.person(BEA, Method::POST, &decide, Some(json!({"approved": true})))
         .await
         .is(403, "TRIGGER_NOT_ALLOWED");
-    hub.person(ALEX, Method::POST, &approve, None).await.ok(200);
+    hub.person(ALEX, Method::POST, &approve, Some(json!({})))
+        .await
+        .ok(200);
     hub.claim(agent.key(), &waiting[0]).await.ok(200);
     let reject = format!("/tasks/{}/reject", waiting[1]);
-    hub.person(BEA, Method::POST, &reject, None).await.ok(200);
+    hub.person(BEA, Method::POST, &reject, Some(json!({})))
+        .await
+        .ok(200);
 }
 
 #[tokio::test]
@@ -1168,7 +1173,7 @@ async fn a_registered_agent_reaches_only_its_own_files() {
             Method::POST,
             "/artifacts",
             Some(&jwt(ALEX)),
-            &[],
+            &[("x-ember-project", ATLAS)],
             Some("secret".into()),
         )
         .await
@@ -1380,7 +1385,7 @@ async fn an_approval_for_a_turned_off_agent_is_refused() {
         .await
         .ok(200);
     let approve = format!("/tasks/{task}/approve");
-    off.person(ALEX, Method::POST, &approve, None)
+    off.person(ALEX, Method::POST, &approve, Some(json!({})))
         .await
         .is(409, "HAND_MADE_AGENTS_DISABLED");
 }
@@ -1463,4 +1468,78 @@ async fn registration_writes_events_without_secrets() {
     for secret in [machine.secret.as_str(), &next.key, &hash_api_key(&next.key)] {
         assert!(!text.contains(secret));
     }
+}
+
+// ---------------------------------------------------------------------------
+// Section 16: every agent that somebody created, and assigning a revoked one
+// ---------------------------------------------------------------------------
+
+#[tokio::test]
+async fn an_agent_works_again_when_its_creator_is_on_the_allowlist_again() {
+    let world = world().await;
+    let hub = world.hub();
+    let (_, key, _) = hub.hand_made("Reviewer").await;
+    let without_alex = world.server(Setup {
+        allowed: vec![BEA],
+        ..Setup::default()
+    });
+    without_alex.me(&key).await.is(403, "OWNER_NOT_ALLOWED");
+    without_alex
+        .agent(&key, Method::GET, "/memories", None)
+        .await
+        .is(403, "OWNER_NOT_ALLOWED");
+    world.hub().me(&key).await.ok(200);
+}
+
+#[tokio::test]
+async fn an_agent_without_a_creator_and_an_empty_list_in_the_emulator_are_not_refused() {
+    let world = world().await;
+    let hub = world.hub();
+    let (id, key, _) = hub.hand_made("Old").await;
+    let mut old = world.repo.get_agent(&id).await.unwrap();
+    old.id = Uuid::new_v4().to_string();
+    old.slug = "older".into();
+    old.created_by = None;
+    let raw = new_key();
+    let secret = ember_domain::AgentSecret {
+        agent_id: old.id.clone(),
+        key_hash: hash_api_key(&raw),
+        key_prefix: raw[..12].into(),
+        created_at: Utc::now(),
+        revoked_at: None,
+    };
+    world.repo.create_agent(old, secret).await.unwrap();
+    let without_alex = world.server(Setup {
+        allowed: vec![BEA],
+        ..Setup::default()
+    });
+    without_alex.me(&raw).await.ok(200);
+    // As for signing in: in the emulator an empty list lets everybody in.
+    let nobody_listed = world.server(Setup {
+        allowed: Vec::new(),
+        ..Setup::default()
+    });
+    nobody_listed.me(&key).await.ok(200);
+}
+
+#[tokio::test]
+async fn a_revoked_agent_gets_no_work_and_nothing_is_written() {
+    let world = world().await;
+    let hub = world.hub();
+    let (id, _, slug) = hub.hand_made("Reviewer").await;
+    let thread = hub.thread(ATLAS).await;
+    let task = hub.assigned(&thread, &id).await;
+    let revoke = format!("/agents/{id}/revoke");
+    hub.person(ALEX, Method::POST, &revoke, None).await.ok(200);
+    hub.assign(ALEX, &thread, &id).await.is(409, "CONFLICT");
+    for dispatch in [json!({}), json!({"assigned_agent_id": id})] {
+        let body = json!({"content": format!("@{slug} go"), "dispatch_task": dispatch});
+        hub.say(ALEX, &thread, body).await.is(409, "CONFLICT");
+    }
+    assert!(hub.messages(&thread).await.is_empty());
+    assert_eq!(hub.tasks().await.len(), 1);
+    let cancel = format!("/tasks/{task}/cancel");
+    hub.person(ALEX, Method::POST, &cancel, Some(json!({})))
+        .await
+        .ok(200);
 }

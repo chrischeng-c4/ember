@@ -20,9 +20,9 @@ use ember_domain::enrollment::{
     STATUS_PER_SOURCE_MINUTE, Verdict, check_credential, limit_window, machine_projects,
 };
 use ember_domain::{
-    ClientIpFromRight, DEFAULT_PROJECT_ID, DomainError, Enrollment, EnrollmentError,
-    ProjectSummary, can_be_document_id, clean_name, hash_api_key, machine_credential_id,
-    normalize_user_code, show_user_code,
+    AgentProfile, ClientIpFromRight, DEFAULT_PROJECT_ID, DomainError, Enrollment, EnrollmentError,
+    HandMadeAgents, ProjectSummary, RegisterRequest, can_be_document_id, clean_name, hash_api_key,
+    machine_credential_id, normalize_user_code, show_user_code,
 };
 use ember_infra::PushEvent;
 use serde::de::DeserializeOwned;
@@ -486,11 +486,7 @@ fn ensure_on(state: &AppState) -> Result<(), DomainError> {
 }
 
 fn allowlist(state: &AppState) -> Allowlist {
-    Allowlist {
-        uids: state.config.allowed_uids.clone(),
-        everybody: state.config.allowed_uids.is_empty()
-            && state.config.firebase_auth_emulator_host.is_some(),
-    }
+    state.rules.allowed.clone()
 }
 
 /// The body, without a message that repeats a part of it.
@@ -987,10 +983,62 @@ pub async fn decide_request(
 }
 
 #[derive(Serialize)]
+pub struct Places {
+    used: u32,
+    max: u32,
+}
+
+#[derive(Serialize)]
+pub struct RegisteredView {
+    agent: AgentProfile,
+    key_version: u64,
+    places: Places,
+}
+
+/// `POST /machine/agents`, with the machine credential: a new agent, a repeat,
+/// or a new key for one (section 5).
+pub async fn register_agent(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+    body: Bytes,
+) -> Result<(StatusCode, Json<RegisteredView>), ApiError> {
+    let credential = credential(&headers)?;
+    ensure_on(&state)?;
+    let request: RegisterRequest = parsed(&body, "a registration")?;
+    let request = request.checked()?;
+    let clock = Arc::clone(&state.clock);
+    let registered = state
+        .repo
+        .register_agent(
+            &credential.machine_id,
+            &credential.hash,
+            &request,
+            &allowlist(&state),
+            &move || clock(),
+        )
+        .await?;
+    let status = if registered.created {
+        StatusCode::CREATED
+    } else {
+        StatusCode::OK
+    };
+    Ok((
+        status,
+        Json(RegisteredView {
+            agent: registered.agent,
+            key_version: registered.key_version,
+            places: Places {
+                used: registered.places_used,
+                max: registered.max_agents,
+            },
+        }),
+    ))
+}
+
+#[derive(Serialize)]
 pub struct MachineList {
     machines: Vec<MachineView>,
     enrollment: &'static str,
-    /// Always `on` until the setting of E3 exists.
     hand_made_agents: &'static str,
 }
 
@@ -1008,7 +1056,10 @@ pub async fn list_machines(
             Enrollment::Paused => "paused",
             Enrollment::Off => "off",
         },
-        hand_made_agents: "on",
+        hand_made_agents: match state.rules.hand_made {
+            HandMadeAgents::On => "on",
+            HandMadeAgents::Off => "off",
+        },
     }))
 }
 

@@ -1,4 +1,5 @@
 use std::collections::HashMap;
+use std::sync::Arc;
 
 use async_trait::async_trait;
 use chrono::{DateTime, SubsecRound, Utc};
@@ -6,7 +7,7 @@ use ember_domain::{
     AgentPresence, AgentProfile, AgentScope, AgentSecret, AskApprovalRequest,
     CheckpointTaskRequest, CompleteTaskRequest, DecideApprovalRequest, DeviceRegistration,
     DomainError, FailTaskRequest, MemoryActor, MemoryEntry, MemoryQuery, Message, Task, TaskRun,
-    TaskStatus, Thread, UpdateThreadRequest,
+    TaskStatus, Thread, UpdateThreadRequest, WorkRules,
 };
 
 use crate::enrollment::EnrollmentStore;
@@ -98,11 +99,27 @@ pub trait Repository: ProjectStore + ProjectAdmin + EnrollmentStore {
         new_secret: AgentSecret,
     ) -> Result<AgentProfile, DomainError>;
 
+    /// [`Self::revoke_agent_as`] without a person.
     async fn revoke_agent(
         &self,
         agent_id: &str,
         now: DateTime<Utc>,
+    ) -> Result<AgentProfile, DomainError> {
+        self.revoke_agent_as(agent_id, "", now).await
+    }
+
+    /// Revokes an agent for the person `uid`. A registered agent gives its
+    /// place back, in the same transaction, with an event of its machine.
+    async fn revoke_agent_as(
+        &self,
+        agent_id: &str,
+        uid: &str,
+        now: DateTime<Utc>,
     ) -> Result<AgentProfile, DomainError>;
+
+    /// This store, deciding with `rules` who may work. Every transaction that
+    /// writes a task asks them (agent enrollment, section 8.3).
+    fn with_rules(&self, rules: WorkRules) -> Arc<dyn Repository>;
 
     /// Moves the mention cursor of an agent, and writes nothing else of it.
     async fn mark_mentions_read(

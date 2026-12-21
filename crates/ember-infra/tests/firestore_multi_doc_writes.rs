@@ -146,6 +146,7 @@ fn profile(id: &str, slug: &str, key_prefix: &str, now: DateTime<Utc>) -> AgentP
         machine_id: None,
         created_by: None,
         key_version: None,
+        registration: Default::default(),
     }
 }
 

@@ -86,6 +86,15 @@ impl StoreState {
             .collect()
     }
 
+    /// The keys of a registration: every active one ends, and the new one is
+    /// the only one.
+    pub(super) fn register_key(&mut self, agent: &AgentProfile, key_hash: &str) {
+        let ended = end_keys(agent, None, self.active_keys(&agent.id), KeyState::Replaced);
+        self.write_keys(ended);
+        let new = active_key(agent, key_version(agent));
+        self.agent_keys.insert(key_hash.to_owned(), new);
+    }
+
     fn write_keys(&mut self, writes: Vec<KeyWrite>) {
         for write in writes {
             self.agent_keys.insert(write.hash, write.key);
@@ -139,6 +148,7 @@ impl StoreState {
     pub(super) fn revoke_key(
         &mut self,
         agent_id: &str,
+        uid: &str,
         now: DateTime<Utc>,
     ) -> Result<AgentProfile, DomainError> {
         let mut agent = self
@@ -168,6 +178,7 @@ impl StoreState {
         {
             secret.revoked_at = Some(now);
         }
+        self.enrollment.revoked(&mut agent, uid, now);
         agent.status = AgentStatus::Revoked;
         agent.revoked_at = Some(now);
         agent.updated_at = now;

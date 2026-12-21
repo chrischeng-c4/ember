@@ -44,6 +44,22 @@ impl IntoResponse for ApiError {
                     body["project_ids"] = json!(project_ids);
                     body["projects_version"] = json!(projects_version);
                 }
+                EnrollmentError::RegistrationLimit { retry_after: after } => {
+                    retry_after = Some(*after);
+                }
+                EnrollmentError::KeyMismatch { key_version } => {
+                    body["key_version"] = json!(key_version);
+                }
+                EnrollmentError::AgentRevoked { revoked_by } => {
+                    body["revoked_by"] = json!(revoked_by);
+                }
+                EnrollmentError::ProjectMismatch { project_id } => {
+                    body["project_id"] = json!(project_id);
+                }
+                EnrollmentError::AgentLimit { used, max } => {
+                    body["used"] = json!(used);
+                    body["max"] = json!(max);
+                }
                 _ => {}
             }
         }

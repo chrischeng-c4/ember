@@ -1,13 +1,15 @@
 use async_trait::async_trait;
 use chrono::{DateTime, Duration, Utc};
+use ember_domain::enrollment::Machine;
 use ember_domain::{
     AgentPresence, AgentProfile, AgentScope, AgentSecret, AgentStatus, ApprovalDecision,
     ApprovalRequest, AskApprovalRequest, CheckpointTaskRequest, CompleteTaskRequest,
     DecideApprovalRequest, DeviceRegistration, DomainError, FailTaskRequest, MemoryActor,
-    MemoryEntry, MemoryQuery, Message, Task, TaskRun, TaskStatus, Thread, UpdateThreadRequest,
-    authorize_memory_delete, authorize_memory_put, authorize_memory_update, can_claim_task,
-    clamp_lease_secs, device_id_for_token, ensure_running_by, truncate_fcm_text,
-    validate_next_step, verify_hash_ct,
+    MemoryEntry, MemoryQuery, Message, Refusal, Task, TaskRun, TaskStatus, Thread,
+    UpdateThreadRequest, Work, WorkRules, authorize_memory_delete, authorize_memory_put,
+    authorize_memory_update, can_claim_task, clamp_lease_secs, device_id_for_token,
+    ensure_running_by, may_work, must_read_agent, truncate_fcm_text, validate_next_step,
+    verify_hash_ct,
 };
 use firestore::errors::FirestoreError;
 use firestore::{
@@ -66,6 +68,8 @@ pub struct FirestoreRepository {
     db: FirestoreDb,
     /// See [`Self::thread_turn`].
     thread_turns: Arc<[Mutex<()>]>,
+    /// Who may work, for the transactions that write a task.
+    rules: WorkRules,
     /// See [`Self::pause_next`].
     #[cfg(any(test, feature = "test-hooks"))]
     held: Arc<std::sync::Mutex<Option<crate::memory_repo::Gate>>>,
@@ -216,6 +220,7 @@ impl FirestoreRepository {
         Self {
             db,
             thread_turns: new_thread_turns(),
+            rules: WorkRules::default(),
             #[cfg(any(test, feature = "test-hooks"))]
             held: Arc::default(),
             #[cfg(test)]
@@ -734,6 +739,13 @@ impl FirestoreRepository {
             if let Err(refused) = ensure_assignable(agent.as_ref(), &task.project_id) {
                 return Ok(Err(refused));
             }
+            if let Some(agent) = agent
+                && let Err(refused) = self
+                    .may_work_in(tx_db, &agent, Work::of(&task, true))
+                    .await?
+            {
+                return Ok(Err(refused.for_person()));
+            }
         }
         self.stage_new(tx, COL_TASKS, &task.id, &task)?;
         let agents = self.agents_for(tx_db, &task).await?;
@@ -1075,12 +1087,20 @@ impl Repository for FirestoreRepository {
             .await?
     }
 
-    async fn revoke_agent(
+    fn with_rules(&self, rules: WorkRules) -> Arc<dyn Repository> {
+        Arc::new(Self {
+            rules,
+            ..self.clone()
+        })
+    }
+
+    async fn revoke_agent_as(
         &self,
         agent_id: &str,
+        uid: &str,
         now: DateTime<Utc>,
     ) -> Result<AgentProfile, DomainError> {
-        retry_contention(|| self.try_revoke_agent_between(agent_id, now, async {})).await?
+        retry_contention(|| self.try_revoke_agent_between(agent_id, uid, now, async {})).await?
     }
 
     async fn mark_mentions_read(
@@ -1392,6 +1412,17 @@ impl Repository for FirestoreRepository {
     ) -> Result<Task, DomainError> {
         let (tx, tx_db, mut task) = self.begin_task_tx(task_id, Some(agent)).await?;
 
+        match self.rule_for(&tx_db, agent.id, Work::of(&task, true)).await {
+            Ok(Ok(())) => {}
+            Ok(Err(refused)) => {
+                let _ = tx.rollback().await;
+                return Err(refused.for_claim(task_id));
+            }
+            Err(err) => {
+                let _ = tx.rollback().await;
+                return Err(err);
+            }
+        }
         if let Err(err) = can_claim_task(&task, agent.id, now) {
             let _ = tx.rollback().await;
             return Err(err);
@@ -1418,6 +1449,17 @@ impl Repository for FirestoreRepository {
         if let Err(err) = ensure_running_by(&task, agent.id) {
             let _ = tx.rollback().await;
             return Err(err);
+        }
+        match self.rule_for(&tx_db, agent.id, Work::of(&task, true)).await {
+            Ok(Ok(())) => {}
+            Ok(Err(refused)) => {
+                let _ = tx.rollback().await;
+                return Err(refused.for_running(task_id));
+            }
+            Err(err) => {
+                let _ = tx.rollback().await;
+                return Err(err);
+            }
         }
         let next_step = match validate_next_step(&task) {
             Ok(step) => step,
@@ -1452,6 +1494,17 @@ impl Repository for FirestoreRepository {
             return Err(err);
         }
 
+        match self.rule_for(&tx_db, agent.id, Work::of(&task, true)).await {
+            Ok(Ok(())) => {}
+            Ok(Err(refused)) => {
+                let _ = tx.rollback().await;
+                return Err(refused.for_running(task_id));
+            }
+            Err(err) => {
+                let _ = tx.rollback().await;
+                return Err(err);
+            }
+        }
         task.status = TaskStatus::WaitingApproval;
         task.lease_expires_at = None;
         task.approval_request = Some(ApprovalRequest {
@@ -1489,6 +1542,37 @@ impl Repository for FirestoreRepository {
             )));
         }
 
+        if req.approved
+            && let Some(agent_id) = task
+                .claimed_by_agent_id
+                .as_deref()
+                .or(task.assigned_agent_id.as_deref())
+        {
+            let work = Work {
+                assigned: Some(agent_id),
+                started_by: Some(decided_by),
+                ..Work::of(&task, true)
+            };
+            let checked = async {
+                match read_in::<AgentProfile>(&tx_db, COL_AGENTS, agent_id).await? {
+                    Some(agent) => self.may_work_in(&tx_db, &agent, work).await,
+                    None => Ok(Ok(())),
+                }
+            }
+            .await;
+            match checked {
+                Ok(Ok(())) => {}
+                Ok(Err(refused)) => {
+                    let _ = tx.rollback().await;
+                    return Err(refused.for_person());
+                }
+                Err(err) => {
+                    let _ = tx.rollback().await;
+                    return Err(err);
+                }
+            }
+        }
+
         task.approval_decision = Some(ApprovalDecision {
             approved: req.approved,
             decided_by: decided_by.to_owned(),
@@ -1500,6 +1584,7 @@ impl Repository for FirestoreRepository {
                 .claimed_by_agent_id
                 .clone()
                 .or_else(|| task.assigned_agent_id.clone());
+            task.started_by_uid = Some(decided_by.to_owned());
             task.status = TaskStatus::Queued;
         } else {
             task.status = TaskStatus::Cancelled;
@@ -1770,6 +1855,40 @@ struct MentionCursor {
 }
 
 impl FirestoreRepository {
+    /// The rule of section 8.3 for `agent`, with its machine read in the
+    /// transaction of `tx_db`.
+    async fn may_work_in(
+        &self,
+        tx_db: &FirestoreDb,
+        agent: &AgentProfile,
+        work: Work<'_>,
+    ) -> Result<Result<(), Refusal>, DomainError> {
+        let machine = match agent.machine_id.as_deref() {
+            Some(id) if can_be_document_id(id) => {
+                read_in::<Machine>(tx_db, enrollment::COL_MACHINES, id).await?
+            }
+            _ => None,
+        };
+        Ok(may_work(&self.rules, agent, machine.as_ref(), work))
+    }
+
+    /// The same for a claim or a running one, which reads the agent only if
+    /// something could refuse it.
+    async fn rule_for(
+        &self,
+        tx_db: &FirestoreDb,
+        agent_id: &str,
+        work: Work<'_>,
+    ) -> Result<Result<(), Refusal>, DomainError> {
+        if !must_read_agent(&self.rules, agent_id) || !can_be_document_id(agent_id) {
+            return Ok(Ok(()));
+        }
+        match read_in::<AgentProfile>(tx_db, COL_AGENTS, agent_id).await? {
+            Some(agent) => self.may_work_in(tx_db, &agent, work).await,
+            None => Ok(Ok(())),
+        }
+    }
+
     /// The agents that could be in the `poll_keys` of `task`, read in the
     /// transaction of `tx_db`.
     async fn agents_for(

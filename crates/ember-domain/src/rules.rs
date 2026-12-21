@@ -15,6 +15,8 @@ pub enum MemoryActor {
     PersonInProject(String),
     /// An agent, by id and with its one project.
     Agent { id: String, project_id: String },
+    /// A registered agent: its own memories and no shared one (section 8.2).
+    RegisteredAgent { id: String, project_id: String },
 }
 
 impl MemoryActor {
@@ -28,6 +30,11 @@ impl MemoryActor {
                         MemoryScope::Shared => true,
                         MemoryScope::Agent(owner) => id == owner,
                     }
+            }
+            Self::RegisteredAgent { id, project_id } => {
+                !project_id.is_empty()
+                    && entry.project_id == *project_id
+                    && matches!(&entry.scope, MemoryScope::Agent(owner) if id == owner)
             }
         }
     }
@@ -54,6 +61,13 @@ pub fn authorize_memory_put(
     existing: Option<&MemoryEntry>,
     mut entry: MemoryEntry,
 ) -> Result<MemoryEntry, DomainError> {
+    if let MemoryActor::RegisteredAgent { id, .. } = actor
+        && !matches!(&entry.scope, MemoryScope::Agent(owner) if id == owner)
+    {
+        return Err(DomainError::Forbidden(
+            "a registered agent may write only its own memories".into(),
+        ));
+    }
     if let MemoryActor::Agent { id, .. } = actor
         && let MemoryScope::Agent(owner) = &entry.scope
         && id != owner
@@ -345,6 +359,7 @@ mod tests {
             error_msg: None,
             cancel_reason: None,
             cancelled_while_running: false,
+            started_by_uid: None,
             created_by: "user-1".into(),
             created_at: now,
             updated_at: now,

@@ -192,7 +192,7 @@ async fn a_first_request_between_the_reads_and_the_write_of_a_change() {
                     .await
             }
             Change::Revoke => {
-                repo.try_revoke_agent_between(&id, Utc::now(), between)
+                repo.try_revoke_agent_between(&id, "", Utc::now(), between)
                     .await
             }
         };
@@ -302,7 +302,7 @@ async fn a_failed_revoke_releases_its_locks() {
     let (id, _) = old_agent(&repo).await;
     spoil(&repo, COL_AGENT_SECRETS, &id).await;
     assert_failed(
-        repo.try_revoke_agent_between(&id, Utc::now(), async {})
+        repo.try_revoke_agent_between(&id, "", Utc::now(), async {})
             .await,
     );
     assert_unlocked(&repo, &id).await;

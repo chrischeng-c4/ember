@@ -10,7 +10,10 @@ use ember_domain::enrollment::{
     Allowlist, AuditEvent, Limit, Machine, MachineRequest, NewMachineRequest, RENEWALS_PER_MACHINE,
     REQUESTS_PER_HUB, REQUESTS_PER_SOURCE, RequestState, Verdict, limit_window,
 };
-use ember_domain::{AgentProfile, AgentStatus, DomainError, EnrollmentError, hash_api_key};
+use ember_domain::{
+    AgentProfile, AgentStatus, DomainError, EnrollmentError, RegisterRequest, Registered,
+    hash_api_key,
+};
 
 /// Where a transaction takes the time from, after it has read.
 pub type TimeSource = dyn Fn() -> DateTime<Utc> + Send + Sync;
@@ -98,6 +101,10 @@ pub(crate) fn open_request(
     }
 }
 
+pub(crate) fn unknown_credential() -> DomainError {
+    DomainError::Unauthorized("unknown machine credential".into())
+}
+
 pub(crate) fn code_not_found() -> DomainError {
     EnrollmentError::CodeNotFound.into()
 }
@@ -171,6 +178,18 @@ pub trait EnrollmentStore: Send + Sync {
         version: u64,
         now: DateTime<Utc>,
     ) -> Result<Machine, DomainError>;
+
+    /// Registers an agent for the machine `machine_id` with the credential of
+    /// `credential_hash`: checks the credential, decides with
+    /// [`ember_domain::register`] and writes, in one transaction.
+    async fn register_agent(
+        &self,
+        machine_id: &str,
+        credential_hash: &str,
+        request: &RegisterRequest,
+        allowed: &Allowlist,
+        time: &TimeSource,
+    ) -> Result<Registered, DomainError>;
 
     /// The last 50 events of a machine, newest first.
     async fn machine_events(&self, machine_id: &str) -> Result<Vec<AuditEvent>, DomainError>;

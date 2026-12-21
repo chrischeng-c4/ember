@@ -386,7 +386,12 @@ async fn the_later_of_both_times_starts_the_cursor() {
 #[tokio::test]
 async fn a_registered_agent_gets_no_mentions() {
     let hub = hub();
-    let machine = hub.stored("machine", json!({"machine_id": "m1"})).await;
+    let machine = hub
+        .stored(
+            "machine",
+            json!({"machine_id": "m1", "project_id": "default"}),
+        )
+        .await;
     let person = hub.stored("person", json!({})).await;
     let before = hub.record("machine").await;
     hub.say("@machine @person for you").await;

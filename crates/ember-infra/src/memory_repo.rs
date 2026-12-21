@@ -7,14 +7,15 @@ use ember_domain::{
     AgentKey, AgentPresence, AgentProfile, AgentScope, AgentSecret, AgentStatus, ApprovalDecision,
     ApprovalRequest, AskApprovalRequest, CheckpointTaskRequest, CompleteTaskRequest,
     DecideApprovalRequest, DeviceRegistration, DomainError, FailTaskRequest, MemoryActor,
-    MemoryEntry, MemoryQuery, Message, Task, TaskRun, TaskStatus, Thread, UpdateThreadRequest,
-    authorize_memory_delete, authorize_memory_put, authorize_memory_update, can_claim_task,
-    clamp_lease_secs, ensure_assignable, ensure_running_by, is_registered_agent, same_project,
-    truncate_fcm_text, validate_next_step, verify_hash_ct,
+    MemoryEntry, MemoryQuery, Message, Refusal, Task, TaskRun, TaskStatus, Thread,
+    UpdateThreadRequest, Work, WorkRules, authorize_memory_delete, authorize_memory_put,
+    authorize_memory_update, can_claim_task, clamp_lease_secs, ensure_assignable,
+    ensure_running_by, is_registered_agent, may_work, same_project, truncate_fcm_text,
+    validate_next_step, verify_hash_ct,
 };
 use ember_domain::{
     MAX_ACTIVE_PROJECTS, OPEN_TASK_STATUSES, cancel_for_archive, clean_name, ensure_project_open,
-    ensure_same_archive, start_archive, unarchive,
+    ensure_same_archive, must_read_agent, start_archive, unarchive,
 };
 use tokio::sync::{Mutex, Notify, RwLock};
 
@@ -81,6 +82,20 @@ impl StoreState {
         ensure_project_open(self.projects.get(project_id))
     }
 
+    /// The rule of section 8.3 for the agent `agent_id` and `work`, read under
+    /// the lock of the write that depends on it. No agent with this id: nothing
+    /// to refuse here.
+    fn may_work(&self, rules: &WorkRules, agent_id: &str, work: Work<'_>) -> Result<(), Refusal> {
+        let Some(agent) = self.agents.get(agent_id) else {
+            return Ok(());
+        };
+        let machine = agent
+            .machine_id
+            .as_deref()
+            .and_then(|id| self.enrollment.machine(id));
+        may_work(rules, agent, machine, work)
+    }
+
     /// The task of a request of an agent: its project is compared first, then
     /// the status of the project.
     fn agent_task(&mut self, id: &str, agent: AgentScope<'_>) -> Result<&mut Task, DomainError> {
@@ -102,6 +117,7 @@ impl StoreState {
 pub struct InMemoryRepository {
     state: Arc<RwLock<StoreState>>,
     hooks: Arc<Mutex<Hooks>>,
+    rules: WorkRules,
 }
 
 /// What a test makes the store do, to set the order of two requests or to make
@@ -195,16 +211,53 @@ impl InMemoryRepository {
     }
 
     /// For tests: what E4 does when it releases the place of an agent.
-    pub async fn make_dormant(&self, _agent_id: &str) {}
+    pub async fn make_dormant(&self, agent_id: &str) {
+        let mut state = self.state.write().await;
+        let state = &mut *state;
+        let Some(agent) = state.agents.get_mut(agent_id) else {
+            return;
+        };
+        agent.registration.dormant_at = Some(Utc::now());
+        if std::mem::take(&mut agent.registration.holds_place)
+            && let Some(id) = &agent.machine_id
+            && let Some(machine) = state.enrollment.machine_mut(id)
+        {
+            machine.places_used = machine.places_used.saturating_sub(1);
+        }
+    }
 
     /// For tests: what E4 does for a revoke of a machine with its agents.
-    pub async fn disable_machine_agents(&self, _machine_id: &str) {}
+    pub async fn disable_machine_agents(&self, machine_id: &str) {
+        let mut state = self.state.write().await;
+        if let Some(machine) = state.enrollment.machine_mut(machine_id) {
+            machine.agents_disabled = true;
+        }
+    }
 
     /// For tests: an agent, task, thread or memory from before projects.
-    pub async fn forget_project(&self, _id: &str) {}
+    pub async fn forget_project(&self, id: &str) {
+        let mut state = self.state.write().await;
+        if let Some(agent) = state.agents.get_mut(id) {
+            agent.project_id.clear();
+        }
+        if let Some(task) = state.tasks.get_mut(id) {
+            task.project_id.clear();
+        }
+        if let Some(thread) = state.threads.get_mut(id) {
+            thread.project_id.clear();
+        }
+        if let Some(memory) = state.memories.get_mut(id) {
+            memory.project_id.clear();
+        }
+    }
 
     /// For tests: a task that an older server wrote again.
-    pub async fn forget_starter(&self, _task_id: &str) {}
+    pub async fn forget_starter(&self, task_id: &str) {
+        let mut state = self.state.write().await;
+        if let Some(task) = state.tasks.get_mut(task_id) {
+            task.started_by_uid = None;
+        }
+    }
 
     async fn pause(&self, point: &'static str) {
         let gate = self.hooks.lock().await.pauses.remove(point);
@@ -492,12 +545,20 @@ impl Repository for InMemoryRepository {
         self.state.write().await.rotate_key(agent_id, new_secret)
     }
 
-    async fn revoke_agent(
+    fn with_rules(&self, rules: WorkRules) -> Arc<dyn Repository> {
+        Arc::new(Self {
+            rules,
+            ..self.clone()
+        })
+    }
+
+    async fn revoke_agent_as(
         &self,
         agent_id: &str,
+        uid: &str,
         now: DateTime<Utc>,
     ) -> Result<AgentProfile, DomainError> {
-        self.state.write().await.revoke_key(agent_id, now)
+        self.state.write().await.revoke_key(agent_id, uid, now)
     }
 
     async fn mark_mentions_read(
@@ -706,6 +767,9 @@ impl Repository for InMemoryRepository {
             .filter(|id| !id.is_empty())
         {
             ensure_assignable(state.agents.get(assigned), &task.project_id)?;
+            state
+                .may_work(&self.rules, assigned, Work::of(&task, true))
+                .map_err(Refusal::for_person)?;
         }
         if state.tasks.contains_key(&task.id) {
             return Err(DomainError::Conflict(format!(
@@ -797,7 +861,13 @@ impl Repository for InMemoryRepository {
         now: DateTime<Utc>,
     ) -> Result<Task, DomainError> {
         let mut state = self.state.write().await;
-        let task = state.agent_task(task_id, agent)?;
+        let task = state.agent_task(task_id, agent)?.clone();
+        if must_read_agent(&self.rules, agent.id) {
+            state
+                .may_work(&self.rules, agent.id, Work::of(&task, true))
+                .map_err(|refused| refused.for_claim(task_id))?;
+        }
+        let task = state.task_mut(task_id)?;
         can_claim_task(task, agent.id, now)?;
         let clamped = clamp_lease_secs(Some(lease_secs));
         task.status = TaskStatus::Running;
@@ -817,8 +887,14 @@ impl Repository for InMemoryRepository {
         now: DateTime<Utc>,
     ) -> Result<Task, DomainError> {
         let mut state = self.state.write().await;
-        let task = state.agent_task(task_id, agent)?;
-        ensure_running_by(task, agent.id)?;
+        let task = state.agent_task(task_id, agent)?.clone();
+        ensure_running_by(&task, agent.id)?;
+        if must_read_agent(&self.rules, agent.id) {
+            state
+                .may_work(&self.rules, agent.id, Work::of(&task, true))
+                .map_err(|refused| refused.for_running(task_id))?;
+        }
+        let task = state.task_mut(task_id)?;
         let next_step = validate_next_step(task)?;
         task.step_count = next_step;
         if let Some(cp) = req.checkpoint_state {
@@ -840,8 +916,14 @@ impl Repository for InMemoryRepository {
         now: DateTime<Utc>,
     ) -> Result<Task, DomainError> {
         let mut state = self.state.write().await;
-        let task = state.agent_task(task_id, agent)?;
-        ensure_running_by(task, agent.id)?;
+        let task = state.agent_task(task_id, agent)?.clone();
+        ensure_running_by(&task, agent.id)?;
+        if must_read_agent(&self.rules, agent.id) {
+            state
+                .may_work(&self.rules, agent.id, Work::of(&task, true))
+                .map_err(|refused| refused.for_running(task_id))?;
+        }
+        let task = state.task_mut(task_id)?;
         task.status = TaskStatus::WaitingApproval;
         task.lease_expires_at = None;
         task.approval_request = Some(ApprovalRequest {
@@ -879,6 +961,24 @@ impl Repository for InMemoryRepository {
                 task.status
             )));
         }
+        if req.approved {
+            let work = task.clone();
+            if let Some(agent_id) = work
+                .claimed_by_agent_id
+                .as_deref()
+                .or(work.assigned_agent_id.as_deref())
+            {
+                let work = Work {
+                    assigned: Some(agent_id),
+                    started_by: Some(decided_by),
+                    ..Work::of(&work, true)
+                };
+                state
+                    .may_work(&self.rules, agent_id, work)
+                    .map_err(Refusal::for_person)?;
+            }
+        }
+        let task = state.task_mut(task_id)?;
         task.approval_decision = Some(ApprovalDecision {
             approved: req.approved,
             decided_by: decided_by.to_owned(),
@@ -890,6 +990,7 @@ impl Repository for InMemoryRepository {
                 .claimed_by_agent_id
                 .clone()
                 .or_else(|| task.assigned_agent_id.clone());
+            task.started_by_uid = Some(decided_by.to_owned());
             task.status = TaskStatus::Queued;
         } else {
             task.status = TaskStatus::Cancelled;
@@ -1220,6 +1321,7 @@ mod tests {
             error_msg: None,
             cancel_reason: None,
             cancelled_while_running: false,
+            started_by_uid: None,
             created_by: "uid-1".into(),
             created_at: now,
             updated_at: now,
@@ -1463,6 +1565,7 @@ mod tests {
             machine_id: None,
             created_by: None,
             key_version: None,
+            registration: Default::default(),
         };
         let secret = AgentSecret {
             agent_id: "agent-1".into(),

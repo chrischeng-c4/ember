@@ -9,18 +9,20 @@ use ember_domain::{
 use firestore::{FirestoreDb, FirestoreTransaction};
 use tracing::warn;
 
+use super::enrollment::COL_MACHINES;
 use super::{
     COL_AGENT_SECRETS, COL_AGENTS, End, FirestoreRepository, end_tx, map_fs_err, read_in,
     retry_contention,
 };
 use crate::agent_keys::{
     KeyWrite, active_key, adopt, adoption, end_keys, is_repeat, key_in_use, key_version, refusal,
-    replace_key, revoked_key, unknown_key,
+    release_revoked, replace_key, revoked_key, unknown_key,
 };
 use crate::repo::KeyAdoption;
+use ember_domain::enrollment::{AGENT_COUNT_FIELDS, Machine};
 
 pub(super) const COL_AGENT_KEYS: &str = "agent_keys";
-const COL_AGENT_SLUGS: &str = "agent_slugs";
+pub(super) const COL_AGENT_SLUGS: &str = "agent_slugs";
 const COL_SYSTEM: &str = "system";
 const KEYS_MARK: &str = "agent_keys";
 
@@ -29,8 +31,8 @@ const KEYS_MARK: &str = "agent_keys";
 type Outcome = Result<Result<AgentProfile, DomainError>, DomainError>;
 
 #[derive(serde::Serialize, serde::Deserialize)]
-struct SlugHolder {
-    agent_id: String,
+pub(super) struct SlugHolder {
+    pub(super) agent_id: String,
 }
 
 #[derive(serde::Serialize, serde::Deserialize)]
@@ -49,7 +51,7 @@ struct StoredKey {
 
 impl FirestoreRepository {
     /// `agent_secrets` of the agents that hold `key_hash`, at most one.
-    async fn secrets_of_hash(
+    pub(super) async fn secrets_of_hash(
         db: &FirestoreDb,
         key_hash: &str,
     ) -> Result<Vec<AgentSecret>, DomainError> {
@@ -64,7 +66,7 @@ impl FirestoreRepository {
             .map_err(map_fs_err)
     }
 
-    fn stage_keys(
+    pub(super) fn stage_keys(
         &self,
         tx: &mut FirestoreTransaction<'_>,
         writes: &[KeyWrite],
@@ -160,7 +162,7 @@ impl FirestoreRepository {
     }
 
     /// The active documents of an agent, read in the transaction of `tx_db`.
-    async fn active_keys(
+    pub(super) async fn active_keys(
         tx_db: &FirestoreDb,
         agent_id: &str,
     ) -> Result<Vec<(String, AgentKey)>, DomainError> {
@@ -269,12 +271,13 @@ impl FirestoreRepository {
     pub(super) async fn try_revoke_agent_between(
         &self,
         agent_id: &str,
+        uid: &str,
         now: DateTime<Utc>,
         between: impl Future<Output = ()>,
     ) -> Outcome {
         let (mut tx, tx_db) = self.begin_tx().await?;
         let staged = self
-            .stage_revoke(&mut tx, &tx_db, agent_id, now, between)
+            .stage_revoke(&mut tx, &tx_db, agent_id, uid, now, between)
             .await;
         end_tx(tx, staged).await
     }
@@ -284,6 +287,7 @@ impl FirestoreRepository {
         tx: &mut FirestoreTransaction<'_>,
         tx_db: &FirestoreDb,
         agent_id: &str,
+        uid: &str,
         now: DateTime<Utc>,
         between: impl Future<Output = ()>,
     ) -> Result<End<Result<AgentProfile, DomainError>>, DomainError> {
@@ -309,20 +313,33 @@ impl FirestoreRepository {
                 Self::active_keys(tx_db, agent_id).await?,
                 KeyState::Revoked,
             );
+            // A registered agent gives its place back, once.
+            let mut machine: Option<Machine> = match agent.machine_id.as_deref() {
+                Some(id) => read_in(tx_db, COL_MACHINES, id).await?,
+                None => None,
+            };
+            let event = release_revoked(&mut agent, machine.as_mut(), uid, now);
+            let released = event.map(|event| (machine, event));
             agent.status = AgentStatus::Revoked;
             agent.revoked_at = Some(now);
             agent.updated_at = now;
             if let Some(secret) = secret.as_mut() {
                 secret.revoked_at = Some(now);
             }
-            Ok::<_, DomainError>(Some((agent, secret, writes)))
+            Ok::<_, DomainError>(Some((agent, secret, writes, released)))
         }
         .await?;
         between.await;
-        let Some((agent, secret, writes)) = planned else {
+        let Some((agent, secret, writes, released)) = planned else {
             let missing = DomainError::NotFound(format!("agent {agent_id}"));
             return Ok(End::Rollback(Err(missing)));
         };
+        if let Some((machine, event)) = released {
+            if let Some(machine) = machine {
+                self.stage_machine_fields(tx, &machine, &AGENT_COUNT_FIELDS)?;
+            }
+            self.stage_event(tx, event)?;
+        }
         self.stage_keys(tx, &writes)?;
         self.stage_set(tx, COL_AGENTS, agent_id, &agent)?;
         if let Some(secret) = &secret {

@@ -23,6 +23,7 @@ const DEFAULT_PORT: u16 = 8080;
 #[derive(Debug, Default, Deserialize)]
 struct FileConfigOverlay {
     enrollment: Option<String>,
+    hand_made_agents: Option<String>,
     /// A number or `"off"`.
     #[serde(default)]
     client_ip_from_right: Option<serde_json::Value>,
@@ -161,6 +162,21 @@ fn check_client_ip(
     Ok(())
 }
 
+/// Somebody has to be able to connect an agent, and from `paused` on somebody
+/// has to have decided about hand-made ones (section 14.4).
+fn check_hand_made(flag: Enrollment, setting: Option<HandMadeAgents>) -> Result<(), DomainError> {
+    let why = match (flag, setting) {
+        (Enrollment::Off, Some(HandMadeAgents::Off)) => {
+            "EMBER_HAND_MADE_AGENTS is `off` and enrollment is off: no agent could be connected"
+        }
+        (Enrollment::Paused | Enrollment::On, None) => {
+            "EMBER_ENROLLMENT is `on` or `paused`: set EMBER_HAND_MADE_AGENTS to `on` or `off`"
+        }
+        _ => return Ok(()),
+    };
+    Err(DomainError::InvalidInput(why.into()))
+}
+
 /// With enrollment `on`, the server does not start while an existing agent may
 /// have no key document.
 async fn check_agent_keys(flag: Enrollment, repo: &dyn Repository) -> Result<(), DomainError> {
@@ -274,6 +290,11 @@ impl EmberRuntimeConfig {
             .transpose()?
             .unwrap_or_default();
 
+        let hand_made_agents = env_non_empty("EMBER_HAND_MADE_AGENTS")
+            .or(overlay.hand_made_agents)
+            .map(|setting| setting.parse::<HandMadeAgents>())
+            .transpose()?;
+
         let client_ip_from_right = env_non_empty("EMBER_CLIENT_IP_FROM_RIGHT")
             .or_else(|| {
                 overlay.client_ip_from_right.map(|value| match value {
@@ -321,7 +342,7 @@ impl EmberRuntimeConfig {
             projects_enabled,
             enrollment,
             client_ip_from_right,
-            hand_made_agents: None,
+            hand_made_agents,
         })
     }
 
@@ -401,6 +422,7 @@ impl EmberRuntimeConfig {
             )
         };
 
+        check_hand_made(self.enrollment, self.hand_made_agents)?;
         check_client_ip(self.enrollment, self.client_ip_from_right)?;
         check_agent_keys(self.enrollment, repo.as_ref()).await?;
 

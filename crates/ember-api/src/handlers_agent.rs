@@ -6,10 +6,11 @@ use axum::extract::{Path, Query, State};
 use axum::http::StatusCode;
 use chrono::{DateTime, Utc};
 use ember_domain::{
-    AgentMe, AgentPresence, AgentScope, AskApprovalRequest, AttachmentRef, CheckpointTaskRequest,
-    ClaimTaskRequest, CompleteTaskRequest, DomainError, FailTaskRequest, Message, MessageRole,
-    PollResponse, PollState, PostMessageRequest, ProjectStatus, RESERVED_AGENT_SLUGS, Task,
-    clamp_lease_secs, ensure_project_open, same_project, task_artifact_ids,
+    AgentMe, AgentPresence, AgentProfile, AgentScope, AskApprovalRequest, AttachmentRef,
+    CheckpointTaskRequest, ClaimTaskRequest, CompleteTaskRequest, DomainError, FailTaskRequest,
+    Message, MessageRole, PollResponse, PollState, PostMessageRequest, ProjectStatus,
+    RESERVED_AGENT_SLUGS, Task, clamp_lease_secs, ensure_project_open, in_project,
+    is_registered_agent, same_project, task_artifact_ids,
 };
 use ember_infra::PushEvent;
 use serde::Deserialize;
@@ -228,7 +229,7 @@ pub async fn complete_task(
         state.ensure_open(&agent.project_id).await?;
         req.artifact_ids = task_artifact_ids(std::mem::take(&mut req.artifact_ids))?;
         for artifact_id in &req.artifact_ids {
-            let file = state.file_in_project(artifact_id, scope.project_id).await?;
+            let file = state.file_for_agent(artifact_id, &agent).await?;
             if file.is_none() {
                 return Err(DomainError::InvalidInput(
                     "artifact_ids must be stored files of this project".into(),
@@ -267,14 +268,10 @@ pub async fn complete_task(
             author_id: agent.id.clone(),
             author_name: agent.name.clone(),
             // The task is completed already: a failed lookup only loses the mentions.
-            mentions: state
-                .mentions_in(&summary, &task.project_id)
+            mentions: mentions_of(&state, &agent, &summary, &task.project_id)
                 .await
                 .inspect_err(|err| tracing::warn!(%err, "mentions were not looked up"))
-                .unwrap_or_default()
-                .into_iter()
-                .map(|(slug, _)| slug)
-                .collect(),
+                .unwrap_or_default(),
             content,
             content_offloaded,
             attachments,
@@ -336,6 +333,21 @@ pub async fn fail_task(
     Ok(Json(task))
 }
 
+/// The slugs that a text of this agent calls. What a registered agent writes
+/// calls nobody (section 8.2).
+async fn mentions_of(
+    state: &AppState,
+    agent: &AgentProfile,
+    content: &str,
+    project_id: &str,
+) -> Result<Vec<String>, DomainError> {
+    if is_registered_agent(agent) {
+        return Ok(Vec::new());
+    }
+    let called = state.mentions_in(content, project_id).await?;
+    Ok(called.into_iter().map(|(slug, _)| slug).collect())
+}
+
 /// An agent's message may name a task of the same thread that is not another
 /// agent's.
 async fn check_message_task(
@@ -346,7 +358,10 @@ async fn check_message_task(
     project_id: &str,
 ) -> Result<(), DomainError> {
     let task = match state.repo.get_task(task_id).await {
-        Ok(task) if task.thread_id == thread_id && same_project(&task.project_id, project_id) => {
+        Ok(task)
+            if task.thread_id == thread_id
+                && in_project(agent_id, project_id, &task.project_id) =>
+        {
             task
         }
         Ok(_) | Err(DomainError::NotFound(_)) => {
@@ -374,7 +389,7 @@ const MAX_ATTACHMENTS: usize = 20;
 async fn stored_attachments(
     state: &AppState,
     requested: Vec<AttachmentRef>,
-    project_id: &str,
+    agent: &AgentProfile,
 ) -> Result<Vec<AttachmentRef>, DomainError> {
     if requested.len() > MAX_ATTACHMENTS {
         return Err(DomainError::InvalidInput(format!(
@@ -388,10 +403,7 @@ async fn stored_attachments(
             stored.push(read.clone());
             continue;
         }
-        let Some(meta) = state
-            .file_in_project(&attachment.artifact_id, project_id)
-            .await?
-        else {
+        let Some(meta) = state.file_for_agent(&attachment.artifact_id, agent).await? else {
             return Err(DomainError::InvalidInput(
                 "attachment is not a stored artifact".into(),
             ));
@@ -420,21 +432,28 @@ pub async fn post_agent_message(
     }
 
     let thread = state.repo.get_thread(&thread_id).await?;
-    if !same_project(&thread.project_id, &agent.project_id) {
+    if !in_project(&agent.id, &agent.project_id, &thread.project_id) {
         return Err(DomainError::NotFound(format!("thread {thread_id}")).into());
     }
     state.ensure_open(&agent.project_id).await?;
+    if is_registered_agent(&agent) {
+        let tasks = state.repo.list_tasks(None, Some(&thread_id)).await?;
+        if !tasks
+            .iter()
+            .any(|task| task.assigned_agent_id.as_deref() == Some(agent.id.as_str()))
+        {
+            return Err(DomainError::Forbidden(
+                "this agent writes only in threads with a task for it".into(),
+            )
+            .into());
+        }
+    }
     if let Some(task_id) = req.task_id.as_deref() {
         check_message_task(&state, &agent.id, &thread_id, task_id, &thread.project_id).await?;
     }
-    let attachments = stored_attachments(&state, req.attachments, &thread.project_id).await?;
+    let attachments = stored_attachments(&state, req.attachments, &agent).await?;
 
-    let mentions = state
-        .mentions_in(&req.content, &thread.project_id)
-        .await?
-        .into_iter()
-        .map(|(slug, _)| slug)
-        .collect();
+    let mentions = mentions_of(&state, &agent, &req.content, &thread.project_id).await?;
     let (content, content_offloaded, attachments) = state
         .maybe_offload_message(&req.content, attachments, &agent.id, &thread.project_id)
         .await?;
