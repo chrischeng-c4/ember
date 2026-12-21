@@ -137,6 +137,7 @@ fn build_harness_allowing(
         projects_enabled: false,
         enrollment: Default::default(),
         client_ip_from_right: None,
+        hand_made_agents: None,
     };
 
     let client_config = config.client_config();

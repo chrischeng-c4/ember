@@ -19,7 +19,7 @@ pub use api_key::{
 pub use enrollment::EnrollmentError;
 pub use error::{ApiErrorBody, DomainError};
 pub use machine::{
-    ClientIpFromRight, Enrollment, MACHINE_CREDENTIAL_PREFIX, USER_CODE_ALPHABET,
+    ClientIpFromRight, Enrollment, HandMadeAgents, MACHINE_CREDENTIAL_PREFIX, USER_CODE_ALPHABET,
     machine_credential_id, normalize_user_code, show_user_code,
 };
 pub use model::*;

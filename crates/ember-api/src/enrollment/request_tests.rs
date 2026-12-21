@@ -57,6 +57,7 @@ async fn hub(ip: ClientIpFromRight) -> Hub {
         projects_enabled: true,
         enrollment: Enrollment::On,
         client_ip_from_right: Some(ip),
+        hand_made_agents: None,
     };
     let client_config = config.client_config();
     let infra = EmberInfra {

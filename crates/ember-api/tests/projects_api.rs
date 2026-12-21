@@ -78,6 +78,7 @@ fn bare(projects_enabled: bool) -> Hub {
         projects_enabled,
         enrollment: Default::default(),
         client_ip_from_right: None,
+        hand_made_agents: None,
     };
     let notifier = Arc::new(RecordingNotifier::new());
     let client_config = config.client_config();

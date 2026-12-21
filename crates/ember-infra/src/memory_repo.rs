@@ -194,6 +194,18 @@ impl InMemoryRepository {
         state.enrollment.alter(machine_id, revoked, places_used);
     }
 
+    /// For tests: what E4 does when it releases the place of an agent.
+    pub async fn make_dormant(&self, _agent_id: &str) {}
+
+    /// For tests: what E4 does for a revoke of a machine with its agents.
+    pub async fn disable_machine_agents(&self, _machine_id: &str) {}
+
+    /// For tests: an agent, task, thread or memory from before projects.
+    pub async fn forget_project(&self, _id: &str) {}
+
+    /// For tests: a task that an older server wrote again.
+    pub async fn forget_starter(&self, _task_id: &str) {}
+
     async fn pause(&self, point: &'static str) {
         let gate = self.hooks.lock().await.pauses.remove(point);
         if let Some(gate) = gate {

@@ -170,6 +170,7 @@ impl World {
             projects_enabled: true,
             enrollment: setup.enrollment,
             client_ip_from_right: Some(setup.ip),
+            hand_made_agents: None,
         };
         let client_config = config.client_config();
         let infra = EmberInfra {
