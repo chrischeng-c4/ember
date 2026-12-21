@@ -202,3 +202,29 @@ test("changed documents are passed on, with times as text", async () => {
   world.snapshots.error({ code: "permission-denied" });
   assert.equal(seen.length, 1);
 });
+
+test("an upload names the project of its draft", async () => {
+  const sent = [];
+  define(
+    "XMLHttpRequest",
+    class {
+      headers = {};
+      upload = {};
+      open() {}
+      setRequestHeader(name, value) {
+        this.headers[name] = value;
+      }
+      send() {
+        sent.push(this.headers);
+        Object.assign(this, { status: 201, responseText: "{}" });
+        this.onload();
+      }
+    },
+  );
+  const bridge = await load();
+  const file = { type: "text/plain" };
+  await bridge.uploadArtifact(file, "a.txt", () => {}, "p-atlas").done;
+  await bridge.uploadArtifact(file, "a.txt", () => {}, "").done;
+  assert.equal(sent[0]["x-ember-project"], "p-atlas");
+  assert.ok(!("x-ember-project" in sent[1]));
+});

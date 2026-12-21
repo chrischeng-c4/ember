@@ -209,6 +209,7 @@ A workspace without a project registers no agent and takes no task.
 
 ### 5.1 Switching
 
+- While there are fewer than two active projects, there is no switcher, and no screen or form shows anything about projects (decided by the repository owner on 2026-12-21). The design's "No projects yet" in the switcher, and how a person then reaches New project, belong to P5b.
 - The switcher is in the header of every screen. It lists **All projects**, then the active projects by name, then **New project** and **Manage projects**.
 - It filters all four screens. The browser remembers the last choice for each account. Without one, or when that project is archived or does not exist any more, it is All projects.
 - A project shows the number of threads that are unread for this person plus tasks that wait for approval or have stopped (`needs_human`, or an expired lease that the page knows of). The badges at Threads and Tasks count the chosen project. (Counting stopped tasks is a default set on 2026-12-20, [connector protocol](agent-connector-protocol.md) section 20.3.) A dot on the switcher says that another project needs attention.
@@ -219,7 +220,7 @@ A workspace without a project registers no agent and takes no task.
 ### 5.2 All projects
 
 - Threads, task cards, agent cards and memories show the project name. With one chosen project they do not.
-- New thread, Register New Agent and Add Shared Memory need a project. With one chosen project, the field has it. In All projects, the field is empty at first. The person must choose, so that nothing goes to the wrong project by accident.
+- New thread, Register New Agent and Add Shared Memory need a project. With one chosen project, New thread has no project field: the thread gets the chosen project, as on the design's switcher boards (decided by the repository owner on 2026-12-21). The agent and memory forms show the field with the chosen project in it. In All projects, the field is empty at first. The person must choose, so that nothing goes to the wrong project by accident.
 - The approval card shows the project before the approve button.
 
 ### 5.3 Search

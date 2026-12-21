@@ -19,6 +19,7 @@ pub fn layout(page: View) -> View {
                 <link rel="stylesheet" href=asset("/css/agents.css")/>
                 <link rel="stylesheet" href=asset("/css/memories.css")/>
                 <link rel="stylesheet" href=asset("/css/widgets.css")/>
+                <link rel="stylesheet" href=asset("/css/projects.css")/>
                 <title>"Ember Hub"</title>
             </head>
             <body>

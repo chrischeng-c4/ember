@@ -59,8 +59,9 @@ async fn page_loads_surface_then_the_theme_from_this_origin() {
     }
 }
 
-const STYLE_SHEETS: [&str; 9] = [
+const STYLE_SHEETS: [&str; 10] = [
     "theme", "base", "shell", "auth", "threads", "tasks", "agents", "memories", "widgets",
+    "projects",
 ];
 
 /// `/css/<name>.<16 hex digits>.css`
