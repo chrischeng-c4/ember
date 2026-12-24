@@ -44,6 +44,7 @@ scenarios!(
     renewals_count_for_their_machine,
     an_approval_at_the_expiry_is_refused,
     an_archived_project_is_not_added,
+    a_replaced_credential_writes_nothing,
     a_request_is_not_approved_for_an_archived_project,
     an_old_code_does_not_find_a_later_request,
     a_registered_agent_is_stored_and_revoked,
@@ -282,6 +283,22 @@ async fn put<T: serde::Serialize + serde::de::DeserializeOwned + Send + Sync>(
         .execute::<T>()
         .await
         .expect("write");
+}
+
+#[tokio::test]
+#[ignore = "needs the Firestore emulator"]
+async fn a_revoked_machine_writes_nothing() {
+    let repo = repo().await;
+    seed(&repo).await;
+    let machine = connected(&repo, &[ATLAS]).await;
+    let mut stored = repo
+        .machine(&machine.0)
+        .await
+        .expect("read")
+        .expect("machine");
+    stored.revoked_at = Some(start());
+    put(&repo, super::COL_MACHINES, &machine.0, &stored).await;
+    scenarios::a_revoked_machine_writes_nothing(&repo, &machine).await;
 }
 
 #[test]

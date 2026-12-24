@@ -18,7 +18,10 @@ use ember_infra::{
 use serde_json::json;
 use uuid::Uuid;
 
-use super::{CodeView, create_request, normalize_user_code};
+use super::{
+    CodeView, REMEMBERED, create_request, get_own_machine, minute_end, normalize_user_code,
+    register_agent,
+};
 use crate::error::ApiError;
 use crate::state::AppState;
 
@@ -129,6 +132,23 @@ impl Hub {
 
     fn pass(&self, time: Duration) {
         *self.time.lock().unwrap() += time;
+    }
+
+    async fn approve_renewal(&self, code: &str) {
+        let verdict = Verdict {
+            approve: true,
+            uid: "demo-user-a".into(),
+            name: "Alex".into(),
+            days: None,
+            max_agents: None,
+            project_ids: vec![DEFAULT_PROJECT_ID.into()],
+            projects_version: Some(1),
+        };
+        let now = *self.time.lock().unwrap();
+        self.repo
+            .decide_machine_request(code, &verdict, &move || now)
+            .await
+            .unwrap();
     }
 
     /// A machine that the owner approved.
@@ -441,20 +461,7 @@ async fn a_credential_taken_away_during_the_wait_is_refused() {
     let running = hub.state.machines.renewals.lock().await;
     let mut sent = hub.renew(&replaced);
     assert!(now_or_never(&mut sent).await.is_none());
-    let now = *hub.time.lock().unwrap();
-    let verdict = Verdict {
-        approve: true,
-        uid: "demo-user-a".into(),
-        name: "Alex".into(),
-        days: None,
-        max_agents: None,
-        project_ids: vec![DEFAULT_PROJECT_ID.into()],
-        projects_version: Some(1),
-    };
-    hub.repo
-        .decide_machine_request(&code, &verdict, &move || now)
-        .await
-        .unwrap();
+    hub.approve_renewal(&code).await;
     drop(running);
     assert_eq!(error_code(&sent.await), "CREDENTIAL_REPLACED");
 }
@@ -486,4 +493,188 @@ async fn a_renewal_counts_at_most_once_for_its_source() {
     drop(running);
     assert_eq!(status_of(&hub.send(&new, Some(&known), from).await), 201);
     assert_eq!(count(), 1);
+}
+
+type Outcome = Pin<Box<dyn Future<Output = (u16, String)> + Send>>;
+
+fn outcome_of<T: 'static>(
+    sent: impl Future<Output = Result<T, ApiError>> + Send + 'static,
+    status: impl FnOnce(T) -> u16 + Send + 'static,
+) -> Outcome {
+    Box::pin(tokio::task::unconstrained(async move {
+        match sent.await {
+            Ok(answer) => (status(answer), String::new()),
+            Err(ApiError(refused)) => (
+                refused.status_code(),
+                DomainError::error_code(&refused).to_owned(),
+            ),
+        }
+    }))
+}
+
+fn headers_of(machine: &Machine, forwarded: Option<&str>) -> HeaderMap {
+    let mut headers = HeaderMap::new();
+    let value = format!("Bearer {}", machine.secret);
+    headers.insert("authorization", value.parse().unwrap());
+    if let Some(forwarded) = forwarded {
+        headers.insert("x-forwarded-for", forwarded.parse().unwrap());
+    }
+    headers
+}
+
+impl Hub {
+    fn register(&self, machine: &Machine, forwarded: Option<&str>) -> Outcome {
+        let body = json!({
+            "installation_id": Uuid::new_v4().to_string(),
+            "name": "Coder",
+            "key_prefix": "emb_0123abcd",
+            "key_hash": hash_api_key(&Uuid::new_v4().to_string()),
+            "accepts_tasks": true,
+            "replace_key_version": null,
+            "project_id": DEFAULT_PROJECT_ID,
+        });
+        let sent = register_agent(
+            State(Arc::clone(&self.state)),
+            headers_of(machine, forwarded),
+            Bytes::from(body.to_string()),
+        );
+        outcome_of(sent, |(status, _)| status.as_u16())
+    }
+
+    /// `GET /machine`.
+    fn read(&self, machine: &Machine, forwarded: Option<&str>) -> Outcome {
+        let sent = get_own_machine(
+            State(Arc::clone(&self.state)),
+            headers_of(machine, forwarded),
+        );
+        outcome_of(sent, |_| 200)
+    }
+
+    fn count_refusals(&self, source: &str, count: u32) {
+        let now = *self.time.lock().unwrap();
+        let mut memory = self.state.machines.lock();
+        *memory
+            .refusals
+            .entry(source, now, minute_end(now))
+            .expect("room") = count;
+    }
+
+    /// Fills the table of refused credentials of the sources.
+    fn fill_sources(&self) {
+        let used = self.state.machines.lock().refusals.len();
+        for n in used..REMEMBERED {
+            self.count_refusals(&format!("filled-{n}"), 1);
+        }
+    }
+}
+
+/// Section 3.3: without room for one more source, a request with a credential
+/// is treated as one of an unknown source.
+#[tokio::test]
+async fn a_full_table_of_sources_refuses_no_good_credential() {
+    let hub = hub(ClientIpFromRight::Position(1)).await;
+    let known = hub.connected().await;
+    let full = Some("203.0.113.31");
+    hub.count_refusals("203.0.113.31", 120);
+    hub.fill_sources();
+    let new = Some("203.0.113.30");
+    let next = Machine::of(known.id.clone());
+
+    assert_eq!(status_of(&hub.send(&next, Some(&known), new).await), 201);
+    assert_eq!(hub.read(&known, new).await.0, 200);
+    assert_eq!(hub.register(&known, new).await.0, 201);
+
+    // A wrong credential gets the refusal of its own.
+    let wrong = || Machine::of(known.id.clone());
+    let sent = hub.send(&next, Some(&wrong()), new).await;
+    assert_eq!(status_of(&sent), 409);
+    assert_eq!(hub.read(&wrong(), new).await.0, 401);
+    assert_eq!(hub.register(&wrong(), new).await.0, 401);
+
+    // A new request for a connection needs a place in the table.
+    let sent = hub.send(&Machine::new(), None, new).await;
+    assert_eq!(status_of(&sent), 429);
+
+    // A source that the table has keeps its limit.
+    let another = Machine::of(known.id.clone());
+    let sent = hub.send(&another, Some(&known), full).await;
+    assert_eq!(status_of(&sent), 429);
+    assert_eq!(hub.read(&known, full).await.0, 429);
+    assert_eq!(hub.register(&known, full).await.0, 429);
+
+    assert_eq!(hub.state.machines.lock().refusals.len(), REMEMBERED);
+    assert_eq!(hub.refusals_of("203.0.113.31"), 120);
+    assert_eq!(hub.refusals_of("203.0.113.30"), 0);
+}
+
+#[tokio::test]
+async fn a_request_without_a_place_in_the_table_gives_none_back() {
+    let hub = hub(ClientIpFromRight::Position(1)).await;
+    let known = hub.connected().await;
+    hub.fill_sources();
+    let from = "203.0.113.32";
+    let running = hub.state.machines.renewals.lock().await;
+    let mut sent = hub.send(&Machine::of(known.id.clone()), Some(&known), Some(from));
+    assert!(now_or_never(&mut sent).await.is_none());
+    // There is room again, and others of this source are counted.
+    {
+        let mut memory = hub.state.machines.lock();
+        let other = memory.refusals.entries.keys().next().unwrap().clone();
+        memory.refusals.entries.remove(&other);
+    }
+    hub.count_refusals(from, 5);
+    drop(running);
+    assert_eq!(status_of(&sent.await), 201);
+    assert_eq!(hub.refusals_of(from), 5);
+}
+
+#[tokio::test]
+async fn a_read_that_is_given_up_gives_its_count_back() {
+    let hub = hub(ClientIpFromRight::Position(1)).await;
+    let now = *hub.time.lock().unwrap();
+    let counted = hub
+        .state
+        .machines
+        .admit_credential("some", Some("a"), now)
+        .unwrap();
+    assert_eq!(hub.refusals_of("a"), 1);
+    drop(counted);
+    assert_eq!(hub.refusals_of("a"), 0);
+}
+
+/// The transaction checks the credential of a registration again.
+#[tokio::test]
+async fn a_credential_taken_away_while_a_registration_waits_is_refused() {
+    let hub = hub(ClientIpFromRight::Off).await;
+
+    let revoked = hub.connected().await;
+    let other = hub.connected().await;
+    let place = hub.state.machines.registering(&revoked.id).unwrap();
+    let running = place.turn.lock().await;
+    let mut sent = hub.register(&revoked, None);
+    assert_eq!(poll_once(&mut sent).await, None);
+    // Another machine does not wait.
+    assert_eq!(hub.register(&other, None).await.0, 201);
+    hub.repo.alter_machine(&revoked.id, true, 0).await;
+    drop(running);
+    assert_eq!(sent.await.1, "MACHINE_REVOKED");
+
+    let replaced = hub.connected().await;
+    let next = Machine::of(replaced.id.clone());
+    let code = code_of(&hub.send(&next, Some(&replaced), None).await);
+    let place = hub.state.machines.registering(&replaced.id).unwrap();
+    let running = place.turn.lock().await;
+    let mut sent = hub.register(&replaced, None);
+    assert_eq!(poll_once(&mut sent).await, None);
+    hub.approve_renewal(&code).await;
+    drop(running);
+    assert_eq!(sent.await.1, "CREDENTIAL_REPLACED");
+}
+
+async fn poll_once(sent: &mut Outcome) -> Option<(u16, String)> {
+    tokio::select! {
+        biased;
+        answer = sent => Some(answer),
+        () = std::future::ready(()) => None,
+    }
 }

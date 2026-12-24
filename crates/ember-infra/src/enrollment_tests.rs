@@ -358,6 +358,48 @@ pub(crate) async fn a_request_is_not_approved_for_an_archived_project(repo: &dyn
     assert!(repo.machine(&new.machine_id).await.expect("read").is_none());
 }
 
+/// The write of a registration and of a renewal checks the old credential
+/// again: it may have ended while the request waited.
+pub(crate) async fn a_replaced_credential_writes_nothing(repo: &dyn Repository) {
+    seed(repo).await;
+    let machine = connected(repo, &[ATLAS]).await;
+    let wrong = (machine.0.clone(), hash_api_key("wrong"));
+    let refused = register_on(repo, &wrong, &registration(ATLAS)).await;
+    assert_eq!(code_of(refused), "UNAUTHORIZED");
+    let renewal = request(&machine.0, Some(&wrong.1));
+    assert_eq!(code_of(ask(repo, &renewal, None).await), "MACHINE_EXISTS");
+
+    let renewal = request(&machine.0, Some(&machine.1));
+    let code = ask(repo, &renewal, None).await.expect("renewal");
+    decide(repo, &code, &approval(&[ATLAS], Some(1)), start())
+        .await
+        .expect("approve");
+    let refused = register_on(repo, &machine, &registration(ATLAS)).await;
+    assert_eq!(code_of(refused), "CREDENTIAL_REPLACED");
+    let late = request(&machine.0, Some(&machine.1));
+    assert_eq!(code_of(ask(repo, &late, None).await), "CREDENTIAL_REPLACED");
+    assert!(
+        repo.machine_request(&late.credential_hash)
+            .await
+            .expect("read")
+            .is_none()
+    );
+    assert_eq!(places(repo, &machine.0).await, 0);
+}
+
+/// The same for a machine that was revoked. The caller revokes `machine`,
+/// which `connected` gave.
+pub(crate) async fn a_revoked_machine_writes_nothing(
+    repo: &dyn Repository,
+    machine: &(String, String),
+) {
+    let refused = register_on(repo, machine, &registration(ATLAS)).await;
+    assert_eq!(code_of(refused), "MACHINE_REVOKED");
+    let renewal = request(&machine.0, Some(&machine.1));
+    assert_eq!(code_of(ask(repo, &renewal, None).await), "MACHINE_REVOKED");
+    assert_eq!(places(repo, &machine.0).await, 0);
+}
+
 // ---------------------------------------------------------------------------
 // E3: registration
 // ---------------------------------------------------------------------------
@@ -718,6 +760,7 @@ mod memory {
         renewals_count_for_their_machine,
         an_approval_at_the_expiry_is_refused,
         an_archived_project_is_not_added,
+        a_replaced_credential_writes_nothing,
         a_request_is_not_approved_for_an_archived_project,
         an_old_code_does_not_find_a_later_request,
         a_registered_agent_is_stored_and_revoked,
@@ -739,6 +782,15 @@ mod memory {
         theirs.key_hash = hash;
         let refused = super::register_on(&repo, &machine, &theirs).await;
         assert_eq!(super::code_of(refused), "KEY_IN_USE");
+    }
+
+    #[tokio::test]
+    async fn a_revoked_machine_writes_nothing() {
+        let repo = InMemoryRepository::new();
+        super::seed(&repo).await;
+        let machine = super::connected(&repo, &[super::ATLAS]).await;
+        repo.alter_machine(&machine.0, true, 0).await;
+        super::a_revoked_machine_writes_nothing(&repo, &machine).await;
     }
 
     #[tokio::test]
