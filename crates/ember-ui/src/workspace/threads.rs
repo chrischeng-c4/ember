@@ -134,12 +134,19 @@ pub(super) fn apply_messages(
 }
 
 fn mark_thread_read(state: WorkspaceState, thread_id: String) {
+    let session = state.session.0.get_untracked();
     bridge::spawn_local(async move {
         let path = format!("/api/v1/threads/{thread_id}/read");
-        if bridge::api_post_empty(&path).await.is_ok() {
-            load_threads(state);
-        }
+        let reply = bridge::api_post_empty(&path).await;
+        apply_marked_read(state, session, reply);
     });
+}
+
+/// The list says which threads are unread, so it is loaded again.
+fn apply_marked_read(state: WorkspaceState, session: u64, reply: Result<(), bridge::ApiError>) {
+    if reply.is_ok() {
+        load_threads(state);
+    }
 }
 
 pub(super) fn select_thread(state: WorkspaceState, thread_id: String) {
@@ -2257,5 +2264,33 @@ mod tests {
             assert!(titles(state).is_empty(), "{next:?}");
             assert!(texts(state).is_empty(), "{next:?}");
         }
+    }
+
+    /// A number taken when the reply arrives would put the replies in the order
+    /// they arrive in.
+    #[test]
+    fn a_load_takes_its_number_when_it_is_asked_for() {
+        let state = signed_in();
+        load_threads(state);
+        load_messages(state, "thread-1".into());
+        assert_eq!(state.threads_requested.0.get_untracked(), 1);
+        assert_eq!(state.messages_requested.0.get_untracked(), 1);
+    }
+
+    #[test]
+    fn marking_a_thread_read_reloads_the_list_only_for_the_same_account() {
+        let state = signed_in();
+        state.account.1.set(Some("user-a".into()));
+        let session = state.session.0.get_untracked();
+        let requested = || state.threads_requested.0.get_untracked();
+
+        apply_marked_read(state, session, Err(offline()));
+        assert_eq!(requested(), 0);
+        apply_marked_read(state, session, Ok(()));
+        assert_eq!(requested(), 1);
+
+        super::super::forget_user(state);
+        apply_marked_read(state, session, Ok(()));
+        assert_eq!(requested(), 1);
     }
 }
