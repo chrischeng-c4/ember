@@ -722,9 +722,9 @@
   margin-inline: 0;
 }
 
-/* On a phone the form to create or rename takes the whole screen. */
+/* On a phone the form for a new project takes the whole screen. */
 @media (max-width: 860px) {
-  #ember-project-dialog[data-kind="form"] {
+  #ember-project-dialog[data-kind="new"] {
     width: 100%;
     height: 100%;
     max-width: none;
@@ -735,7 +735,7 @@
     background: var(--md-sys-color-background);
   }
 
-  #ember-project-dialog[data-kind="form"] .sm-dialog__surface {
+  #ember-project-dialog[data-kind="new"] .sm-dialog__surface {
     display: flex;
     flex-direction: column;
     width: 100%;
@@ -745,36 +745,136 @@
     background: var(--md-sys-color-background);
   }
 
-  #ember-project-dialog[data-kind="form"] .sm-dialog__headline {
+  #ember-project-dialog[data-kind="new"] .sm-dialog__headline {
     padding-left: 40px;
   }
 
-  #ember-project-dialog[data-kind="form"] .sm-dialog__body {
+  #ember-project-dialog[data-kind="new"] .sm-dialog__body {
     flex: 1;
   }
 
-  #ember-project-dialog[data-kind="form"] .ember-project-close {
+  #ember-project-dialog[data-kind="new"] .ember-project-close {
     position: absolute;
     top: 16px;
     left: 8px;
     display: inline-flex;
   }
 
-  #ember-project-dialog[data-kind="form"] #ember-project-cancel {
+  #ember-project-dialog[data-kind="new"] #ember-project-cancel {
     display: none;
   }
 
-  #ember-project-dialog[data-kind="form"] .ember-project-accept {
+  #ember-project-dialog[data-kind="new"] .ember-project-accept {
     width: 100%;
     height: 48px;
   }
 
-  #ember-project-dialog[data-kind="form"] .ember-project-form .sm-text-field {
+  #ember-project-dialog[data-kind="new"] .ember-project-form .sm-text-field {
     --md-sys-color-surface: var(--md-sys-color-background);
   }
 
   .ember-manage-actions {
     width: 100%;
     justify-content: flex-end;
+  }
+}
+
+/* Manage projects: the title, the sections and the buttons of the rows. */
+.ember-manage {
+  position: relative;
+}
+
+.ember-manage h2 {
+  font-size: 24px;
+  font-weight: 400;
+  line-height: 32px;
+}
+
+.ember-manage h2:focus-visible {
+  outline: 3px solid var(--md-sys-color-primary);
+  outline-offset: 2px;
+}
+
+.ember-manage-section {
+  color: var(--md-sys-color-on-surface);
+  font-size: 18px;
+}
+
+.ember-manage-actions .ember-card-button {
+  border-color: transparent;
+}
+
+.ember-manage-actions [id^="project-archive-"] {
+  color: var(--md-sys-color-error);
+}
+
+.ember-manage-actions [id^="project-continue-"],
+#ember-project-dialog[data-kind="archive"] .ember-project-accept {
+  border-color: transparent;
+  background: var(--md-sys-color-secondary-container);
+  color: var(--md-sys-color-on-secondary-container);
+}
+
+@media (min-width: 861px) {
+  .ember-manage > h2,
+  .ember-manage-blurb {
+    padding-right: 180px;
+  }
+
+  .ember-manage-body > div > .ember-manage-new {
+    position: absolute;
+    top: 0;
+    right: 0;
+    padding: 0;
+  }
+}
+
+@media (max-width: 860px) {
+  .ember-manage h2 {
+    font-size: 22px;
+    line-height: 28px;
+  }
+
+  .ember-manage-section {
+    font-size: 16px;
+  }
+
+  .ember-manage-body > div > .ember-manage-new,
+  .ember-manage-body > div > .ember-manage-new .sm-button-host,
+  .ember-manage-body > div > .ember-manage-new .sm-button {
+    justify-content: center;
+    width: 100%;
+  }
+}
+
+/* A message inside a dialog stands apart from the text below it. */
+#ember-project-dialog .ember-form-alert {
+  margin-bottom: 12px;
+}
+
+/* The name field shows its own error, without being drawn again. */
+.ember-project-note-slot .ember-form-alert {
+  margin: 0;
+  padding: 0;
+  background: none;
+  color: var(--md-sys-color-error);
+  font-size: 12px;
+}
+
+.ember-project-form:has(.ember-project-note-slot .ember-form-alert) .sm-text-field__outline,
+.ember-project-form:has(.ember-project-note-slot .ember-form-alert) .sm-text-field__notch,
+.ember-project-form:has(.ember-project-note-slot .ember-form-alert) .sm-text-field__label {
+  border-color: var(--md-sys-color-error);
+  color: var(--md-sys-color-error);
+}
+
+.ember-project-note-warning {
+  color: var(--md-sys-color-on-surface-variant);
+}
+
+@media (max-width: 860px) {
+  .ember-manage-body > div > .ember-manage-new surface-button {
+    display: block;
+    width: 100%;
   }
 }

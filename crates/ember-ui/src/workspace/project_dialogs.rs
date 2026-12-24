@@ -913,7 +913,7 @@ fn render_form(state: WorkspaceState, shown: ProjectDialog) -> View {
         state,
         shown.serial,
         &headline,
-        "form",
+        if new { "new" } else { "rename" },
         body,
         vec![cancel, accept],
         NAME_ID,

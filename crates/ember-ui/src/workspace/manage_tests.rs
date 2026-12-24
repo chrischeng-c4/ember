@@ -1125,3 +1125,22 @@ fn the_name_field_takes_the_focus_of_the_dialog() {
         "{shown}"
     );
 }
+
+#[test]
+fn the_phone_menu_has_projects_between_push_and_sign_out() {
+    let state = creating();
+    let phone = header(state).1;
+    let push = phone.find("Enable Push").expect("push");
+    let projects = phone.find(">Projects<").expect("projects");
+    let out = phone.find("Sign Out").expect("sign out");
+    assert!(push < projects && projects < out, "{phone}");
+}
+
+#[test]
+fn only_a_new_project_takes_the_whole_screen_of_a_phone() {
+    let state = creating();
+    open_new(state, "ember-new-project");
+    assert!(dialog(state).contains("data-kind=\"new\""));
+    open_rename(state, ATLAS, "project-rename-p-atlas");
+    assert!(dialog(state).contains("data-kind=\"rename\""));
+}

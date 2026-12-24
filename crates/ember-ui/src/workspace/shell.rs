@@ -133,28 +133,27 @@ fn render_header_actions(state: WorkspaceState) -> View {
                 MenuItem::new(line, MenuItemAction::Command(WeaveHandler::noop())).disabled(true),
             );
         }
+        options = options.divider().item(
+            MenuItem::new(
+                push_label,
+                MenuItemAction::Command(WeaveHandler::new(move |_| {
+                    trigger_enable_push(state);
+                })),
+            )
+            .leading_icon(MaterialSymbol::Notifications),
+        );
+        // Projects sits between push and Sign Out (section 5.7).
         if entry {
-            options = options.divider().item(projects_item!(state));
+            options = options.item(projects_item!(state));
         }
         menu(
-            options
-                .divider()
-                .item(
-                    MenuItem::new(
-                        push_label,
-                        MenuItemAction::Command(WeaveHandler::new(move |_| {
-                            trigger_enable_push(state);
-                        })),
-                    )
-                    .leading_icon(MaterialSymbol::Notifications),
+            options.item(
+                MenuItem::new(
+                    "Sign Out",
+                    MenuItemAction::Command(WeaveHandler::new(move |_| sign_out(state))),
                 )
-                .item(
-                    MenuItem::new(
-                        "Sign Out",
-                        MenuItemAction::Command(WeaveHandler::new(move |_| sign_out(state))),
-                    )
-                    .leading_icon(MaterialSymbol::Logout),
-                ),
+                .leading_icon(MaterialSymbol::Logout),
+            ),
         )
     });
 

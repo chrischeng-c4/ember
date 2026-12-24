@@ -355,3 +355,9 @@
     padding: 14px;
   }
 }
+
+/* The name and email of the wide account menu are one compact block. */
+#ember-account-wide .sm-menu__item:disabled {
+  min-height: 28px;
+  padding-block: 2px;
+}
