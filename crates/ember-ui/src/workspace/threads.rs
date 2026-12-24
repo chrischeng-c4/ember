@@ -34,21 +34,25 @@ pub(super) const BACK_ID: &str = "ember-back";
 const MENTION_LIST_ID: &str = "ember-mention-list";
 
 pub(super) fn load_threads(state: WorkspaceState) {
-    let session = state.session.0.get_untracked();
+    let seq = begin_threads_load(state);
     bridge::spawn_local(async move {
         let reply = bridge::api_get::<Vec<Thread>>("/api/v1/threads").await;
-        apply_threads(state, session, reply);
+        apply_threads(state, seq, reply);
     });
+}
+
+/// Number of a new load of the thread list.
+pub(super) fn begin_threads_load(state: WorkspaceState) -> u64 {
+    let seq = state.threads_requested.0.get_untracked() + 1;
+    state.threads_requested.1.set(seq);
+    seq
 }
 
 pub(super) fn apply_threads(
     state: WorkspaceState,
-    session: u64,
+    seq: u64,
     reply: Result<Vec<Thread>, bridge::ApiError>,
 ) {
-    if session != state.session.0.get_untracked() {
-        return;
-    }
     let loaded = reply.is_ok();
     match reply {
         Ok(list) => {
@@ -72,23 +76,27 @@ pub(super) fn apply_threads(
 }
 
 pub(super) fn load_messages(state: WorkspaceState, thread_id: String) {
-    let session = state.session.0.get_untracked();
+    let seq = begin_messages_load(state);
     bridge::spawn_local(async move {
         let path = format!("/api/v1/threads/{thread_id}/messages");
         let reply = bridge::api_get::<Vec<Message>>(&path).await;
-        apply_messages(state, session, thread_id, reply);
+        apply_messages(state, seq, thread_id, reply);
     });
+}
+
+/// Number of a new load of messages, of any thread.
+pub(super) fn begin_messages_load(state: WorkspaceState) -> u64 {
+    let seq = state.messages_requested.0.get_untracked() + 1;
+    state.messages_requested.1.set(seq);
+    seq
 }
 
 pub(super) fn apply_messages(
     state: WorkspaceState,
-    session: u64,
+    seq: u64,
     thread_id: String,
     reply: Result<Vec<Message>, bridge::ApiError>,
 ) {
-    if session != state.session.0.get_untracked() {
-        return;
-    }
     // A slow reply must not replace the thread the user has moved to.
     if state.selected_thread_id.0.get_untracked().as_ref() != Some(&thread_id) {
         return;
@@ -1898,18 +1906,30 @@ mod tests {
         }
     }
 
+    /// A load of the list that is answered at once.
+    fn list_reply(state: WorkspaceState, reply: Result<Vec<Thread>, bridge::ApiError>) {
+        let seq = begin_threads_load(state);
+        apply_threads(state, seq, reply);
+    }
+
+    /// A load of the messages of `thread-1` that is answered at once.
+    fn messages_reply(state: WorkspaceState, reply: Result<Vec<Message>, bridge::ApiError>) {
+        let seq = begin_messages_load(state);
+        apply_messages(state, seq, "thread-1".into(), reply);
+    }
+
     #[test]
     fn a_failed_thread_list_says_so_and_keeps_what_it_had() {
         let state = signed_in();
-        apply_threads(state, 0, Err(offline()));
+        list_reply(state, Err(offline()));
         let out = html(render_thread_list(state));
         assert!(!out.contains("No threads yet"), "{out}");
         assert!(out.contains("Could not load threads."), "{out}");
         assert!(out.contains("Retry"), "{out}");
 
-        apply_threads(state, 0, Ok(vec![thread("t1", false)]));
+        list_reply(state, Ok(vec![thread("t1", false)]));
         assert!(!html(render_thread_list(state)).contains("Retry"));
-        apply_threads(state, 0, Err(offline()));
+        list_reply(state, Err(offline()));
         let out = html(render_thread_list(state));
         assert!(out.contains("Title t1"), "{out}");
         assert!(out.contains("Could not load threads."), "{out}");
@@ -1919,16 +1939,16 @@ mod tests {
     fn failed_messages_say_so_and_keep_what_was_loaded() {
         let state = signed_in();
         select_thread(state, "thread-1".into());
-        apply_messages(state, 0, "thread-1".into(), Err(offline()));
+        messages_reply(state, Err(offline()));
         let out = html(render_message_stream(state));
         assert!(!out.contains("No messages in this thread yet"), "{out}");
         assert!(out.contains("Could not load messages."), "{out}");
         assert!(out.contains("Retry"), "{out}");
 
         let msg = message("m1", MessageRole::Agent, "bot", "kept text");
-        apply_messages(state, 0, "thread-1".into(), Ok(vec![msg]));
+        messages_reply(state, Ok(vec![msg]));
         assert!(!html(render_message_stream(state)).contains("Retry"));
-        apply_messages(state, 0, "thread-1".into(), Err(offline()));
+        messages_reply(state, Err(offline()));
         let out = html(render_message_stream(state));
         assert!(out.contains("kept text"), "{out}");
         assert!(out.contains("Could not load messages."), "{out}");
@@ -1954,14 +1974,18 @@ mod tests {
     fn replies_for_the_last_account_are_dropped() {
         let state = signed_in();
         let old = state.session.0.get_untracked();
+        let old_list = begin_threads_load(state);
+        let old_messages = begin_messages_load(state);
+        // What signing out does to what is on its way.
+        reset_composer(state);
         state.session.1.update(|n| *n += 1);
 
-        apply_threads(state, old, Ok(vec![thread("t1", false)]));
+        apply_threads(state, old_list, Ok(vec![thread("t1", false)]));
         assert!(state.threads.0.get_untracked().is_empty());
         assert!(state.selected_thread_id.0.get_untracked().is_none());
 
         state.selected_thread_id.1.set(Some("thread-1".into()));
-        apply_messages(state, old, "thread-1".into(), Err(offline()));
+        apply_messages(state, old_messages, "thread-1".into(), Err(offline()));
         apply_new_thread(state, old, Err(offline()));
         for as_task in [false, true] {
             let sent = Sent {
@@ -1972,7 +1996,7 @@ mod tests {
             };
             apply_send_reply(state, old, sent, Ok(()));
         }
-        apply_threads(state, old, Err(offline()));
+        apply_threads(state, old_list, Err(offline()));
         assert!(state.error_banner.0.get_untracked().is_none());
         assert!(state.notice_banner.0.get_untracked().is_none());
         assert!(state.messages_for.0.get_untracked().is_none());
@@ -2028,5 +2052,163 @@ mod tests {
             composer_placeholder(false),
             "Write a message... Use @agent-slug to mention an agent."
         );
+    }
+
+    fn titles(state: WorkspaceState) -> Vec<String> {
+        state
+            .threads
+            .0
+            .get_untracked()
+            .into_iter()
+            .map(|t| t.title)
+            .collect()
+    }
+
+    fn texts(state: WorkspaceState) -> Vec<String> {
+        state
+            .messages
+            .0
+            .get_untracked()
+            .into_iter()
+            .map(|m| m.content)
+            .collect()
+    }
+
+    fn said(content: &str) -> Vec<Message> {
+        vec![message(content, MessageRole::Agent, "bot", content)]
+    }
+
+    #[test]
+    fn an_older_thread_list_does_not_replace_a_newer_one() {
+        let state = signed_in();
+        let old = begin_threads_load(state);
+        let new = begin_threads_load(state);
+        apply_threads(state, new, Ok(vec![thread("t-new", false)]));
+        apply_threads(state, old, Ok(vec![thread("t-old", false)]));
+        assert_eq!(titles(state), ["Title t-new"]);
+    }
+
+    #[test]
+    fn an_older_failed_thread_list_shows_no_error() {
+        let state = signed_in();
+        let old = begin_threads_load(state);
+        list_reply(state, Ok(vec![thread("t-new", false)]));
+        apply_threads(state, old, Err(offline()));
+        assert!(state.error_banner.0.get_untracked().is_none());
+        assert!(!state.threads_failed.0.get_untracked());
+        assert_eq!(titles(state), ["Title t-new"]);
+    }
+
+    #[test]
+    fn an_older_thread_list_does_not_undo_a_newer_failure() {
+        let state = signed_in();
+        list_reply(state, Ok(vec![thread("t-kept", false)]));
+        let old = begin_threads_load(state);
+        list_reply(state, Err(offline()));
+        apply_threads(state, old, Ok(vec![thread("t-old", false)]));
+        assert!(state.threads_failed.0.get_untracked());
+        assert_eq!(titles(state), ["Title t-kept"]);
+    }
+
+    #[test]
+    fn a_thread_list_is_used_while_a_newer_load_is_on_its_way() {
+        let state = signed_in();
+        let first = begin_threads_load(state);
+        let second = begin_threads_load(state);
+        apply_threads(state, first, Ok(vec![thread("t-first", false)]));
+        assert_eq!(titles(state), ["Title t-first"]);
+        apply_threads(state, second, Ok(vec![thread("t-second", false)]));
+        assert_eq!(titles(state), ["Title t-second"]);
+    }
+
+    #[test]
+    fn older_messages_do_not_replace_newer_ones() {
+        let state = signed_in();
+        select_thread(state, "thread-1".into());
+        let old = begin_messages_load(state);
+        let new = begin_messages_load(state);
+        apply_messages(state, new, "thread-1".into(), Ok(said("new")));
+        apply_messages(state, old, "thread-1".into(), Ok(said("old")));
+        assert_eq!(texts(state), ["new"]);
+    }
+
+    #[test]
+    fn older_failed_messages_show_no_error() {
+        let state = signed_in();
+        select_thread(state, "thread-1".into());
+        let old = begin_messages_load(state);
+        messages_reply(state, Ok(said("new")));
+        apply_messages(state, old, "thread-1".into(), Err(offline()));
+        assert!(state.error_banner.0.get_untracked().is_none());
+        assert!(state.messages_failed.0.get_untracked().is_none());
+        assert_eq!(texts(state), ["new"]);
+    }
+
+    #[test]
+    fn older_messages_do_not_undo_a_newer_failure() {
+        let state = signed_in();
+        select_thread(state, "thread-1".into());
+        messages_reply(state, Ok(said("kept")));
+        let old = begin_messages_load(state);
+        messages_reply(state, Err(offline()));
+        apply_messages(state, old, "thread-1".into(), Ok(said("old")));
+        assert!(state.messages_failed.0.get_untracked().is_some());
+        assert_eq!(texts(state), ["kept"]);
+    }
+
+    #[test]
+    fn messages_are_used_while_a_newer_load_is_on_its_way() {
+        let state = signed_in();
+        select_thread(state, "thread-1".into());
+        let first = begin_messages_load(state);
+        let second = begin_messages_load(state);
+        apply_messages(state, first, "thread-1".into(), Ok(said("first")));
+        assert_eq!(texts(state), ["first"]);
+        apply_messages(state, second, "thread-1".into(), Ok(said("second")));
+        assert_eq!(texts(state), ["second"]);
+    }
+
+    /// The reload after a send is for the thread it was sent to, which may not
+    /// be the open one any more.
+    #[test]
+    fn a_reply_for_a_left_thread_does_not_make_the_open_one_stale() {
+        let state = signed_in();
+        select_thread(state, "thread-1".into());
+        let open = begin_messages_load(state);
+        let left = begin_messages_load(state);
+        apply_messages(state, left, "thread-2".into(), Ok(said("left")));
+        apply_messages(state, open, "thread-1".into(), Ok(said("open")));
+        assert_eq!(texts(state), ["open"]);
+    }
+
+    #[test]
+    fn coming_back_to_a_thread_does_not_show_what_was_asked_before_leaving() {
+        let state = signed_in();
+        select_thread(state, "thread-1".into());
+        let before = begin_messages_load(state);
+        select_thread(state, "thread-2".into());
+        let other = begin_messages_load(state);
+        apply_messages(state, other, "thread-2".into(), Ok(said("other")));
+        select_thread(state, "thread-1".into());
+        let again = begin_messages_load(state);
+        apply_messages(state, before, "thread-1".into(), Ok(said("before")));
+        assert_eq!(texts(state), ["other"]);
+        // The skeleton stays until the newer reply.
+        let out = html(render_message_stream(state));
+        assert!(out.contains("Loading messages"), "{out}");
+        apply_messages(state, again, "thread-1".into(), Ok(said("again")));
+        assert_eq!(texts(state), ["again"]);
+    }
+
+    #[test]
+    fn loads_of_the_next_account_are_used() {
+        let state = signed_in();
+        list_reply(state, Ok(vec![thread("t-last", false)]));
+        reset_composer(state);
+        select_thread(state, "thread-1".into());
+        list_reply(state, Ok(vec![thread("t-next", false)]));
+        messages_reply(state, Ok(said("next")));
+        assert_eq!(titles(state), ["Title t-next"]);
+        assert_eq!(texts(state), ["next"]);
     }
 }

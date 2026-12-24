@@ -25,8 +25,8 @@ use super::state::{Access, Tab, WorkspaceState};
 use super::tasks::{apply_tasks, begin_load, render_tasks_tab};
 use super::test_support::{sample_agent, sample_task};
 use super::threads::{
-    apply_messages, apply_new_thread, apply_threads, new_thread_request, render_threads_tab,
-    select_thread, set_draft_text, stage_files,
+    apply_messages, apply_new_thread, apply_threads, begin_messages_load, begin_threads_load,
+    new_thread_request, render_threads_tab, select_thread, set_draft_text, stage_files,
 };
 use crate::bridge::{self, ApiError, AuthUser, PickedFile};
 
@@ -174,8 +174,8 @@ fn load_projects(state: WorkspaceState, projects: Vec<Project>) {
 }
 
 fn load_threads(state: WorkspaceState, threads: Vec<Thread>) {
-    let session = state.session.0.get_untracked();
-    apply_threads(state, session, Ok(threads));
+    let seq = begin_threads_load(state);
+    apply_threads(state, seq, Ok(threads));
 }
 
 fn load_tasks(state: WorkspaceState, tasks: Vec<Task>) {
@@ -490,11 +490,11 @@ fn switching_leaves_a_thread_of_another_project() {
 fn messages_that_arrive_after_a_switch_are_not_shown() {
     let state = hub();
     select_thread(state, "t-atlas".into());
-    let session = state.session.0.get_untracked();
+    let seq = begin_messages_load(state);
     choose(state, Some(BILLING.into()));
     apply_messages(
         state,
-        session,
+        seq,
         "t-atlas".into(),
         Ok(vec![message("t-atlas", "ATLAS SECRET")]),
     );
@@ -505,7 +505,7 @@ fn messages_that_arrive_after_a_switch_are_not_shown() {
 #[test]
 fn lists_that_arrive_after_a_switch_show_only_the_chosen_project() {
     let state = hub();
-    let session = state.session.0.get_untracked();
+    let threads = begin_threads_load(state);
     let tasks = begin_load(state);
     let agents = begin_agents_load(state);
     let memories = begin_memories_load(state);
@@ -513,7 +513,7 @@ fn lists_that_arrive_after_a_switch_show_only_the_chosen_project() {
     state.selected_thread_id.1.set(None);
     apply_threads(
         state,
-        session,
+        threads,
         Ok(vec![
             thread("t-atlas", ATLAS, false),
             thread("t-billing", BILLING, false),
