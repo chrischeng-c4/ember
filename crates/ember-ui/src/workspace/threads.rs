@@ -144,6 +144,9 @@ fn mark_thread_read(state: WorkspaceState, thread_id: String) {
 
 /// The list says which threads are unread, so it is loaded again.
 fn apply_marked_read(state: WorkspaceState, session: u64, reply: Result<(), bridge::ApiError>) {
+    if session != state.session.0.get_untracked() {
+        return;
+    }
     if reply.is_ok() {
         load_threads(state);
     }
