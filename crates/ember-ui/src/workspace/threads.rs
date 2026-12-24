@@ -2230,4 +2230,32 @@ mod tests {
         assert_eq!(titles(state), ["Title t-next"]);
         assert_eq!(texts(state), ["next"]);
     }
+
+    /// Signing out and changing account go through the workspace, which must
+    /// still reach the reset of the threads.
+    #[test]
+    fn replies_on_their_way_are_dropped_when_the_account_leaves() {
+        let user = |uid: &str| AuthUser {
+            uid: uid.into(),
+            email: String::new(),
+            display_name: String::new(),
+            is_demo: false,
+            token_sign_in: None,
+        };
+        for next in [None, Some("user-b")] {
+            let state = WorkspaceState::new();
+            super::super::adopt_user(state, user("user-a"));
+            let list = begin_threads_load(state);
+            let messages = begin_messages_load(state);
+            match next {
+                Some(uid) => super::super::adopt_user(state, user(uid)),
+                None => super::super::forget_user(state),
+            }
+            state.selected_thread_id.1.set(Some("thread-1".into()));
+            apply_threads(state, list, Ok(vec![thread("t-old", false)]));
+            apply_messages(state, messages, "thread-1".into(), Ok(said("old")));
+            assert!(titles(state).is_empty(), "{next:?}");
+            assert!(texts(state).is_empty(), "{next:?}");
+        }
+    }
 }
