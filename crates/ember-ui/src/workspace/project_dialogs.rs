@@ -129,6 +129,12 @@ fn open(state: WorkspaceState, kind: DialogKind, opener: &str) -> Ticket {
     state.dialog_phase.1.set(Phase::Ready);
     state.dialog_error.1.set(None);
     state.dialog_seq.1.set(None);
+    state.dialog_cancelled.1.set(0);
+    let base = match &kind {
+        DialogKind::Archive(id) => find(state, id).map_or(0, |p| p.archive_seq),
+        DialogKind::New | DialogKind::Rename(_) => 0,
+    };
+    state.dialog_base.1.set(base);
     state.machines.1.set(Vec::new());
     state.machines_picked.1.set(BTreeSet::new());
     let new_id = if kind == DialogKind::New {
@@ -208,6 +214,10 @@ pub(super) fn close_dialog(state: WorkspaceState) {
     let Some(shown) = state.dialog.0.get_untracked() else {
         return;
     };
+    // What became of the project is not known: the list will tell.
+    if state.dialog_phase.0.get_untracked() == Phase::Unknown {
+        load_projects(state);
+    }
     drop_dialog(state);
     // The button is gone when the project has moved to another list.
     bridge::focus_or(&shown.opener, TITLE_ID);
@@ -561,17 +571,12 @@ fn changed_by_somebody(state: WorkspaceState, id: &str) {
     ));
 }
 
-fn progress(state: WorkspaceState) -> (usize, Option<usize>) {
+/// The open tasks that the last answer to this dialog counted.
+fn last_remaining(state: WorkspaceState) -> Option<usize> {
     match state.dialog_phase.0.get_untracked() {
-        Phase::Archiving {
-            cancelled,
-            remaining,
-        } => (cancelled, remaining),
-        Phase::Stopped {
-            cancelled,
-            remaining,
-        } => (cancelled, Some(remaining)),
-        _ => (0, None),
+        Phase::Archiving { remaining, .. } => remaining,
+        Phase::Stopped { remaining, .. } => Some(remaining),
+        Phase::Ready | Phase::Sending | Phase::Unknown => None,
     }
 }
 
@@ -603,8 +608,9 @@ pub(super) fn apply_archived(
         // It may have failed after the project was archived.
         Err(_) => return Next::Reread(ticket, id),
     };
-    let (before, previous) = progress(state);
-    let cancelled = before + reply.cancelled_tasks;
+    let previous = last_remaining(state);
+    let cancelled = state.dialog_cancelled.0.get_untracked() + reply.cancelled_tasks;
+    state.dialog_cancelled.1.set(cancelled);
     let remaining = reply.remaining_tasks;
     let pending = reply.project.cleanup_pending;
     let (name, seq) = (reply.project.name.clone(), reply.project.archive_seq);
@@ -646,19 +652,27 @@ pub(super) fn apply_reread(
         return;
     }
     let Some(DialogKind::Archive(id)) = current(state, ticket.serial).map(|d| d.kind) else {
+        if let Ok((project, _)) = reply {
+            store_project(state, project);
+        }
         return;
     };
     let Ok((project, open)) = reply else {
         state.dialog_phase.1.set(Phase::Unknown);
         return;
     };
-    let cancelled = progress(state).0;
+    let cancelled = state.dialog_cancelled.0.get_untracked();
     let known = state.dialog_seq.0.get_untracked();
     let (status, pending, seq) = (project.status, project.cleanup_pending, project.archive_seq);
     let name = project.name.clone();
     store_project(state, project);
     // With a number, this dialog saw the project archived before.
-    if known.is_some_and(|known| known != seq || status == ProjectStatus::Active) {
+    let undone = match known {
+        Some(known) => known != seq || status == ProjectStatus::Active,
+        // Archived and unarchived again since the dialog was opened.
+        None => status == ProjectStatus::Active && seq != state.dialog_base.0.get_untracked(),
+    };
+    if undone {
         changed_by_somebody(state, &id);
     } else if status == ProjectStatus::Active {
         state.dialog_phase.1.set(Phase::Ready);
@@ -721,7 +735,6 @@ fn build(
     serial: u64,
     headline: &str,
     class: &'static str,
-    warning: bool,
     body: View,
     actions: Vec<View>,
     focus: &'static str,
@@ -729,7 +742,7 @@ fn build(
     let mut options = DialogOptions::new(DIALOG_ID, headline)
         .body(body)
         .data("data-kind", class);
-    if warning {
+    if class == "archive" {
         options = options.icon(MaterialSymbol::Warning);
     }
     for button in actions {
@@ -750,6 +763,9 @@ fn build(
 
 /// The note below the name field.
 fn name_note(state: WorkspaceState, shown: &ProjectDialog) -> View {
+    if let Some(error) = state.dialog_error.0.get() {
+        return form_alert(Some(error));
+    }
     let name = state.dialog_name.0.get();
     let own = match &shown.kind {
         DialogKind::Rename(id) => find(state, id),
@@ -839,29 +855,19 @@ fn render_form(state: WorkspaceState, shown: ProjectDialog) -> View {
         DialogKind::Rename(id) => format!("Rename {}", name_of(state, id)),
         _ => "New project".to_owned(),
     };
+    // Built once: drawing it again would take the focus and break an input method.
     let value = state.dialog_name.0.get_untracked();
-    // Only the field's own error draws it again, so that typing keeps the focus.
-    let field = reactive_slot("div", "ember-project-field", move || {
-        let error = state.dialog_error.0.get();
-        let typed = state.dialog_name.0.get_untracked();
-        let value = if typed.is_empty() {
-            value.clone()
-        } else {
-            typed
-        };
-        let mut options = TextFieldOptions::new(NAME_ID, "project-name", "Project name")
-            .value(&value)
-            .placeholder("Atlas website")
-            .on_input(WeaveHandler::new(move |ev: weave::Event| {
-                if let Some(v) = ev.target_value() {
-                    set_name(state, &v);
-                }
-            }));
-        if let Some(message) = error.as_deref() {
-            options = options.error(message);
-        }
-        text_field(options).unwrap_or(View::Empty)
-    });
+    let options = TextFieldOptions::new(NAME_ID, "project-name", "Project name")
+        .value(&value)
+        .placeholder("Atlas website")
+        .autofocus(true)
+        .on_input(WeaveHandler::new(move |ev: weave::Event| {
+            if let Some(v) = ev.target_value() {
+                set_name(state, &v);
+            }
+        }));
+    let field = text_field(options).unwrap_or(View::Empty);
+    let field = view! { <div class="ember-project-field">{field}</div> };
     let noted = shown.clone();
     let note = reactive_slot("div", "ember-project-note-slot", move || {
         name_note(state, &noted)
@@ -908,7 +914,6 @@ fn render_form(state: WorkspaceState, shown: ProjectDialog) -> View {
         shown.serial,
         &headline,
         "form",
-        false,
         body,
         vec![cancel, accept],
         NAME_ID,
@@ -1029,22 +1034,29 @@ fn render_archive(state: WorkspaceState, serial: u64, id: &str) -> View {
             )
         }
         Phase::Stopped { remaining, .. } => {
-            let left = format!(
-                "Could not cancel all tasks. {} still open.",
-                if remaining == 1 {
-                    "1 task is".to_owned()
-                } else {
-                    format!("{remaining} tasks are")
-                }
+            let (left, next) = match remaining {
+                0 => (
+                    "All tasks are cancelled, but archiving is not finished.".to_owned(),
+                    "Continue to finish it.",
+                ),
+                1 => (
+                    "Could not cancel all tasks. 1 task is still open.".to_owned(),
+                    "Continue to cancel the open tasks.",
+                ),
+                n => (
+                    format!("Could not cancel all tasks. {n} tasks are still open."),
+                    "Continue to cancel the open tasks.",
+                ),
+            };
+            let text = format!(
+                "No agent can start work in this project. {next} You can also do that later in Manage projects."
             );
             (
                 format!("{name} is archived"),
                 view! {
                     <div>
                         {form_alert(Some(left))}
-                        <p class="ember-project-text">
-                            "No agent can start work in this project. Continue to cancel the open tasks. You can also do that later in Manage projects."
-                        </p>
+                        <p class="ember-project-text">{text}</p>
                     </div>
                 },
                 vec![close("Close", false), accept("Continue archiving", primary)],
@@ -1062,7 +1074,7 @@ fn render_archive(state: WorkspaceState, serial: u64, id: &str) -> View {
         ),
     };
     build(
-        state, serial, &headline, "archive", true, body, actions, CANCEL_ID,
+        state, serial, &headline, "archive", body, actions, CANCEL_ID,
     )
 }
 

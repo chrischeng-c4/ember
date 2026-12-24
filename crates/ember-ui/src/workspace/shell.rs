@@ -59,9 +59,15 @@ pub(super) fn render_header(app_name: String, state: WorkspaceState) -> View {
                     }
                 })}
             </div>
-            {reactive_slot("div", "ember-header-actions", move || {
-                render_header_actions(state)
-            })}
+            {{
+                // Only a change of the entry draws the actions again, so a list
+                // that is read again does not close the menu.
+                let entry = memo(move || has_entry(state));
+                reactive_slot("div", "ember-header-actions", move || {
+                    entry.get();
+                    render_header_actions(state)
+                })
+            }}
         </header>
     }
 }
@@ -80,6 +86,7 @@ fn render_header_actions(state: WorkspaceState) -> View {
         "Enable Push"
     };
     let (name, email) = account_lines(&user);
+    let entry = weave::untrack(|| has_entry(state));
     let name_title = email.is_none().then(|| name.clone());
     let pill_email = email.clone().map_or(View::Empty, |email| {
         let title = email.clone();
@@ -126,7 +133,7 @@ fn render_header_actions(state: WorkspaceState) -> View {
                 MenuItem::new(line, MenuItemAction::Command(WeaveHandler::noop())).disabled(true),
             );
         }
-        if has_entry(state) {
+        if entry {
             options = options.divider().item(projects_item!(state));
         }
         menu(
@@ -152,7 +159,7 @@ fn render_header_actions(state: WorkspaceState) -> View {
     });
 
     // With a way into Manage projects, the name opens a menu (section 5.7).
-    let pill = if has_entry(state) {
+    let pill = if entry {
         let trigger = el("button")
             .attr("type", "button")
             .attr("id", "ember-account-wide-button")

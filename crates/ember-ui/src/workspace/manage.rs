@@ -393,6 +393,8 @@ fn new_project(state: WorkspaceState) -> View {
 }
 
 fn render_list(state: WorkspaceState) -> View {
+    // A list that is read again draws the rows again; the focus stays.
+    bridge::keep_focus();
     if !state.projects_loaded.0.get() {
         if !state.projects_failed.0.get() {
             return view! { <p class="ember-manage-empty" role="status">"Loading projects…"</p> };

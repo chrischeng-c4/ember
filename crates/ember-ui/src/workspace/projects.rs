@@ -10,7 +10,7 @@ use ember_domain::{
     AgentProfile, DEFAULT_PROJECT_ID, Project, ProjectStatus, Task, TaskStatus, Thread,
     parse_mentions, same_project,
 };
-use weave::{View, el, view};
+use weave::{View, el, memo, view};
 use weave_surface::{
     ButtonAction, ButtonAppearance, ButtonOptions, SelectOptions, TextFieldKind, TextFieldOptions,
     WeaveHandler, button, select, text_field,
@@ -873,15 +873,18 @@ pub(super) fn render_switcher(state: WorkspaceState) -> View {
         .child(reactive_slot("div", "ember-project-list", move || {
             render_project_list(state)
         }))
-        .child(reactive_slot("div", "ember-project-commands", move || {
-            render_project_commands(state)
-        }));
+        .child({
+            let can_create = memo(move || state.can_create.0.get());
+            reactive_slot("div", "ember-project-commands", move || {
+                render_project_commands(state, can_create.get())
+            })
+        });
     View::Fragment(vec![toggle.into(), menu.into()])
 }
 
 /// What the switcher does besides choosing.
-fn render_project_commands(state: WorkspaceState) -> View {
-    let create = if state.can_create.0.get() {
+fn render_project_commands(state: WorkspaceState, can_create: bool) -> View {
+    let create = if can_create {
         view! {
             <button
                 type="button"

@@ -247,6 +247,10 @@ pub(super) struct WorkspaceState {
     pub(super) dialog_name: SignalPair<String>,
     /// The archive that the open dialog continues.
     pub(super) dialog_seq: SignalPair<Option<u64>>,
+    /// `archive_seq` of the project when its archive dialog was opened.
+    pub(super) dialog_base: SignalPair<u64>,
+    /// Tasks that the answers to this dialog have cancelled.
+    pub(super) dialog_cancelled: SignalPair<usize>,
     /// Open tasks of the unfinished archives, by project.
     pub(super) open_left: SignalPair<BTreeMap<String, usize>>,
     /// Numbers the dialogs, so that a late reply finds its own.
@@ -382,6 +386,8 @@ impl WorkspaceState {
             dialog_error: signal(None),
             dialog_name: signal(String::new()),
             dialog_seq: signal(None),
+            dialog_base: signal(0),
+            dialog_cancelled: signal(0),
             open_left: signal(BTreeMap::new()),
             dialog_serial: signal(0),
             machines: signal(Vec::new()),
