@@ -53,6 +53,11 @@ pub(super) fn apply_threads(
     seq: u64,
     reply: Result<Vec<Thread>, bridge::ApiError>,
 ) {
+    // A slow reply must not undo a newer one.
+    if seq <= state.threads_applied.0.get_untracked() {
+        return;
+    }
+    state.threads_applied.1.set(seq);
     let loaded = reply.is_ok();
     match reply {
         Ok(list) => {
@@ -101,6 +106,12 @@ pub(super) fn apply_messages(
     if state.selected_thread_id.0.get_untracked().as_ref() != Some(&thread_id) {
         return;
     }
+    // Nor an older one a newer one. After the check above, so that a reply for
+    // another thread does not count.
+    if seq <= state.messages_applied.0.get_untracked() {
+        return;
+    }
+    state.messages_applied.1.set(seq);
     let shown = state.messages_for.0.get_untracked().as_ref() == Some(&thread_id);
     match reply {
         Ok(list) => {
@@ -237,6 +248,14 @@ pub(super) fn reset_composer(state: WorkspaceState) {
     state.messages_failed.1.set(None);
     state.threads_failed.1.set(false);
     state.threads_loaded.1.set(false);
+    state
+        .threads_applied
+        .1
+        .set(state.threads_requested.0.get_untracked());
+    state
+        .messages_applied
+        .1
+        .set(state.messages_requested.0.get_untracked());
 }
 
 fn icon_only(
