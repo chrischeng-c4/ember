@@ -255,6 +255,7 @@ The design is on the project's design canvas. The repository owner confirmed it 
 | New project, rename | Empty, name missing, name exists already, sending, limit reached |
 | Archive | Confirmation with the number of open tasks and what is lost, in progress, failed before anything was changed, stopped part way, over because somebody else changed the project, not finished (no Unarchive until it is), done, unarchive, unarchive refused, a task that was cancelled by the archive |
 | Manage projects | Active, archived, only General ("No projects yet"), creating turned off, could not load |
+| Machines in the New project dialog | With machines; no block without them (section 5.7) |
 | Account menu | With **Projects**, and without it (section 5.7) |
 | Project without content | One text for each of the four screens |
 | Links | Switched to another project, archived, no such thread |
@@ -283,6 +284,8 @@ Decided by the repository owner (2026-12-21):
 - The entry stays while any project other than General exists, also with the flag off. Otherwise nobody could unarchive a project, or finish an archive, after the last other active project was archived.
 - With `can_create` false, people can still rename, archive, unarchive and continue archiving. Only creating is missing.
 - Until the list of projects has loaded, there is no entry.
+
+**Machines in the New project dialog** (decided by the repository owner on 2026-12-25). The list of section 12.3 is shown only when the person has at least one machine that is not revoked. With none, or when the machines cannot be read, the whole block is left out: there is no "No machines yet" text, because the web UI has no screen to connect a machine yet.
 
 ## 6. Mentions and assignment
 
@@ -511,6 +514,7 @@ Every allowlisted user can create, rename, archive and unarchive, as for agents 
 
 Rules for this:
 
+- **Closing the dialog stops the repeating.** The person can close it after the first answer. The request that is on its way still finishes on the server; no further one is sent. Manage projects offers "Continue archiving".
 - **No work after the answer, and no change by a `GET`.** If the browser closes in the middle, the project stays archived with `cleanup_pending: true`. No agent can work on the tasks that are left. Manage projects shows it with "Continue archiving", for every person.
 - **A task that ended in the meantime counts as done.** The cancel code answers `Conflict` for it. The same kind of error can also mean that two transactions met, so the server reads the task again: closed means done, open means try again.
 - If one task cannot be cancelled, the others still are. If a request makes no progress, the UI stops and shows the error with "Continue archiving".
