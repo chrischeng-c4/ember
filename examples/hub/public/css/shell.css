@@ -102,18 +102,21 @@
   min-width: 240px;
 }
 
-#ember-account .sm-menu__item:focus-visible {
+#ember-account .sm-menu__item:focus-visible,
+#ember-account-wide .sm-menu__item:focus-visible {
   outline-offset: -3px;
 }
 
-/* The name and email rows of the phone menu are labels, not disabled commands. */
-#ember-account .sm-menu__item:disabled {
+/* The name and email rows of the account menus are labels, not disabled commands. */
+#ember-account .sm-menu__item:disabled,
+#ember-account-wide .sm-menu__item:disabled {
   opacity: 1;
   color: var(--md-sys-color-on-surface);
   cursor: default;
 }
 
-#ember-account .sm-menu__item:disabled + .sm-menu__item:disabled {
+#ember-account .sm-menu__item:disabled + .sm-menu__item:disabled,
+#ember-account-wide .sm-menu__item:disabled + .sm-menu__item:disabled {
   color: var(--md-sys-color-on-surface-variant);
 }
 

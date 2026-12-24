@@ -480,10 +480,6 @@
   min-width: 240px;
 }
 
-#ember-account-wide .sm-menu__item:disabled {
-  opacity: 1;
-}
-
 /* Manage projects */
 .ember-manage {
   display: flex;
