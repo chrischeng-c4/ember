@@ -1043,3 +1043,85 @@ fn a_repeat_that_the_server_sees_as_another_request_says_so() {
         "This project was created already. Close this dialog and check Manage projects."
     ));
 }
+
+#[test]
+fn the_count_of_cancelled_tasks_survives_an_unreadable_project() {
+    let (state, request) = archiving();
+    let next = sent(apply_archived(
+        state,
+        request.ticket,
+        reply(archived(billing(), true), 50, 20),
+    ));
+    apply_archived(state, next.ticket, Err(lost()));
+    apply_reread(state, next.ticket, Err(lost()));
+    submit(state);
+    apply_reread(state, next.ticket, Ok((archived(billing(), false), 0)));
+    assert!(
+        notice(state).contains("50 tasks were cancelled."),
+        "{}",
+        notice(state)
+    );
+}
+
+#[test]
+fn an_unfinished_archive_without_open_tasks_does_not_count_zero() {
+    let (state, request) = archiving();
+    apply_archived(state, request.ticket, Err(lost()));
+    apply_reread(state, request.ticket, Ok((archived(billing(), true), 0)));
+    let shown = dialog(state);
+    assert!(
+        shown.contains("All tasks are cancelled, but archiving is not finished."),
+        "{shown}"
+    );
+    assert!(!shown.contains("0 tasks"), "{shown}");
+    assert!(!shown.contains("Continue to cancel"), "{shown}");
+    assert!(shown.contains("Continue archiving"), "{shown}");
+}
+
+#[test]
+fn an_archive_that_was_undone_meanwhile_is_not_called_unchanged() {
+    let (state, request) = archiving();
+    apply_archived(state, request.ticket, Err(lost()));
+    let mut undone = billing();
+    undone.archive_seq = 1;
+    apply_reread(state, request.ticket, Ok((undone, 0)));
+    assert!(kind(state).is_none());
+    assert_eq!(
+        banner(state),
+        "Archiving stopped. Somebody else changed Billing service in the meantime."
+    );
+}
+
+#[test]
+fn a_project_read_for_a_closed_dialog_still_updates_the_list() {
+    let (state, request) = archiving();
+    apply_archived(state, request.ticket, Err(lost()));
+    apply_reread(state, request.ticket, Err(lost()));
+    close_dialog(state);
+    apply_reread(state, request.ticket, Ok((archived(billing(), true), 2)));
+    assert_eq!(status_of(state, BILLING), (ProjectStatus::Archived, true));
+    assert!(kind(state).is_none());
+}
+
+#[test]
+fn a_name_that_was_cleared_stays_cleared() {
+    let state = creating();
+    open_rename(state, ATLAS, "project-rename-p-atlas");
+    set_name(state, "");
+    assert!(begin_submit(state).is_none());
+    let shown = dialog(state);
+    assert!(shown.contains("value=\"\""), "{shown}");
+    assert!(shown.contains("Project name is required."), "{shown}");
+}
+
+#[test]
+fn the_name_field_takes_the_focus_of_the_dialog() {
+    let state = creating();
+    open_new(state, "ember-new-project");
+    let shown = dialog(state);
+    let input = &shown[shown.find("<input").expect("a field")..];
+    assert!(
+        input[..input.find('>').unwrap()].contains("autofocus"),
+        "{shown}"
+    );
+}
