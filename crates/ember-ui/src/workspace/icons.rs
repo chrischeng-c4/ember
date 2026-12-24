@@ -49,3 +49,8 @@ pub(super) const WARNING: &str = "M12 4 21 19.5H3zM12 10v4.5M12 17v.2";
 pub(super) const KEY: &str =
     "M8 11.5a3.5 3.5 0 1 0 0 7 3.5 3.5 0 0 0 0-7zm2.5 1 8-8M15.5 7.5l2.5 2.5";
 pub(super) const TRASH: &str = "M5 7h14M10 7V4.5h4V7M7 7l1 13h8l1-13M10.5 11v5.5M13.5 11v5.5";
+
+pub(super) const PLUS: &str = "M12 5v14M5 12h14";
+pub(super) const EDIT: &str = "M4 20h4L19 9l-4-4L4 16zM13.5 6.5l4 4";
+pub(super) const ARCHIVE: &str = "M4 5h16v4H4zM5.5 9v10h13V9M10 13h4";
+pub(super) const UNARCHIVE: &str = "M4 5h16v4H4zM5.5 9v10h13V9M12 17v-5m-2.5 2.5L12 12l2.5 2.5";

@@ -1,6 +1,6 @@
 //! State shared by every workspace screen.
 
-use super::project_dialogs::{MachineChoice, Phase, ProjectDialog};
+use super::project_dialogs::{MachineChoice, Phase, ProjectDialog, drop_dialog};
 use chrono::{DateTime, Utc};
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -245,6 +245,10 @@ pub(super) struct WorkspaceState {
     pub(super) dialog_phase: SignalPair<Phase>,
     pub(super) dialog_error: SignalPair<Option<String>>,
     pub(super) dialog_name: SignalPair<String>,
+    /// The archive that the open dialog continues.
+    pub(super) dialog_seq: SignalPair<Option<u64>>,
+    /// Open tasks of the unfinished archives, by project.
+    pub(super) open_left: SignalPair<BTreeMap<String, usize>>,
     /// Numbers the dialogs, so that a late reply finds its own.
     pub(super) dialog_serial: SignalPair<u64>,
     pub(super) machines: SignalPair<Vec<MachineChoice>>,
@@ -377,6 +381,8 @@ impl WorkspaceState {
             dialog_phase: signal(Phase::Ready),
             dialog_error: signal(None),
             dialog_name: signal(String::new()),
+            dialog_seq: signal(None),
+            open_left: signal(BTreeMap::new()),
             dialog_serial: signal(0),
             machines: signal(Vec::new()),
             machines_picked: signal(BTreeSet::new()),
@@ -439,11 +445,32 @@ impl WorkspaceState {
         if old != tab {
             self.release_banner();
         }
+        drop_dialog(self);
+        if self.managing.0.get_untracked() {
+            self.managing.1.set(false);
+            self.release_banner();
+        }
         // The Tasks screen goes back to all tasks.
         if self.linked_task.0.with_untracked(Option::is_some) {
             self.linked_task.1.set(None);
         }
         self.active_tab.1.set(tab);
+    }
+
+    /// Leaves the present screen for one that is not a tab.
+    pub(super) fn leave_screen(self) {
+        drop_dialog(self);
+        self.issued_key.1.set(None);
+        self.copy_result.1.set(None);
+        self.agent_errors.1.set(AgentErrors::default());
+        self.memory_errors.1.set(MemoryErrors::default());
+        self.agent_visit.1.update(|n| *n += 1);
+        self.confirm_error.1.set(None);
+        self.confirm.1.set(None);
+        if self.linked_task.0.with_untracked(Option::is_some) {
+            self.linked_task.1.set(None);
+        }
+        self.release_banner();
     }
 
     pub(super) fn set_error(self, message: impl Into<String>) {

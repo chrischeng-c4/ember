@@ -16,6 +16,7 @@ use super::composer::{
     mention_matches,
 };
 use super::icons::{self, outline};
+use super::manage::archive_notice_action;
 use super::projects::{
     NoProject, agents_here, chosen, chosen_name, is_archived, multi, name_of, project_field,
     project_for_new, project_tag, reconcile, resolve_link, shows, strangers, thread_project,
@@ -685,7 +686,12 @@ fn render_composer_or_archive(state: WorkspaceState, archived: Option<String>) -
         "{} is archived. You can read this thread but not reply.",
         name_of(state, &project)
     );
-    view! { <p class="ember-archive-notice" role="status">{text}</p> }
+    view! {
+        <div class="ember-archive-row">
+            <p class="ember-archive-notice" role="status">{text}</p>
+            {archive_notice_action(state, &project)}
+        </div>
+    }
 }
 
 /// The project of the open thread, next to its title and not cut off with it.

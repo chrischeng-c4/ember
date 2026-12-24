@@ -17,6 +17,7 @@ chrono.workspace = true
 ember-domain.workspace = true
 serde.workspace = true
 serde_json.workspace = true
+uuid.workspace = true
 weave.workspace = true
 weave-surface.workspace = true
 

@@ -216,7 +216,8 @@ fn there_is_no_way_in_before_the_list_has_loaded() {
     let seq = begin_projects_load(state);
     apply_projects(state, seq, Err(lost()));
     assert!(!has_entry(state));
-    assert!(!header(state).0.contains("Projects"));
+    assert!(!header(state).0.contains("ember-account-wide"));
+    assert!(!header(state).1.contains("Projects"));
 }
 
 #[test]
