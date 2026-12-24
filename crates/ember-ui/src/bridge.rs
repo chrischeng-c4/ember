@@ -544,6 +544,8 @@ pub fn focus_or(id: &str, fallback: &'static str) {
                 .set_timeout_with_callback_and_timeout_and_arguments_0(choose.unchecked_ref(), 0);
         }
     }
+    #[cfg(test)]
+    test_dom::record_focus(id, fallback);
     #[cfg(not(target_arch = "wasm32"))]
     let _ = (id, fallback);
 }
@@ -934,6 +936,19 @@ pub mod test_dom {
 
     pub(super) fn shown(id: &str) -> bool {
         HIDDEN.with_borrow(|h| h.as_deref() != Some(id))
+    }
+
+    thread_local! {
+        static ASKED: RefCell<Option<(String, String)>> = const { RefCell::new(None) };
+    }
+
+    pub(super) fn record_focus(id: &str, fallback: &str) {
+        ASKED.set(Some((id.to_owned(), fallback.to_owned())));
+    }
+
+    /// The last `focus_or`: the element, and the one to use if it is gone.
+    pub fn focus_asked() -> Option<(String, String)> {
+        ASKED.with_borrow(Clone::clone)
     }
 
     pub fn set_focused(id: &str) {

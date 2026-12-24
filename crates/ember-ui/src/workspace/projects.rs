@@ -41,10 +41,24 @@ pub(super) enum Link {
 // The list
 // -----------------------------------------------------------------------------
 
+/// One entry of `GET /projects`.
+#[derive(Debug, Clone, serde::Deserialize)]
+pub(super) struct ProjectEntry {
+    #[serde(flatten)]
+    pub(super) project: Project,
+    #[serde(default)]
+    pub(super) can_create: bool,
+}
+
+/// Whether the account menu leads to Manage projects (section 5.7).
+pub(super) fn has_entry(_state: WorkspaceState) -> bool {
+    false
+}
+
 pub(super) fn load_projects(state: WorkspaceState) {
     let seq = begin_projects_load(state);
     bridge::spawn_local(async move {
-        let reply = bridge::api_get::<Vec<Project>>("/api/v1/projects?include=archived").await;
+        let reply = bridge::api_get::<Vec<ProjectEntry>>("/api/v1/projects?include=archived").await;
         apply_projects(state, seq, reply);
     });
 }
@@ -60,13 +74,14 @@ pub(super) fn begin_projects_load(state: WorkspaceState) -> u64 {
 pub(super) fn apply_projects(
     state: WorkspaceState,
     seq: u64,
-    reply: Result<Vec<Project>, ApiError>,
+    reply: Result<Vec<ProjectEntry>, ApiError>,
 ) {
     // A slow reply must not undo a newer one.
     if seq <= state.projects_applied.0.get_untracked() {
         return;
     }
     state.projects_applied.1.set(seq);
+    let reply = reply.map(|list| list.into_iter().map(|e| e.project).collect::<Vec<_>>());
     let Ok(list) = reply else {
         state.projects_failed.1.set(true);
         // The screens go on in All projects.

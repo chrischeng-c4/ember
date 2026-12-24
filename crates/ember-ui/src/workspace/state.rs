@@ -1,5 +1,6 @@
 //! State shared by every workspace screen.
 
+use super::project_dialogs::{MachineChoice, Phase, ProjectDialog};
 use chrono::{DateTime, Utc};
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -235,6 +236,21 @@ pub(super) struct WorkspaceState {
     pub(super) task_pending: SignalPair<BTreeMap<String, TaskAction>>,
 
     // Agents, memories and their confirmations.
+    /// Manage projects is shown in place of the four screens.
+    pub(super) managing: SignalPair<bool>,
+    /// What `GET /projects` says about this hub.
+    pub(super) can_create: SignalPair<bool>,
+    /// The open dialog of projects, and what it shows.
+    pub(super) dialog: SignalPair<Option<ProjectDialog>>,
+    pub(super) dialog_phase: SignalPair<Phase>,
+    pub(super) dialog_error: SignalPair<Option<String>>,
+    pub(super) dialog_name: SignalPair<String>,
+    /// Numbers the dialogs, so that a late reply finds its own.
+    pub(super) dialog_serial: SignalPair<u64>,
+    pub(super) machines: SignalPair<Vec<MachineChoice>>,
+    pub(super) machines_picked: SignalPair<BTreeSet<String>>,
+    /// Projects whose unarchive is on its way.
+    pub(super) unarchiving: SignalPair<BTreeSet<String>>,
     /// Counts sign-outs; replies to an earlier user are dropped.
     pub(super) session: SignalPair<u64>,
     /// Counts departures from the Agents screen.
@@ -355,6 +371,16 @@ impl WorkspaceState {
             tasks_moved_at: signal(0.0),
             task_pending: signal(BTreeMap::new()),
 
+            managing: signal(false),
+            can_create: signal(false),
+            dialog: signal(None),
+            dialog_phase: signal(Phase::Ready),
+            dialog_error: signal(None),
+            dialog_name: signal(String::new()),
+            dialog_serial: signal(0),
+            machines: signal(Vec::new()),
+            machines_picked: signal(BTreeSet::new()),
+            unarchiving: signal(BTreeSet::new()),
             session: signal(0),
             agent_visit: signal(0),
             agents_loaded: signal(false),

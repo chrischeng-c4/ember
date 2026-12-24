@@ -8,7 +8,11 @@ mod auth;
 mod composer;
 mod confirm;
 mod icons;
+mod manage;
+#[cfg(test)]
+mod manage_tests;
 mod memories;
+mod project_dialogs;
 mod projects;
 #[cfg(test)]
 mod projects_tests;
