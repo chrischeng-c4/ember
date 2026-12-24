@@ -44,6 +44,7 @@ scenarios!(
     renewals_count_for_their_machine,
     an_approval_at_the_expiry_is_refused,
     an_archived_project_is_not_added,
+    a_request_is_not_approved_for_an_archived_project,
     an_old_code_does_not_find_a_later_request,
     a_registered_agent_is_stored_and_revoked,
     a_registered_agent_works_only_for_its_owner,

@@ -277,7 +277,8 @@ impl AppState {
         if !is_registered_agent(agent) {
             return Ok(Some(meta));
         }
-        // A file without a project is of General, but not for this agent.
+        // The rule of a registered agent for the project. Until P6 a stored
+        // file without a project is read as General, so it counts as one here.
         if !in_project(&agent.id, &agent.project_id, &meta.project_id) {
             return Ok(None);
         }

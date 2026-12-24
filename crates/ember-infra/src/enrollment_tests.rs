@@ -346,6 +346,18 @@ pub(crate) async fn an_archived_project_is_not_added(repo: &dyn Repository) {
     assert_eq!(list_of(repo, &id).await, (vec![ATLAS.to_owned()], 1));
 }
 
+pub(crate) async fn a_request_is_not_approved_for_an_archived_project(repo: &dyn Repository) {
+    seed(repo).await;
+    repo.archive_project(BEACON, None, "alex", start())
+        .await
+        .expect("archive");
+    let new = request(&machine_id(), None);
+    let code = ask(repo, &new, None).await.expect("request");
+    let refused = decide(repo, &code, &approval(&[ATLAS, BEACON], None), start()).await;
+    assert_eq!(code_of(refused), "PROJECT_ARCHIVED");
+    assert!(repo.machine(&new.machine_id).await.expect("read").is_none());
+}
+
 // ---------------------------------------------------------------------------
 // E3: registration
 // ---------------------------------------------------------------------------
@@ -706,6 +718,7 @@ mod memory {
         renewals_count_for_their_machine,
         an_approval_at_the_expiry_is_refused,
         an_archived_project_is_not_added,
+        a_request_is_not_approved_for_an_archived_project,
         an_old_code_does_not_find_a_later_request,
         a_registered_agent_is_stored_and_revoked,
         a_registered_agent_works_only_for_its_owner,

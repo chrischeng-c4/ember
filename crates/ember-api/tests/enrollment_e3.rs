@@ -10,7 +10,10 @@ use axum::http::{HeaderMap, Method, Request};
 use base64::Engine;
 use chrono::{DateTime, Duration, TimeZone, Utc};
 use ember_api::{AppState, router};
-use ember_domain::{ClientIpFromRight, Enrollment, HandMadeAgents, NewProject, hash_api_key};
+use ember_domain::{
+    ClientIpFromRight, Enrollment, HandMadeAgents, INLINE_CONTENT_LIMIT_BYTES, NewProject,
+    hash_api_key,
+};
 use ember_infra::{
     AgentAuth, EmberInfra, EmberRuntimeConfig, HumanAuth, InMemoryRepository, LocalArtifactStore,
     ProjectAdmin, ProjectStore, RecordingNotifier, Repository,
@@ -983,6 +986,41 @@ async fn only_the_owner_assigns_a_task_to_a_registered_agent() {
     assert_eq!(hub.poll(agent.key()).await["unread_mentions"], json!([]));
 }
 
+/// A refused dispatch is refused before anything is written, also the file of
+/// a long message.
+#[tokio::test]
+async fn a_refused_dispatch_stores_no_file_of_a_long_message() {
+    let world = world().await;
+    let hub = world.hub();
+    let machine = hub.machine_of(ALEX).await;
+    let agent = hub.registered(&machine).await;
+    let thread = hub.thread(ATLAS).await;
+    let before = files_under(&world.data_dir);
+    let content = "a".repeat(INLINE_CONTENT_LIMIT_BYTES + 1);
+    let dispatch = json!({"assigned_agent_id": agent.id});
+    let body = json!({"content": content, "dispatch_task": dispatch});
+    hub.say(BEA, &thread, body.clone())
+        .await
+        .is(403, "TRIGGER_NOT_ALLOWED");
+    assert_eq!(files_under(&world.data_dir), before);
+    // The same message of the owner is stored as a file.
+    hub.say(ALEX, &thread, body).await.ok(201);
+    assert!(files_under(&world.data_dir) > before);
+}
+
+fn files_under(dir: &std::path::Path) -> usize {
+    let Ok(entries) = std::fs::read_dir(dir) else {
+        return 0;
+    };
+    entries
+        .flatten()
+        .map(|entry| match entry.path() {
+            path if path.is_dir() => files_under(&path),
+            _ => 1,
+        })
+        .sum()
+}
+
 #[tokio::test]
 async fn a_registered_agent_is_not_offered_and_cannot_claim_an_unassigned_task() {
     let world = world().await;
@@ -1257,6 +1295,8 @@ async fn an_agent_without_a_project_reads_and_writes_nothing() {
     }
 }
 
+/// Only the memory store can hold content without a project. Firestore reads it
+/// as General until P6.
 #[tokio::test]
 async fn an_agent_with_a_project_does_not_reach_content_without_one() {
     let world = world().await;
