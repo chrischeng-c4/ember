@@ -329,3 +329,161 @@ async fn refused_requests_count_for_their_source_before_the_read() {
     drop(running);
     assert_eq!(status_of(&good.await), 201);
 }
+
+impl Hub {
+    /// A new credential of `old` asked for with it.
+    fn renew(&self, old: &Machine) -> Sent {
+        self.send(&Machine::of(old.id.clone()), Some(old), None)
+    }
+
+    fn refusals_of(&self, source: &str) -> u32 {
+        let memory = self.state.machines.lock();
+        memory
+            .refusals
+            .entries
+            .get(source)
+            .map_or(0, |(_, count)| *count)
+    }
+}
+
+/// Section 3.3: only a good credential waits for the turn of the renewals.
+#[tokio::test]
+async fn only_a_good_credential_waits_for_the_turn_of_the_renewals() {
+    let hub = hub(ClientIpFromRight::Off).await;
+    let known = hub.connected().await;
+    let good = hub.connected().await;
+    let running = hub.state.machines.renewals.lock().await;
+    let mut waiting = Vec::new();
+    let mut answers = Vec::new();
+    for n in 0..40 {
+        // Half for a machine that there is, half for one that there is not.
+        let id = if n % 2 == 0 {
+            known.id.clone()
+        } else {
+            Machine::new().id
+        };
+        let mut sent = hub.renew(&Machine::of(id));
+        match now_or_never(&mut sent).await {
+            Some(answer) => answers.push((n % 2, status_of(&answer), error_code(&answer))),
+            None => waiting.push(sent),
+        }
+    }
+    let mut sent = hub.renew(&good);
+    let early = now_or_never(&mut sent).await;
+    assert!(early.is_none(), "a good renewal has to get a place");
+    assert!(waiting.is_empty(), "{} wrong ones wait", waiting.len());
+    for (kind, status, code) in answers {
+        let expected = if kind == 0 {
+            (409, "MACHINE_EXISTS")
+        } else {
+            (401, "UNAUTHORIZED")
+        };
+        assert_eq!((status, code.as_str()), expected);
+    }
+    drop(running);
+    assert_eq!(status_of(&sent.await), 201);
+}
+
+/// Section 3.3: as for the places of a source.
+#[tokio::test]
+async fn a_machine_has_the_renewal_places_that_it_has_renewals_left() {
+    for stored in [0, 3, 5] {
+        let hub = hub(ClientIpFromRight::Off).await;
+        let busy = hub.connected().await;
+        let other = hub.connected().await;
+        for _ in 0..stored {
+            assert_eq!(status_of(&hub.renew(&busy).await), 201);
+        }
+        let running = hub.state.machines.renewals.lock().await;
+        let mut waiting = Vec::new();
+        for _ in 0..40 {
+            let mut sent = hub.renew(&busy);
+            match now_or_never(&mut sent).await {
+                Some(answer) => assert_eq!(
+                    (status_of(&answer), error_code(&answer).as_str()),
+                    (429, "RATE_LIMITED")
+                ),
+                None => waiting.push(sent),
+            }
+        }
+        assert_eq!(waiting.len(), (5 - stored).max(1), "after {stored}");
+        let mut sent = hub.renew(&other);
+        assert!(now_or_never(&mut sent).await.is_none(), "after {stored}");
+        // Those that wait would get the turn first, and here nothing runs them on.
+        drop(waiting);
+        drop(running);
+        assert_eq!(status_of(&sent.await), 201);
+        assert!(hub.state.machines.lock().in_flight.is_empty());
+    }
+}
+
+/// The transaction checks the credential again.
+#[tokio::test]
+async fn a_credential_taken_away_during_the_wait_is_refused() {
+    let hub = hub(ClientIpFromRight::Position(1)).await;
+    let from = Some("203.0.113.20");
+
+    let revoked = hub.connected().await;
+    let running = hub.state.machines.renewals.lock().await;
+    let mut sent = hub.send(&Machine::of(revoked.id.clone()), Some(&revoked), from);
+    assert!(now_or_never(&mut sent).await.is_none());
+    hub.repo.alter_machine(&revoked.id, true, 0).await;
+    drop(running);
+    let answer = sent.await;
+    assert_eq!(error_code(&answer), "MACHINE_REVOKED");
+    // Refused once, counted once.
+    assert_eq!(hub.refusals_of("203.0.113.20"), 1);
+
+    // Another renewal is approved while this one waits.
+    let replaced = hub.connected().await;
+    let next = Machine::of(replaced.id.clone());
+    let code = code_of(&hub.send(&next, Some(&replaced), None).await);
+    let running = hub.state.machines.renewals.lock().await;
+    let mut sent = hub.renew(&replaced);
+    assert!(now_or_never(&mut sent).await.is_none());
+    let now = *hub.time.lock().unwrap();
+    let verdict = Verdict {
+        approve: true,
+        uid: "demo-user-a".into(),
+        name: "Alex".into(),
+        days: None,
+        max_agents: None,
+        project_ids: vec![DEFAULT_PROJECT_ID.into()],
+        projects_version: Some(1),
+    };
+    hub.repo
+        .decide_machine_request(&code, &verdict, &move || now)
+        .await
+        .unwrap();
+    drop(running);
+    assert_eq!(error_code(&sent.await), "CREDENTIAL_REPLACED");
+}
+
+/// The limits of refused credentials count each renewal once, and one that is
+/// given up not at all.
+#[tokio::test]
+async fn a_renewal_counts_at_most_once_for_its_source() {
+    let hub = hub(ClientIpFromRight::Position(1)).await;
+    let known = hub.connected().await;
+    let from = Some("203.0.113.21");
+    let count = || hub.refusals_of("203.0.113.21");
+    let wrong = Machine::of(known.id.clone());
+    let new = Machine::of(known.id.clone());
+
+    let running = hub.state.machines.renewals.lock().await;
+    let mut sent = hub.send(&new, Some(&wrong), from);
+    let answer = now_or_never(&mut sent).await.expect("no turn for it");
+    assert_eq!((status_of(&answer), count()), (409, 1));
+    let again = hub.send(&new, Some(&wrong), from).await;
+    assert_eq!((status_of(&again), count()), (429, 1));
+
+    let mut given_up = hub.send(&new, Some(&known), from);
+    assert!(now_or_never(&mut given_up).await.is_none());
+    assert_eq!(count(), 2);
+    drop(given_up);
+    assert_eq!(count(), 1);
+
+    drop(running);
+    assert_eq!(status_of(&hub.send(&new, Some(&known), from).await), 201);
+    assert_eq!(count(), 1);
+}
