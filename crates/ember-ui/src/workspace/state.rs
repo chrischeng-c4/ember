@@ -204,6 +204,10 @@ pub(super) struct WorkspaceState {
     pub(super) threads_loaded: SignalPair<bool>,
     /// The last load of the list failed.
     pub(super) threads_failed: SignalPair<bool>,
+    pub(super) threads_requested: SignalPair<u64>,
+    pub(super) threads_applied: SignalPair<u64>,
+    pub(super) messages_requested: SignalPair<u64>,
+    pub(super) messages_applied: SignalPair<u64>,
     /// The thread whose messages did not load the last time.
     pub(super) messages_failed: SignalPair<Option<String>>,
     /// The thread whose messages are in `messages`.
@@ -336,6 +340,10 @@ impl WorkspaceState {
             conversation_open: signal(false),
             threads_loaded: signal(false),
             threads_failed: signal(false),
+            threads_requested: signal(0),
+            threads_applied: signal(0),
+            messages_requested: signal(0),
+            messages_applied: signal(0),
             messages_failed: signal(None),
             messages_for: signal(None),
             sending: signal(BTreeSet::new()),
