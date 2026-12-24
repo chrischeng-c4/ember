@@ -10,7 +10,7 @@ With fewer than two active projects, nothing on any screen says anything about p
 
 The rules for when each entry appears are in [Projects](../design/projects.md), section 5.7.
 
-- **Phone:** **Projects** is an item of the ⋮ menu, above Sign Out.
+- **Phone:** **Projects** is an item of the ⋮ menu, between Enable Push and Sign Out.
 - **Desktop:** the header has no account menu today. When the entry is to be shown, the name and email become a button that opens a menu with them and **Projects**. Enable Push and Sign Out stay where they are. Without the entry, the header is as before.
 - **Manage projects** in the switcher and **Projects** in the account menu open the same screen. It is not one of the four tabs, so none of them is selected there.
 - A dialog that closes gives the focus back to the button that opened it, or to the screen's title when that button is gone.
@@ -51,12 +51,18 @@ The switcher is a button that opens a popover: Enter or Space opens it, Escape c
 
 | Design | Built | Reason |
 |---|---|---|
-| "New project" and "Manage projects" in the list | Left out | They belong to P5b. |
-| "Unarchive" next to the archived notice | Left out | P5b. |
 | Projects in the order General, then others | By name, then slug | The order of the API. |
 | Phone: "Assign to" opens a sheet "Agents in …" | The select as before | The list has only agents of the project. A sheet would need a component of its own. |
 | "Accepts tasks", "Not accepting tasks" | Left out | Agent enrollment. |
 | "No project" tag | Not reachable | Content without a project counts as General until P6. |
-| "No projects yet" in the switcher | Not shown | The switcher is hidden with fewer than two active projects. The first project is made from the account menu (P5b). |
+| "No projects yet" in the switcher | Not shown | The switcher is hidden with fewer than two active projects. The first project is made from the account menu. |
+| Rows of Manage projects: an archived one has no Rename | As designed | The API allows it; the design does not offer it. |
+| "Unarchive refused" with a button "Continue archiving" in the message | A banner without a button | The list is read again, and the row then has the button. |
+| Notices and "Changed by somebody else" | The banners that the other screens use | One kind of banner in the app. |
+| "1 task is not cancelled yet." on the row | "Not all tasks are cancelled yet." until the number is read | The task list of the screens leaves out archived projects, so the number is asked for separately. |
+| — | "All tasks are cancelled, but archiving is not finished." | The last step of an archive can fail when no task is left. |
+| — | "Could not check whether the project was archived." with "Try again" | The answer was lost and the project cannot be read, so neither of the two texts may be shown. |
+| — | "This project was created already. Close this dialog and check Manage projects." | A repeat with another name or other machines than the first try that got through. |
+| — | On Rename with a name that exists: "… This one will show as `<slug>`." | The design shows the warning for a new project; the slug of a renamed one does not change. |
 
 The design gives an empty text only for Threads. The other three screens say "… has no tasks yet.", "… has no agents yet. Register one for this project." and "… has no memories yet."
