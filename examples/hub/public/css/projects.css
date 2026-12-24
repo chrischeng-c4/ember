@@ -785,6 +785,7 @@
 }
 
 .ember-manage h2 {
+  align-self: flex-start;
   font-size: 24px;
   font-weight: 400;
   line-height: 32px;
@@ -821,7 +822,7 @@
     padding-right: 180px;
   }
 
-  .ember-manage-body > div > .ember-manage-new {
+  .ember-manage-body > div:not(.ember-manage-empty) > .ember-manage-new {
     position: absolute;
     top: 0;
     right: 0;
@@ -861,11 +862,10 @@
   font-size: 12px;
 }
 
-.ember-project-form:has(.ember-project-note-slot .ember-form-alert) .sm-text-field__outline,
-.ember-project-form:has(.ember-project-note-slot .ember-form-alert) .sm-text-field__notch,
-.ember-project-form:has(.ember-project-note-slot .ember-form-alert) .sm-text-field__label {
-  border-color: var(--md-sys-color-error);
-  color: var(--md-sys-color-error);
+.ember-project-form:has(.ember-project-note-slot .ember-form-alert) .ember-project-field {
+  --md-sys-color-primary: var(--md-sys-color-error);
+  --md-sys-color-outline: var(--md-sys-color-error);
+  --md-sys-color-on-surface-variant: var(--md-sys-color-error);
 }
 
 .ember-project-note-warning {
