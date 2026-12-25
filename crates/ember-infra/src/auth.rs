@@ -26,6 +26,8 @@ fn extract_bearer(auth_header: Option<&str>) -> Result<&str, DomainError> {
 #[derive(Clone)]
 pub struct HumanAuth {
     inner: FirebaseAuth,
+    /// The emulator with an empty list, which lets everybody sign in.
+    everybody: bool,
 }
 
 impl HumanAuth {
@@ -58,12 +60,24 @@ impl HumanAuth {
         if !emulator || !allowed_uids.is_empty() {
             auth = auth.allow_uids(allowed_uids.iter().cloned());
         }
-        Self { inner: auth }
+        let everybody = emulator && allowed_uids.is_empty();
+        Self {
+            inner: auth,
+            everybody,
+        }
+    }
+
+    /// Whether every user may sign in, without a list.
+    pub fn allows_everybody(&self) -> bool {
+        self.everybody
     }
 
     /// Wraps a preconfigured [`FirebaseAuth`] instance (useful in tests).
     pub fn from_firebase_auth(inner: FirebaseAuth) -> Self {
-        Self { inner }
+        Self {
+            inner,
+            everybody: false,
+        }
     }
 
     /// Returns a reference to the underlying [`FirebaseAuth`].
@@ -333,6 +347,7 @@ mod tests {
             machine_id: None,
             created_by: None,
             key_version: None,
+            registration: Default::default(),
         };
         let secret = AgentSecret {
             agent_id: "agent-1".into(),

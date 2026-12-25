@@ -59,6 +59,7 @@ impl FromRequestParts<Arc<AppState>> for AuthedAgent {
             .agent_auth
             .verify_bearer(state.repo.as_ref(), auth_header)
             .await?;
+        state.admit_agent(&agent, parts.uri.path()).await?;
         check_agent_request(parts, &agent.project_id)?;
         Ok(Self(agent))
     }
@@ -66,6 +67,7 @@ impl FromRequestParts<Arc<AppState>> for AuthedAgent {
 
 /// Dual-authenticated caller accepting either an agent API key (`emb_...`) or a human Firebase JWT.
 #[derive(Debug, Clone)]
+#[expect(clippy::large_enum_variant, reason = "one value for each request")]
 pub enum Caller {
     Human(FirebaseAuthClaims),
     Agent(AgentProfile),
@@ -91,6 +93,7 @@ impl FromRequestParts<Arc<AppState>> for Caller {
         let auth_header = extract_auth_header(&parts.headers);
         let caller = verify_dual_bearer(state, auth_header).await?;
         if let Caller::Agent(agent) = &caller {
+            state.admit_agent(agent, parts.uri.path()).await?;
             check_agent_request(parts, &agent.project_id)?;
         }
         Ok(caller)

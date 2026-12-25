@@ -8,12 +8,12 @@ use chrono::Utc;
 use ember_domain::{
     AgentProfile, AgentSecret, AgentStatus, ClientConfig, CreateAgentRequest, CreateAgentResponse,
     CreateTaskRequest, CreateThreadRequest, DecideApprovalRequest, DeviceRegistration, DomainError,
-    MeResponse, Message, MessageRole, PostMessageRequest, RESERVED_AGENT_SLUGS,
-    RegisterDeviceRequest, RotateKeyResponse, Task, TaskStatus, Thread, ThreadStatus,
-    UpdateThreadRequest, clamp_max_steps, clean_name, device_id_for_token, generate_api_key,
-    person_agent_slug, truncate_fcm_text,
+    EnrollmentError, HandMadeAgents, MeResponse, Message, MessageRole, PostMessageRequest,
+    RESERVED_AGENT_SLUGS, RegisterDeviceRequest, Registration, RotateKeyResponse, Task, TaskStatus,
+    Thread, ThreadStatus, UpdateThreadRequest, clamp_max_steps, clean_name, device_id_for_token,
+    generate_api_key, is_registered_agent, is_registered_id, person_agent_slug, truncate_fcm_text,
 };
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use uuid::Uuid;
 
@@ -52,7 +52,7 @@ pub async fn list_agents(
     _user: HumanUser,
     State(state): State<Arc<AppState>>,
     Query(filter): Query<ProjectFilter>,
-) -> Result<Json<Vec<AgentProfile>>, ApiError> {
+) -> Result<Json<Vec<AgentCard>>, ApiError> {
     let shown = Shown::read(&state, &filter).await?;
     let mut agents = state.repo.list_agents().await?;
     agents.retain(|agent| shown.has(&agent.project_id));
@@ -61,7 +61,35 @@ pub async fn list_agents(
         let seen = presence.get(&agent.id).map(|seen| seen.last_seen_at);
         agent.last_polled_at = agent.last_polled_at.max(seen);
     }
-    Ok(Json(agents))
+    let off = state.rules.hand_made == HandMadeAgents::Off;
+    Ok(Json(
+        agents
+            .into_iter()
+            .map(|agent| AgentCard {
+                turned_off: off && !is_registered_agent(&agent),
+                agent,
+            })
+            .collect(),
+    ))
+}
+
+/// An agent in the list of the people.
+#[derive(Serialize)]
+pub struct AgentCard {
+    #[serde(flatten)]
+    agent: AgentProfile,
+    /// Its key is refused because hand-made agents are turned off. Computed:
+    /// the record is unchanged.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    turned_off: bool,
+}
+
+/// Refuses to make a hand-made agent, or a key for one, while they are off.
+fn ensure_hand_made(state: &AppState) -> Result<(), DomainError> {
+    match state.rules.hand_made {
+        HandMadeAgents::On => Ok(()),
+        HandMadeAgents::Off => Err(EnrollmentError::HandMadeDisabled { assigning: false }.into()),
+    }
 }
 
 pub async fn create_agent(
@@ -69,6 +97,7 @@ pub async fn create_agent(
     State(state): State<Arc<AppState>>,
     Json(req): Json<CreateAgentRequest>,
 ) -> Result<(StatusCode, Json<CreateAgentResponse>), ApiError> {
+    ensure_hand_made(&state)?;
     let name = clean_name(&req.name)?;
     let id = Uuid::new_v4().to_string();
     let slug = person_agent_slug(&name, &id);
@@ -100,6 +129,7 @@ pub async fn create_agent(
         machine_id: None,
         created_by: Some(user.uid().to_owned()),
         key_version: None,
+        registration: Registration::default(),
     };
     let secret = AgentSecret {
         agent_id: id,
@@ -120,10 +150,20 @@ pub async fn create_agent(
 }
 
 pub async fn rotate_agent_key(
-    _user: HumanUser,
+    user: HumanUser,
     State(state): State<Arc<AppState>>,
     Path(agent_id): Path<String>,
 ) -> Result<Json<RotateKeyResponse>, ApiError> {
+    // The id tells a registered agent, so another one is not read for this.
+    if !is_registered_id(&agent_id) {
+        ensure_hand_made(&state)?;
+    } else {
+        // Neither the owner nor the machine of an agent changes.
+        let present = state.repo.get_agent(&agent_id).await?;
+        if present.created_by.as_deref() != Some(user.uid()) {
+            return Err(DomainError::from(EnrollmentError::NotAgentOwner).into());
+        }
+    }
     let (raw_key, key_prefix, key_hash) = generate_api_key();
     let new_secret = AgentSecret {
         agent_id: agent_id.clone(),
@@ -132,7 +172,10 @@ pub async fn rotate_agent_key(
         created_at: Utc::now(),
         revoked_at: None,
     };
-    let agent = state.repo.rotate_agent_key(&agent_id, new_secret).await?;
+    let agent = state
+        .repo
+        .rotate_agent_key_as(&agent_id, user.uid(), new_secret)
+        .await?;
     Ok(Json(RotateKeyResponse {
         agent: state.with_presence(agent).await,
         api_key: raw_key,
@@ -140,11 +183,14 @@ pub async fn rotate_agent_key(
 }
 
 pub async fn revoke_agent(
-    _user: HumanUser,
+    user: HumanUser,
     State(state): State<Arc<AppState>>,
     Path(agent_id): Path<String>,
 ) -> Result<Json<AgentProfile>, ApiError> {
-    let agent = state.repo.revoke_agent(&agent_id, Utc::now()).await?;
+    let agent = state
+        .repo
+        .revoke_agent_as(&agent_id, user.uid(), Utc::now())
+        .await?;
     Ok(Json(state.with_presence(agent).await))
 }
 
@@ -307,15 +353,25 @@ pub async fn post_human_message(
         }
     }
     let called = state.mentions_in(&req.content, &thread.project_id).await?;
-    if let Some(agent_id) = req
-        .dispatch_task
-        .as_ref()
-        .and_then(|opts| named(opts.assigned_agent_id.as_deref()))
+    if let Some(opts) = &req.dispatch_task
+        && let Some(agent_id) = named(opts.assigned_agent_id.as_deref())
+            .map(str::trim)
+            .or_else(|| called.first().map(|(_, id)| id.as_str()))
     {
         state
-            .ensure_agent_in_project(agent_id.trim(), &thread.project_id)
+            .ensure_may_assign(agent_id, &thread.project_id, user.uid())
             .await?;
     }
+    // A mention starts no work of a turned-off agent, and the thread says so.
+    let turned_off: Vec<String> = if state.rules.hand_made == HandMadeAgents::Off {
+        called
+            .iter()
+            .filter(|(_, id)| !is_registered_id(id))
+            .map(|(slug, _)| format!("@{slug}"))
+            .collect()
+    } else {
+        Vec::new()
+    };
     let (content, content_offloaded, attachments) = state
         .maybe_offload_message(
             &req.content,
@@ -343,6 +399,7 @@ pub async fn post_human_message(
 
         let task = Task {
             id: Uuid::new_v4().to_string(),
+            started_by_uid: assigned_agent_id.as_ref().map(|_| user.uid().to_owned()),
             project_id: thread.project_id.clone(),
             thread_id: thread_id.clone(),
             title,
@@ -391,6 +448,28 @@ pub async fn post_human_message(
         .collect();
 
     let saved = state.repo.append_message(msg, &unread_uids).await?;
+    if !turned_off.is_empty() {
+        let notice = Message {
+            id: Uuid::new_v4().to_string(),
+            thread_id: saved.thread_id.clone(),
+            role: MessageRole::System,
+            author_id: "system".into(),
+            author_name: "System".into(),
+            mentions: Vec::new(),
+            content: format!(
+                "{} is turned off in this hub: no task was created for it.",
+                turned_off.join(", ")
+            ),
+            content_offloaded: false,
+            attachments: Vec::new(),
+            task_id: None,
+            created_at: Utc::now(),
+        };
+        // The message of the person is stored, so the request has succeeded.
+        if let Err(err) = state.repo.append_message(notice, &[]).await {
+            tracing::warn!(%err, "the notice about turned-off agents was not stored");
+        }
+    }
     Ok((StatusCode::CREATED, Json(saved)))
 }
 
@@ -459,6 +538,7 @@ pub async fn create_task(
     let now = Utc::now();
     let task = Task {
         id: Uuid::new_v4().to_string(),
+        started_by_uid: named(req.assigned_agent_id.as_deref()).map(|_| user.uid().to_owned()),
         project_id: thread.project_id,
         thread_id: req.thread_id,
         title: title.to_owned(),

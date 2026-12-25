@@ -5,13 +5,14 @@
 
 use std::collections::BTreeSet;
 
-use chrono::{DateTime, Duration, Utc};
+use chrono::{DateTime, Duration, NaiveDate, Utc};
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
 use crate::api_key::verify_hash_ct;
 use crate::error::DomainError;
 use crate::machine::{MACHINE_CREDENTIAL_PREFIX, USER_CODE_ALPHABET};
+use crate::model::RevokedBy;
 use crate::project::{Project, ProjectStatus, can_be_document_id};
 
 /// How long a request and its short code are valid.
@@ -80,22 +81,68 @@ pub enum EnrollmentError {
     },
     #[error("a machine needs at least one project")]
     ProjectRequired,
+    /// A registration names no project.
+    #[error("name the project of the agent")]
+    ProjectMissing,
+    #[error("this machine may not put an agent into that project")]
+    ProjectNotAllowed,
+    /// Hand-made agents are turned off. A person who assigns gets `409`.
+    #[error("agents that a person created are turned off in this hub")]
+    HandMadeDisabled { assigning: bool },
+    #[error("only the owner of this agent can have it work")]
+    TriggerNotAllowed,
+    #[error("only the owner of this agent can do this")]
+    NotAgentOwner,
+    #[error("the key of this agent cannot be replaced from this version")]
+    KeyMismatch { key_version: u64 },
+    #[error("the owner of this agent made its key")]
+    KeySetByOwner,
+    #[error("this agent was revoked")]
+    AgentRevoked { revoked_by: RevokedBy },
+    #[error("this agent is in another project")]
+    ProjectMismatch { project_id: String },
+    #[error("this machine has registered as many agents as it ever may")]
+    AgentTotalLimit,
+    #[error("no place is free on this machine")]
+    AgentLimit { used: u32, max: u32 },
+    #[error("too many registrations today")]
+    RegistrationLimit { retry_after: u64 },
+    #[error("this task is not for this agent to claim")]
+    TaskNotClaimable,
+    #[error("this agent may not continue this task")]
+    ClaimNotPermitted,
 }
 
 impl EnrollmentError {
     pub fn status_code(&self) -> u16 {
         match self {
-            Self::ProjectRequired => 400,
+            Self::ProjectRequired | Self::ProjectMissing => 400,
             Self::MachineRevoked | Self::MachineExpired | Self::CredentialReplaced { .. } => 401,
-            Self::Disabled | Self::Paused | Self::OwnerNotAllowed | Self::NotMachineOwner => 403,
+            Self::Disabled
+            | Self::Paused
+            | Self::OwnerNotAllowed
+            | Self::NotMachineOwner
+            | Self::ProjectNotAllowed
+            | Self::HandMadeDisabled { assigning: false }
+            | Self::TriggerNotAllowed
+            | Self::NotAgentOwner => 403,
             Self::CodeNotFound | Self::RequestNotFound => 404,
             Self::CodeUsed
             | Self::MachineExists
             | Self::RevokedMachine
             | Self::RenewalTooLate
-            | Self::ProjectsChanged { .. } => 409,
+            | Self::ProjectsChanged { .. }
+            | Self::HandMadeDisabled { assigning: true }
+            | Self::KeyMismatch { .. }
+            | Self::KeySetByOwner
+            | Self::AgentRevoked { .. }
+            | Self::ProjectMismatch { .. }
+            | Self::AgentTotalLimit
+            | Self::AgentLimit { .. }
+            | Self::TaskNotClaimable
+            | Self::ClaimNotPermitted => 409,
             Self::CodeExpired => 410,
-            Self::RateLimited { .. } => 429,
+            Self::RateLimited { .. } | Self::RegistrationLimit { .. } => 429,
         }
     }
 
@@ -116,7 +163,20 @@ impl EnrollmentError {
             Self::NotMachineOwner => "NOT_MACHINE_OWNER",
             Self::RenewalTooLate => "RENEWAL_TOO_LATE",
             Self::ProjectsChanged { .. } => "PROJECTS_CHANGED",
-            Self::ProjectRequired => "PROJECT_REQUIRED",
+            Self::ProjectRequired | Self::ProjectMissing => "PROJECT_REQUIRED",
+            Self::ProjectNotAllowed => "PROJECT_NOT_ALLOWED",
+            Self::HandMadeDisabled { .. } => "HAND_MADE_AGENTS_DISABLED",
+            Self::TriggerNotAllowed => "TRIGGER_NOT_ALLOWED",
+            Self::NotAgentOwner => "NOT_AGENT_OWNER",
+            Self::KeyMismatch { .. } => "KEY_MISMATCH",
+            Self::KeySetByOwner => "KEY_SET_BY_OWNER",
+            Self::AgentRevoked { .. } => "AGENT_REVOKED",
+            Self::ProjectMismatch { .. } => "PROJECT_MISMATCH",
+            Self::AgentTotalLimit => "AGENT_TOTAL_LIMIT",
+            Self::AgentLimit { .. } => "AGENT_LIMIT",
+            Self::RegistrationLimit { .. } => "REGISTRATION_LIMIT",
+            Self::TaskNotClaimable => "TASK_NOT_CLAIMABLE",
+            Self::ClaimNotPermitted => "CLAIM_NOT_PERMITTED",
         }
     }
 }
@@ -170,7 +230,32 @@ pub struct Machine {
     pub last_registration_at: Option<DateTime<Utc>>,
     #[serde(default)]
     pub revoked_at: Option<DateTime<Utc>>,
+    /// Revoked together with its agents, which are then refused (E4).
+    #[serde(default)]
+    pub agents_disabled: bool,
+    /// How many agents it has ever registered, also revoked ones.
+    #[serde(default)]
+    pub agents_total: u32,
+    /// What it did on one day, for the limits of section 5.1.
+    #[serde(default)]
+    pub today: Option<DayCounts>,
 }
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DayCounts {
+    /// The day in UTC.
+    pub day: NaiveDate,
+    pub new_agents: u32,
+    pub key_replacements: u32,
+}
+
+/// The fields of a machine that registration and a revoke write.
+pub const AGENT_COUNT_FIELDS: [&str; 4] = [
+    "places_used",
+    "agents_total",
+    "today",
+    "last_registration_at",
+];
 
 /// The fields that a renewal writes, and no other.
 pub const RENEWAL_FIELDS: [&str; 7] = [
@@ -249,6 +334,11 @@ pub struct AuditEvent {
     pub actor: Actor,
     pub machine_id: String,
     pub credential_prefix: String,
+    /// Only for the event of an agent.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub agent_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub project_id: Option<String>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub added: Vec<String>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -258,6 +348,9 @@ pub struct AuditEvent {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum AuditAction {
+    AgentRegistered,
+    AgentKeyReplaced,
+    AgentRevoked,
     MachineApproved,
     MachineDenied,
     MachineRenewed,
@@ -268,6 +361,8 @@ pub enum AuditAction {
 #[serde(tag = "kind", content = "id", rename_all = "snake_case")]
 pub enum Actor {
     User(String),
+    Machine(String),
+    Agent(String),
 }
 
 impl AuditEvent {
@@ -280,6 +375,8 @@ impl AuditEvent {
             actor: Actor::User(uid.to_owned()),
             machine_id: machine_id.to_owned(),
             credential_prefix: format!("{MACHINE_CREDENTIAL_PREFIX}{short}"),
+            agent_id: None,
+            project_id: None,
             added: Vec::new(),
             removed: Vec::new(),
         }
@@ -602,6 +699,9 @@ pub fn decide(
                 projects_version: 1,
                 last_registration_at: None,
                 revoked_at: None,
+                agents_disabled: false,
+                agents_total: 0,
+                today: None,
             }),
             event(AuditAction::MachineApproved),
         ),
@@ -751,6 +851,9 @@ mod tests {
             projects_version: 1,
             last_registration_at: None,
             revoked_at: None,
+            agents_disabled: false,
+            agents_total: 0,
+            today: None,
         }
     }
 

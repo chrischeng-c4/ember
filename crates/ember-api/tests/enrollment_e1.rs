@@ -74,6 +74,7 @@ fn hub() -> Hub {
         enrollment: Default::default(),
         client_ip_from_right: None,
         projects_enabled: false,
+        hand_made_agents: None,
     };
     let client_config = config.client_config();
     let infra = EmberInfra {

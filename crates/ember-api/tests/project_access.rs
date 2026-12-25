@@ -191,6 +191,7 @@ impl Fixture {
             projects_enabled: false,
             enrollment: Default::default(),
             client_ip_from_right: None,
+            hand_made_agents: None,
         };
         let notifier = Arc::new(RecordingNotifier::new());
         let client_config = config.client_config();
@@ -262,6 +263,7 @@ impl Fixture {
             machine_id: None,
             created_by: None,
             key_version: None,
+            registration: Default::default(),
         };
         let secret = AgentSecret {
             agent_id: agent_id.clone(),
@@ -1533,6 +1535,7 @@ async fn firestore_checks_the_assignee_inside_the_transaction() {
         error_msg: None,
         cancel_reason: None,
         cancelled_while_running: false,
+        started_by_uid: None,
         created_by: PERSON.to_owned(),
         created_at: now,
         updated_at: now,

@@ -5,27 +5,33 @@
 use async_trait::async_trait;
 use chrono::{DateTime, Duration, Utc};
 use ember_domain::enrollment::{
-    Actor, Allowlist, AuditAction, AuditEvent, EVENT_KEPT_DAYS, MAX_LISTED_EVENTS, Machine,
-    MachineRequest, MachineWrite, NewMachineRequest, PROJECT_FIELDS, RENEWAL_FIELDS,
-    REQUEST_KEPT_SECS, Verdict, add_project, added_projects, change_projects, check_open, decide,
-    ensure_may_change, ensure_selectable, new_user_code,
+    AGENT_COUNT_FIELDS, Access, Actor, Allowlist, AuditAction, AuditEvent, EVENT_KEPT_DAYS,
+    MAX_LISTED_EVENTS, Machine, MachineRequest, MachineWrite, NewMachineRequest, PROJECT_FIELDS,
+    RENEWAL_FIELDS, REQUEST_KEPT_SECS, Verdict, add_project, added_projects, change_projects,
+    check_credential, check_open, decide, ensure_may_change, ensure_selectable, new_user_code,
 };
-use ember_domain::{AgentProfile, DomainError};
+use ember_domain::{
+    AgentKey, AgentProfile, DomainError, KeySlot, KeyState, Project, RegisterRequest, Registered,
+    Registering, agent_id_of, register, slugs_of,
+};
 use firestore::{FirestoreDb, FirestoreDocument, FirestoreQueryDirection, FirestoreTransaction};
 use serde::{Deserialize, Serialize};
 
+use super::agent_keys::{COL_AGENT_KEYS, COL_AGENT_SLUGS, SlugHolder};
 use super::{
     COL_AGENTS, COL_PROJECTS, End, FirestoreRepository, end_tx, map_fs_err, read_in,
     retry_contention,
 };
+use crate::agent_keys::{KeyWrite, active_key, end_keys};
 use crate::enrollment::{
     Counter, Decided, EnrollmentStore, TimeSource, active_of, code_not_found, no_free_code,
-    open_request, rate_limited, request_conflict, request_counters, wrong_codes,
+    open_request, rate_limited, request_conflict, request_counters, unknown_credential,
+    wrong_codes,
 };
 
 const COL_REQUESTS: &str = "machine_requests";
 const COL_CODES: &str = "machine_codes";
-const COL_MACHINES: &str = "machines";
+pub(super) const COL_MACHINES: &str = "machines";
 const COL_LIMITS: &str = "enrollment_limits";
 const COL_EVENTS: &str = "audit_events";
 
@@ -59,6 +65,10 @@ struct StoredEvent {
     actor: Actor,
     machine_id: String,
     credential_prefix: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    agent_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    project_id: Option<String>,
     #[serde(default)]
     added: Vec<String>,
     #[serde(default)]
@@ -76,6 +86,8 @@ impl From<AuditEvent> for StoredEvent {
             actor: event.actor,
             machine_id: event.machine_id,
             credential_prefix: event.credential_prefix,
+            agent_id: event.agent_id,
+            project_id: event.project_id,
             added: event.added,
             removed: event.removed,
             delete_at: event.at + Duration::days(EVENT_KEPT_DAYS),
@@ -92,6 +104,8 @@ impl From<StoredEvent> for AuditEvent {
             actor: stored.actor,
             machine_id: stored.machine_id,
             credential_prefix: stored.credential_prefix,
+            agent_id: stored.agent_id,
+            project_id: stored.project_id,
             added: stored.added,
             removed: stored.removed,
         }
@@ -140,7 +154,7 @@ impl FirestoreRepository {
     /// The documents that this version can read. One that it cannot does not
     /// hide the others; the warning says nothing of its content, and names it
     /// only if [`loggable_id`] allows that.
-    fn readable<T>(collection: &str, documents: Vec<FirestoreDocument>) -> Vec<T>
+    pub(super) fn readable<T>(collection: &str, documents: Vec<FirestoreDocument>) -> Vec<T>
     where
         for<'de> T: Deserialize<'de>,
     {
@@ -179,7 +193,7 @@ impl FirestoreRepository {
         Ok(stored.unwrap_or_default().count)
     }
 
-    fn stage_event(
+    pub(super) fn stage_event(
         &self,
         tx: &mut FirestoreTransaction<'_>,
         event: AuditEvent,
@@ -202,7 +216,7 @@ impl FirestoreRepository {
 
     /// Writes `fields` of a stored machine and leaves all others as they are,
     /// also those of a later version.
-    fn stage_machine_fields(
+    pub(super) fn stage_machine_fields(
         &self,
         tx: &mut FirestoreTransaction<'_>,
         machine: &Machine,
@@ -436,6 +450,123 @@ impl FirestoreRepository {
         Ok(Ok(changed))
     }
 
+    #[expect(clippy::too_many_arguments, reason = "the values of one request")]
+    async fn stage_registration(
+        &self,
+        tx: &mut FirestoreTransaction<'_>,
+        tx_db: &FirestoreDb,
+        machine_id: &str,
+        credential_hash: &str,
+        request: &RegisterRequest,
+        allowed: &Allowlist,
+        time: &TimeSource,
+    ) -> Staged<Registered> {
+        let machine: Option<Machine> = read_in(tx_db, COL_MACHINES, machine_id).await?;
+        let Some(machine) = machine else {
+            return refuse(unknown_credential());
+        };
+        check!(check_credential(
+            &machine,
+            credential_hash,
+            Access::Use,
+            time(),
+            allowed
+        ));
+        let id = agent_id_of(machine_id, &request.installation_id);
+        let present: Option<AgentProfile> = read_in(tx_db, COL_AGENTS, &id).await?;
+        let key: Option<AgentKey> = read_in(tx_db, COL_AGENT_KEYS, &request.key_hash).await?;
+        let holders = Self::secrets_of_hash(tx_db, &request.key_hash).await?;
+        let project: Option<Project> = match &request.project_id {
+            Some(id) => read_in(tx_db, COL_PROJECTS, id).await?,
+            None => None,
+        };
+        let slug = match present {
+            Some(_) => None,
+            None => Self::free_agent_slug(tx_db, &slugs_of(machine_id, request)).await?,
+        };
+        let step = check!(register(
+            request,
+            &Registering {
+                machine: &machine,
+                agent: present.as_ref(),
+                key: key.as_ref(),
+                hash_in_secrets: holders.iter().any(|holder| holder.agent_id != id),
+                project: project.as_ref(),
+                slug,
+                now: time(),
+            },
+        ));
+        let counted = step.machine.as_ref().unwrap_or(&machine);
+        let registered = Registered {
+            agent: step.agent.clone(),
+            key_version: step.agent.key_version.unwrap_or(1),
+            places_used: counted.places_used,
+            max_agents: counted.max_agents,
+            created: step.is_new(),
+        };
+        #[cfg(any(test, feature = "test-hooks"))]
+        self.hold_if_asked().await;
+        if present.as_ref() == Some(&step.agent) && step.machine.is_none() {
+            return Ok(End::Rollback(Ok(registered)));
+        }
+        if step.key != KeySlot::Unchanged {
+            let active = Self::active_keys(tx_db, &id).await?;
+            let mut writes = end_keys(&step.agent, None, active, KeyState::Replaced);
+            writes.push(KeyWrite {
+                hash: request.key_hash.clone(),
+                key: active_key(&step.agent, registered.key_version),
+                new: true,
+            });
+            self.stage_keys(tx, &writes)?;
+        }
+        if step.is_new() {
+            self.stage_new(tx, COL_AGENTS, &id, &step.agent)?;
+            let holder = SlugHolder {
+                agent_id: id.clone(),
+            };
+            self.stage_new(tx, COL_AGENT_SLUGS, &step.agent.slug, &holder)?;
+        } else {
+            self.stage_set(tx, COL_AGENTS, &id, &step.agent)?;
+        }
+        if let Some(machine) = &step.machine {
+            self.stage_machine_fields(tx, machine, &AGENT_COUNT_FIELDS)?;
+        }
+        for event in step.events {
+            self.stage_event(tx, event)?;
+        }
+        Ok(End::Commit(Ok(registered)))
+    }
+
+    /// The first of `slugs` that neither a slug document nor an agent from
+    /// before them has.
+    async fn free_agent_slug(
+        tx_db: &FirestoreDb,
+        slugs: &[String],
+    ) -> Result<Option<String>, DomainError> {
+        for slug in slugs {
+            if read_in::<SlugHolder>(tx_db, COL_AGENT_SLUGS, slug)
+                .await?
+                .is_some()
+            {
+                continue;
+            }
+            let found: Vec<AgentProfile> = tx_db
+                .fluent()
+                .select()
+                .from(COL_AGENTS)
+                .filter(|q| q.field("slug").eq(slug))
+                .limit(1)
+                .obj()
+                .query()
+                .await
+                .map_err(map_fs_err)?;
+            if found.is_empty() {
+                return Ok(Some(slug.clone()));
+            }
+        }
+        Ok(None)
+    }
+
     pub(super) fn stage_machines(
         &self,
         tx: &mut FirestoreTransaction<'_>,
@@ -460,6 +591,25 @@ impl EnrollmentStore for FirestoreRepository {
     ) -> Result<(MachineRequest, bool), DomainError> {
         transaction!(self, |tx, tx_db| self
             .stage_request_creation(&mut tx, &tx_db, new, source, allowed, now))
+    }
+
+    async fn register_agent(
+        &self,
+        machine_id: &str,
+        credential_hash: &str,
+        request: &RegisterRequest,
+        allowed: &Allowlist,
+        time: &TimeSource,
+    ) -> Result<Registered, DomainError> {
+        transaction!(self, |tx, tx_db| self.stage_registration(
+            &mut tx,
+            &tx_db,
+            machine_id,
+            credential_hash,
+            request,
+            allowed,
+            time
+        ))
     }
 
     async fn machine_request(

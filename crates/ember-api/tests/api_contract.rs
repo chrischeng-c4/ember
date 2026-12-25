@@ -137,6 +137,7 @@ fn build_harness_allowing(
         projects_enabled: false,
         enrollment: Default::default(),
         client_ip_from_right: None,
+        hand_made_agents: None,
     };
 
     let client_config = config.client_config();
@@ -1448,6 +1449,7 @@ fn stored_agent(id: &str, revoked: bool) -> (AgentProfile, AgentSecret) {
         machine_id: None,
         created_by: None,
         key_version: None,
+        registration: Default::default(),
     };
     let secret = AgentSecret {
         agent_id: id.to_owned(),

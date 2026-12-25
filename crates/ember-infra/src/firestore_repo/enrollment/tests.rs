@@ -11,11 +11,12 @@ use uuid::Uuid;
 use super::{COL_CODES, COL_EVENTS, COL_REQUESTS};
 use crate::enrollment::EnrollmentStore;
 use crate::enrollment_tests::{
-    self as scenarios, ATLAS, BEACON, approval, ask, code_of, connected, decide, machine_id,
-    request, seed, start,
+    self as scenarios, ATLAS, BEACON, approval, ask, code_of, connected, decide, hand_made,
+    machine_id, register_on, registration, request, seed, start,
 };
 use crate::firestore_repo::FirestoreRepository;
 use crate::projects::ProjectAdmin;
+use crate::repo::Repository;
 
 /// A database of its own for each test.
 async fn repo() -> FirestoreRepository {
@@ -43,7 +44,14 @@ scenarios!(
     renewals_count_for_their_machine,
     an_approval_at_the_expiry_is_refused,
     an_archived_project_is_not_added,
-    an_old_code_does_not_find_a_later_request
+    a_replaced_credential_writes_nothing,
+    a_request_is_not_approved_for_an_archived_project,
+    an_old_code_does_not_find_a_later_request,
+    a_registered_agent_is_stored_and_revoked,
+    a_registered_agent_works_only_for_its_owner,
+    the_store_refuses_what_an_agent_may_not_have,
+    the_counts_of_a_day_are_stored,
+    a_replacement_by_the_owner_is_in_the_log
 );
 
 #[tokio::test]
@@ -277,6 +285,22 @@ async fn put<T: serde::Serialize + serde::de::DeserializeOwned + Send + Sync>(
         .expect("write");
 }
 
+#[tokio::test]
+#[ignore = "needs the Firestore emulator"]
+async fn a_revoked_machine_writes_nothing() {
+    let repo = repo().await;
+    seed(&repo).await;
+    let machine = connected(&repo, &[ATLAS]).await;
+    let mut stored = repo
+        .machine(&machine.0)
+        .await
+        .expect("read")
+        .expect("machine");
+    stored.revoked_at = Some(start());
+    put(&repo, super::COL_MACHINES, &machine.0, &stored).await;
+    scenarios::a_revoked_machine_writes_nothing(&repo, &machine).await;
+}
+
 #[test]
 fn only_the_id_of_a_machine_is_logged() {
     let name = "projects/p/databases/d/documents/c/abc";
@@ -325,4 +349,179 @@ async fn a_broken_document_is_passed_over() {
     assert_eq!(repo.active_agents_of("alex").await.expect("agents"), 0);
     let events = repo.machine_events(&id).await.expect("events");
     assert_eq!(events.len(), 1, "{events:?}");
+}
+
+#[tokio::test]
+#[ignore = "needs the Firestore emulator"]
+async fn registrations_at_once_keep_the_limit() {
+    let one = repo().await;
+    let two = FirestoreRepository::from_db(one.db().clone());
+    scenarios::registrations_at_once_keep_the_limit(Arc::new(one), Arc::new(two)).await;
+}
+
+/// A revoke writes the places of the machine that a registration has read.
+#[tokio::test]
+#[ignore = "needs the Firestore emulator"]
+async fn a_revoke_waits_for_a_registration_and_both_are_counted() {
+    let repo = repo().await;
+    seed(&repo).await;
+    let machine = connected(&repo, &[ATLAS]).await;
+    let first = register_on(&repo, &machine, &registration(ATLAS))
+        .await
+        .expect("register");
+    let second = {
+        let (repo, machine) = (repo.clone(), machine.clone());
+        async move { register_on(&repo, &machine, &registration(ATLAS)).await }
+    };
+    let revoke = {
+        let (repo, id) = (repo.clone(), first.agent.id.clone());
+        async move {
+            loop {
+                match repo.revoke_agent_as(&id, "alex", start()).await {
+                    Err(ember_domain::DomainError::Busy(_)) => tokio::task::yield_now().await,
+                    done => return done,
+                }
+            }
+        }
+    };
+    let (second, revoke) = while_held(&repo, second, revoke).await;
+    second.expect("register");
+    revoke.expect("revoke");
+    let stored = repo.machine(&machine.0).await.expect("read");
+    assert_eq!(stored.expect("machine").places_used, 1);
+}
+
+/// An archive waits for a registration that read the project as active.
+#[tokio::test]
+#[ignore = "needs the Firestore emulator"]
+async fn an_archive_waits_for_a_registration() {
+    let repo = repo().await;
+    seed(&repo).await;
+    let machine = connected(&repo, &[ATLAS]).await;
+    let made = {
+        let (repo, machine) = (repo.clone(), machine.clone());
+        async move { register_on(&repo, &machine, &registration(ATLAS)).await }
+    };
+    let archive = {
+        let repo = repo.clone();
+        async move {
+            loop {
+                match repo.archive_project(ATLAS, None, "alex", start()).await {
+                    Err(ember_domain::DomainError::Busy(_)) => tokio::task::yield_now().await,
+                    done => return done,
+                }
+            }
+        }
+    };
+    let (made, archive) = while_held(&repo, made, archive).await;
+    made.expect("register");
+    archive.expect("archive");
+    let refused = register_on(&repo, &machine, &registration(ATLAS)).await;
+    assert_eq!(code_of(refused), "PROJECT_ARCHIVED");
+}
+
+/// Section 5.2: the secrets of hand-made agents are never written for a
+/// registered one, whose keys an older server must not find.
+#[tokio::test]
+#[ignore = "needs the Firestore emulator"]
+async fn replacing_and_revoking_a_registered_agent_writes_no_secrets() {
+    let repo = repo().await;
+    seed(&repo).await;
+    let machine = connected(&repo, &[ATLAS]).await;
+    let made = register_on(&repo, &machine, &registration(ATLAS))
+        .await
+        .expect("register");
+    let secrets = async || {
+        repo.db()
+            .fluent()
+            .select()
+            .by_id_in("agent_secrets")
+            .one(&made.agent.id)
+            .await
+            .expect("read")
+            .is_some()
+    };
+    assert!(!secrets().await, "after registration");
+    let new = ember_domain::AgentSecret {
+        agent_id: made.agent.id.clone(),
+        key_hash: ember_domain::hash_api_key("by the owner"),
+        key_prefix: "emb_0123abcd".into(),
+        created_at: start(),
+        revoked_at: None,
+    };
+    repo.rotate_agent_key(&made.agent.id, new)
+        .await
+        .expect("replace");
+    assert!(!secrets().await, "after a replacement");
+    repo.revoke_agent_as(&made.agent.id, "bea", start())
+        .await
+        .expect("revoke");
+    assert!(!secrets().await, "after a revoke");
+}
+
+#[tokio::test]
+#[ignore = "needs the Firestore emulator"]
+async fn a_registration_reserves_its_slug() {
+    let repo = repo().await;
+    seed(&repo).await;
+    let machine = connected(&repo, &[ATLAS]).await;
+    let made = register_on(&repo, &machine, &registration(ATLAS))
+        .await
+        .expect("register");
+    let holder = repo
+        .db()
+        .fluent()
+        .select()
+        .by_id_in("agent_slugs")
+        .one(&made.agent.slug)
+        .await
+        .expect("read");
+    assert!(holder.is_some());
+}
+
+/// A hash that only `agent_secrets` has, as before E1.
+#[tokio::test]
+#[ignore = "needs the Firestore emulator"]
+async fn a_key_that_only_the_secrets_have_is_in_use() {
+    let repo = repo().await;
+    seed(&repo).await;
+    let machine = connected(&repo, &[ATLAS]).await;
+    let (_, hash) = hand_made(&repo, "reviewer").await;
+    repo.db()
+        .fluent()
+        .delete()
+        .from("agent_keys")
+        .document_id(&hash)
+        .execute()
+        .await
+        .expect("delete");
+    let mut theirs = registration(ATLAS);
+    theirs.key_hash = hash;
+    let refused = register_on(&repo, &machine, &theirs).await;
+    assert_eq!(code_of(refused), "KEY_IN_USE");
+}
+
+/// One stored task that cannot be read takes nothing from an agent.
+#[tokio::test]
+#[ignore = "needs the Firestore emulator"]
+async fn a_broken_task_does_not_hide_the_tasks_of_an_agent() {
+    let repo = repo().await;
+    for (id, agent) in [("broken-mine", "bot"), ("broken-theirs", "other")] {
+        put(
+            &repo,
+            "tasks",
+            id,
+            &serde_json::json!({"assigned_agent_id": agent, "title": 7}),
+        )
+        .await;
+    }
+    let good: ember_domain::Task = serde_json::from_value(serde_json::json!({
+        "id": "good", "project_id": ATLAS, "thread_id": "th", "title": "t",
+        "status": "queued", "max_steps": 5, "assigned_agent_id": "bot",
+        "created_by": "alex", "created_at": start(), "updated_at": start(),
+    }))
+    .expect("task");
+    put(&repo, "tasks", "good", &good).await;
+    let tasks = repo.tasks_of_agent("bot").await.expect("read");
+    assert_eq!(tasks, [good]);
 }

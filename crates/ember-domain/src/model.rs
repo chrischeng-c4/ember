@@ -15,10 +15,16 @@ pub enum AgentStatus {
 }
 
 /// Publicly visible agent metadata. Never includes `key_hash`.
+///
+/// `remote`: the derived code is a function that the two implementations below
+/// call, so that a read can look at more than one field.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(remote = "Self")]
 pub struct AgentProfile {
     pub id: String,
-    #[serde(default = "default_project_id", deserialize_with = "stored_project_id")]
+    /// Empty only for a registered agent whose record has none: such a missing
+    /// project never means General (projects.md, section 8.1).
+    #[serde(default, deserialize_with = "nullable_string")]
     pub project_id: String,
     pub name: String,
     pub slug: String,
@@ -47,6 +53,63 @@ pub struct AgentProfile {
     /// Counts the keys of the agent. Missing means the first one.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub key_version: Option<u64>,
+    /// What only registration and E4 set. An older document has none of it.
+    #[serde(flatten)]
+    pub registration: Registration,
+}
+
+/// The fields of an agent that came with registration (agent enrollment,
+/// section 14.1).
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Registration {
+    /// Missing means yes.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub accepts_tasks: Option<bool>,
+    /// It counts towards the places of its machine.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub holds_place: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub dormant_at: Option<DateTime<Utc>>,
+    /// Set when its owner made a key: the machine cannot replace it then.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub key_set_by: Option<KeySetBy>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub revoked_by: Option<RevokedBy>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum KeySetBy {
+    Owner,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum RevokedBy {
+    Agent,
+    Machine,
+    Person,
+    Unknown,
+}
+
+impl Serialize for AgentProfile {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        Self::serialize(self, serializer)
+    }
+}
+
+impl<'de> Deserialize<'de> for AgentProfile {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        let mut agent = Self::deserialize(deserializer)?;
+        if agent.project_id.is_empty() && agent.machine_id.is_none() {
+            agent.project_id = default_project_id();
+        }
+        Ok(agent)
+    }
+}
+
+fn nullable_string<'de, D: serde::Deserializer<'de>>(deserializer: D) -> Result<String, D::Error> {
+    Ok(Option::<String>::deserialize(deserializer)?.unwrap_or_default())
 }
 
 /// Private server-side credential record stored separately from `AgentProfile`.
@@ -287,6 +350,10 @@ pub struct Task {
     /// It was running when it was cancelled, so the work may have continued.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub cancelled_while_running: bool,
+    /// The person who last assigned, approved or retried it. A registered
+    /// agent works only on what its owner started (section 8.2).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub started_by_uid: Option<String>,
     pub created_by: String,
     pub created_at: DateTime<Utc>,
     pub updated_at: DateTime<Utc>,
@@ -564,6 +631,7 @@ mod tests {
             machine_id: None,
             created_by: None,
             key_version: None,
+            registration: Default::default(),
         };
 
         let json = serde_json::to_string(&profile).expect("serialize AgentProfile");

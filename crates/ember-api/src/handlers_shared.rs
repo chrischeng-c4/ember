@@ -11,7 +11,7 @@ use axum::response::{IntoResponse, Response};
 use chrono::Utc;
 use ember_domain::{
     ArtifactMeta, DomainError, MemoryActor, MemoryEntry, MemoryQuery, MemoryScope,
-    PutMemoryRequest, can_be_document_id, same_project,
+    PutMemoryRequest, can_be_document_id, is_registered_agent, same_project,
 };
 use serde::Deserialize;
 use uuid::Uuid;
@@ -106,6 +106,10 @@ async fn memory_project(
 fn memory_actor(caller: &Caller) -> MemoryActor {
     match caller {
         Caller::Human(_) => MemoryActor::Human,
+        Caller::Agent(agent) if is_registered_agent(agent) => MemoryActor::RegisteredAgent {
+            id: agent.id.clone(),
+            project_id: agent.project_id.clone(),
+        },
         Caller::Agent(agent) => MemoryActor::Agent {
             id: agent.id.clone(),
             project_id: agent.project_id.clone(),
@@ -344,8 +348,13 @@ pub async fn download_artifact(
 ) -> Result<Response, ApiError> {
     // The metadata first: the content of a foreign file is never read.
     if let Caller::Agent(agent) = &caller {
-        let meta = state.artifacts.meta(&artifact_id).await?;
-        if !same_project(&meta.project_id, &agent.project_id) {
+        // Says "not found" for a missing file as before.
+        state.artifacts.meta(&artifact_id).await?;
+        if state
+            .file_for_agent(&artifact_id, agent, &Default::default())
+            .await?
+            .is_none()
+        {
             return Err(DomainError::NotFound(format!("artifact {artifact_id}")).into());
         }
     }

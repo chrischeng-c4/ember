@@ -60,6 +60,7 @@ fn hub() -> (Router, Arc<InMemoryRepository>) {
         projects_enabled: false,
         enrollment: Default::default(),
         client_ip_from_right: None,
+        hand_made_agents: None,
     };
     let client_config: ClientConfig = config.client_config();
     let repo = Arc::new(InMemoryRepository::new());
