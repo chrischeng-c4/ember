@@ -1144,3 +1144,86 @@ fn only_a_new_project_takes_the_whole_screen_of_a_phone() {
     open_rename(state, ATLAS, "project-rename-p-atlas");
     assert!(dialog(state).contains("data-kind=\"rename\""));
 }
+
+// --- review of the first version ---
+
+#[test]
+fn the_progress_bar_of_an_archive_has_a_name() {
+    let (state, request) = archiving();
+    apply_archived(
+        state,
+        request.ticket,
+        reply(archived(billing(), true), 50, 70),
+    );
+    let shown = dialog(state);
+    assert!(shown.contains("<progress"), "{shown}");
+    assert!(shown.contains("aria-label=\"Tasks cancelled\""), "{shown}");
+}
+
+fn unarchive_while_focus_is_on(id: Option<&str>) -> bool {
+    let state = creating();
+    load(state, vec![general(), atlas(), old()], true);
+    let session = begin_unarchive(state, "p-old").expect("sent");
+    if let Some(id) = id {
+        crate::bridge::focus(id);
+    }
+    // Forget what was asked before, so a repeat of the same request counts.
+    crate::bridge::focus_or("none", "none");
+    let before = test_dom::focus_asked();
+    let mut back = old();
+    back.status = ProjectStatus::Active;
+    apply_unarchived(state, "p-old", session, Ok(back));
+    test_dom::focus_asked() != before
+}
+
+#[test]
+fn unarchive_does_not_take_the_focus_from_another_field() {
+    assert!(!unarchive_while_focus_is_on(Some("ember-thread-title")));
+}
+
+#[test]
+fn unarchive_moves_the_focus_from_the_button_that_goes_away() {
+    for on in [
+        None,
+        Some("project-unarchive-p-old"),
+        Some("ember-archive-unarchive"),
+    ] {
+        assert!(unarchive_while_focus_is_on(on), "{on:?}");
+    }
+}
+
+#[test]
+fn a_new_project_that_arrived_early_is_not_called_a_second_one() {
+    let state = creating();
+    open_new(state, "ember-new-project");
+    set_name(state, "Nova");
+    let mut own = atlas();
+    own.id = read(&state.dialog).expect("open").new_id;
+    own.name = "Nova".into();
+    own.slug = "nova".into();
+    load(state, vec![atlas(), billing(), general(), own], true);
+    let shown = dialog(state);
+    assert!(!shown.contains("already a project"), "{shown}");
+}
+
+#[test]
+fn the_buttons_of_a_row_name_their_project() {
+    let state = creating();
+    load(
+        state,
+        vec![general(), atlas(), old(), archived(billing(), true)],
+        true,
+    );
+    let shown = manage(state);
+    for name in [
+        "Rename Atlas website",
+        "Archive Atlas website",
+        "Unarchive Old campaign",
+        "Continue archiving Billing service",
+    ] {
+        assert!(
+            shown.contains(&format!("aria-label=\"{name}\"")),
+            "{name}: {shown}"
+        );
+    }
+}
