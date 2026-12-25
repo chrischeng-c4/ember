@@ -453,7 +453,8 @@
   flex-direction: row;
   align-items: center;
   gap: 8px;
-  border: 0;
+  padding-right: 8px;
+  border: 1px solid var(--md-sys-color-outline);
   color: var(--md-sys-color-on-surface);
   font-family: inherit;
   text-align: left;
@@ -562,6 +563,17 @@
   font-size: 12px;
 }
 
+.ember-manage-slug {
+  font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+}
+
+.ember-manage-unfinished > svg {
+  width: 14px;
+  height: 14px;
+  margin-right: 4px;
+  vertical-align: -3px;
+}
+
 .ember-manage-actions {
   display: flex;
   flex-wrap: wrap;
@@ -578,9 +590,27 @@
 }
 
 .ember-manage-empty > svg {
-  width: 40px;
-  height: 40px;
+  box-sizing: border-box;
+  width: 56px;
+  height: 56px;
+  padding: 16px;
+  border-radius: 999px;
+  background: var(--md-sys-color-surface-container-highest);
   color: var(--md-sys-color-on-surface-variant);
+}
+
+.ember-manage-empty > p {
+  max-width: 300px;
+  color: var(--md-sys-color-on-surface-variant);
+  font-size: 14px;
+  line-height: 20px;
+}
+
+.ember-manage-empty > p strong {
+  color: var(--md-sys-color-on-surface);
+  font-size: 16px;
+  font-weight: 500;
+  line-height: 24px;
 }
 
 .ember-manage-empty .ember-manage-new {
@@ -801,11 +831,12 @@
   font-size: 18px;
 }
 
-.ember-manage-actions .ember-card-button {
+.ember-manage-actions [id^="project-rename-"] {
   border-color: transparent;
 }
 
 .ember-manage-actions [id^="project-archive-"] {
+  border-color: var(--md-sys-color-error);
   color: var(--md-sys-color-error);
 }
 
@@ -840,9 +871,9 @@
     font-size: 16px;
   }
 
-  .ember-manage-body > div > .ember-manage-new,
-  .ember-manage-body > div > .ember-manage-new .sm-button-host,
-  .ember-manage-body > div > .ember-manage-new .sm-button {
+  .ember-manage-body > div:not(.ember-manage-empty) > .ember-manage-new,
+  .ember-manage-body > div:not(.ember-manage-empty) > .ember-manage-new .sm-button-host,
+  .ember-manage-body > div:not(.ember-manage-empty) > .ember-manage-new .sm-button {
     justify-content: center;
     width: 100%;
   }
@@ -873,8 +904,28 @@
 }
 
 @media (max-width: 860px) {
-  .ember-manage-body > div > .ember-manage-new surface-button {
+  .ember-manage-body > div:not(.ember-manage-empty) > .ember-manage-new surface-button {
     display: block;
     width: 100%;
+  }
+}
+
+/* The full screen form of a phone: lines below the title and above the button. */
+@media (max-width: 860px) {
+  #ember-project-dialog[data-kind="new"] .sm-dialog__header {
+    border-bottom: 1px solid var(--md-sys-color-outline-variant);
+  }
+
+  #ember-project-dialog[data-kind="new"] .sm-dialog__actions {
+    border-top: 1px solid var(--md-sys-color-outline-variant);
+  }
+
+  #ember-project-dialog[data-kind="new"] .ember-project-accept::before {
+    content: "";
+    width: 14px;
+    height: 14px;
+    background:
+      linear-gradient(currentColor 0 0) center / 14px 2px no-repeat,
+      linear-gradient(currentColor 0 0) center / 2px 14px no-repeat;
   }
 }

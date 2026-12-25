@@ -743,7 +743,7 @@ fn build(
         .body(body)
         .data("data-kind", class);
     if class == "archive" {
-        options = options.icon(MaterialSymbol::Warning);
+        options = options.icon(MaterialSymbol::Archive);
     }
     for button in actions {
         options = options.action(button);

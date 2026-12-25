@@ -343,7 +343,7 @@ fn archived_row(state: WorkspaceState, project: Project) -> View {
             },
         );
         (
-            view! { <span class="ember-project-tag ember-manage-unfinished">"Archive not finished"</span> },
+            view! { <span class="ember-project-tag ember-manage-unfinished">{outline(icons::WARNING)}"Archive not finished"</span> },
             note,
             resume,
         )
