@@ -56,6 +56,7 @@ The switcher is a button that opens a popover: Enter or Space opens it, Escape c
 | "Accepts tasks", "Not accepting tasks" | Left out | Agent enrollment. |
 | "No project" tag | Not reachable | Content without a project counts as General until P6. |
 | "No projects yet" in the switcher | Not shown | The switcher is hidden with fewer than two active projects. The first project is made from the account menu. |
+| Archive dialogs: an icon of a box with a line | The Material "archive" symbol, a box with an arrow | The dialog component takes a Material symbol. |
 | Rows of Manage projects: an archived one has no Rename | As designed | The API allows it; the design does not offer it. |
 | "Unarchive refused" with a button "Continue archiving" in the message | A banner without a button | The list is read again, and the row then has the button. |
 | Notices and "Changed by somebody else" | The banners that the other screens use | One kind of banner in the app. |

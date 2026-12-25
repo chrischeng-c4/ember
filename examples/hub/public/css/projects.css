@@ -913,10 +913,14 @@
 /* The full screen form of a phone: lines below the title and above the button. */
 @media (max-width: 860px) {
   #ember-project-dialog[data-kind="new"] .sm-dialog__header {
+    margin-inline: -24px;
+    padding-inline: 24px;
     border-bottom: 1px solid var(--md-sys-color-outline-variant);
   }
 
   #ember-project-dialog[data-kind="new"] .sm-dialog__actions {
+    margin-inline: -24px;
+    padding-inline: 24px;
     border-top: 1px solid var(--md-sys-color-outline-variant);
   }
 
@@ -928,4 +932,19 @@
       linear-gradient(currentColor 0 0) center / 14px 2px no-repeat,
       linear-gradient(currentColor 0 0) center / 2px 14px no-repeat;
   }
+}
+
+/* The dialog is in the top layer. Its slot must not take a row of the workspace grid. */
+.ember-project-dialog-slot {
+  position: absolute;
+}
+
+/* The design gives Continue archiving no icon, and a filled disabled Unarchive. */
+.ember-manage-actions [id^="project-continue-"] > svg {
+  display: none;
+}
+
+.ember-manage-actions [id^="project-unarchive-"]:disabled {
+  border-color: transparent;
+  background: var(--md-sys-color-surface-container-highest);
 }
