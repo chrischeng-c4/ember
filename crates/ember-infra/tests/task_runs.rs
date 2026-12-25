@@ -273,9 +273,14 @@ async fn poll_keys_leave_out_registered_and_revoked_agents(repo: &dyn Repository
         .await
         .expect("claim");
     assert_eq!(keys("open").await, ["a"]);
+    // A revoked agent gets no approval (agent enrollment, section 8.3). The
+    // rejection is a write of its task.
     repo.decide_task_approval("for-b", "uid", decide(true), now)
         .await
-        .expect("approve");
+        .expect_err("approve");
+    repo.decide_task_approval("for-b", "uid", decide(false), now)
+        .await
+        .expect("reject");
     assert!(keys("for-b").await.is_empty());
     create(repo, "later", None).await;
     assert_eq!(keys("later").await, ["a"]);

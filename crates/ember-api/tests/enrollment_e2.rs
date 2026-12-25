@@ -170,6 +170,7 @@ impl World {
             projects_enabled: true,
             enrollment: setup.enrollment,
             client_ip_from_right: Some(setup.ip),
+            hand_made_agents: None,
         };
         let client_config = config.client_config();
         let infra = EmberInfra {
@@ -650,6 +651,8 @@ async fn a_repeated_request_gets_the_same_code_and_is_not_counted() {
     world.clock.pass(Duration::seconds(30));
     for turn in 0..8 {
         let hub = if turn % 2 == 0 { &one } else { &two };
+        // An instance answers a repeat once in 5 seconds.
+        world.clock.pass(Duration::seconds(5));
         let again = hub.request_from(&machine, None, from).await.ok(200);
         assert_eq!(again, first);
     }

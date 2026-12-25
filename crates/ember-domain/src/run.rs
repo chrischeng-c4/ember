@@ -5,7 +5,8 @@ use chrono::{DateTime, SubsecRound, Utc};
 use serde::{Deserialize, Serialize};
 
 use crate::model::{AgentProfile, AgentStatus, Task, TaskStatus};
-use crate::project::same_project;
+use crate::project::in_project;
+use crate::work::owner_started;
 
 /// The index of one task for the poll. The task stays the source of truth.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -42,9 +43,13 @@ pub struct AgentPresence {
 pub fn may_take(task: &Task, agent: &AgentProfile) -> bool {
     !task.status.is_terminal()
         && agent.status == AgentStatus::Active
-        && same_project(&task.project_id, &agent.project_id)
+        && in_project(&agent.id, &agent.project_id, &task.project_id)
         && match task.assigned_agent_id.as_deref() {
-            Some(assigned) => assigned == agent.id,
+            Some(assigned) => {
+                assigned == agent.id
+                    && (agent.machine_id.is_none()
+                        || owner_started(agent, Some(assigned), task.started_by_uid.as_deref()))
+            }
             None => agent.machine_id.is_none(),
         }
 }

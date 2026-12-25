@@ -38,6 +38,28 @@ impl FromStr for Enrollment {
     }
 }
 
+/// The setting `EMBER_HAND_MADE_AGENTS` (section 8.3).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum HandMadeAgents {
+    #[default]
+    On,
+    Off,
+}
+
+impl FromStr for HandMadeAgents {
+    type Err = DomainError;
+
+    fn from_str(value: &str) -> Result<Self, Self::Err> {
+        match value {
+            "on" => Ok(Self::On),
+            "off" => Ok(Self::Off),
+            _ => Err(DomainError::InvalidInput(
+                "EMBER_HAND_MADE_AGENTS must be `on` or `off`".into(),
+            )),
+        }
+    }
+}
+
 /// The setting `EMBER_CLIENT_IP_FROM_RIGHT`: which entry of `X-Forwarded-For`
 /// is the caller.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

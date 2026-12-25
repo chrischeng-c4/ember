@@ -5,6 +5,7 @@ use serde::{Deserialize, Deserializer, Serialize};
 use std::collections::HashSet;
 use unicode_normalization::UnicodeNormalization;
 
+use crate::agent_key::is_registered_id;
 use crate::error::DomainError;
 use crate::model::{AgentProfile, Task, TaskStatus};
 use crate::rules::{parse_mentions, slugify_agent_name};
@@ -48,6 +49,16 @@ pub fn same_project(one: &str, other: &str) -> bool {
     until_p6(one) == until_p6(other)
 }
 
+/// Whether content of the project `content` is in the project of an agent. For
+/// a registered agent a missing project is equal to nothing, also before P6.
+pub fn in_project(agent_id: &str, agent_project: &str, content: &str) -> bool {
+    if is_registered_id(agent_id) {
+        !agent_project.is_empty() && agent_project == content
+    } else {
+        same_project(agent_project, content)
+    }
+}
+
 /// An agent as the access rules see it: who it is and its one project.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct AgentScope<'a> {
@@ -67,7 +78,7 @@ impl<'a> From<&'a AgentProfile> for AgentScope<'a> {
 impl AgentScope<'_> {
     /// Refuses a task of another project exactly like one that does not exist.
     pub fn ensure_task(&self, task: &Task) -> Result<(), DomainError> {
-        if same_project(&task.project_id, self.project_id) {
+        if in_project(self.id, self.project_id, &task.project_id) {
             Ok(())
         } else {
             Err(DomainError::NotFound(format!("task {}", task.id)))
@@ -91,7 +102,7 @@ pub fn ensure_assignable(
     agent: Option<&AgentProfile>,
     project_id: &str,
 ) -> Result<(), DomainError> {
-    if agent.is_some_and(|agent| same_project(&agent.project_id, project_id)) {
+    if agent.is_some_and(|agent| in_project(&agent.id, &agent.project_id, project_id)) {
         Ok(())
     } else {
         Err(DomainError::AgentNotInProject(

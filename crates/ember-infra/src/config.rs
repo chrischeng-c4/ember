@@ -1,4 +1,4 @@
-use ember_domain::{ClientIpFromRight, Enrollment};
+use ember_domain::{ClientIpFromRight, Enrollment, HandMadeAgents};
 use std::path::PathBuf;
 use std::sync::Arc;
 
@@ -23,6 +23,7 @@ const DEFAULT_PORT: u16 = 8080;
 #[derive(Debug, Default, Deserialize)]
 struct FileConfigOverlay {
     enrollment: Option<String>,
+    hand_made_agents: Option<String>,
     /// A number or `"off"`.
     #[serde(default)]
     client_ip_from_right: Option<serde_json::Value>,
@@ -87,6 +88,9 @@ pub struct EmberRuntimeConfig {
     /// Where the address of a caller is in `X-Forwarded-For`
     /// (`EMBER_CLIENT_IP_FROM_RIGHT`). Needed with enrollment `on`.
     pub client_ip_from_right: Option<ClientIpFromRight>,
+    /// Whether agents without a machine work (`EMBER_HAND_MADE_AGENTS`).
+    /// `None`: not set, which means `on`.
+    pub hand_made_agents: Option<HandMadeAgents>,
 }
 
 /// Assembled infrastructure dependencies ready to inject into the HTTP API layer.
@@ -156,6 +160,21 @@ fn check_client_ip(
         ));
     }
     Ok(())
+}
+
+/// Somebody has to be able to connect an agent, and from `paused` on somebody
+/// has to have decided about hand-made ones (section 14.4).
+fn check_hand_made(flag: Enrollment, setting: Option<HandMadeAgents>) -> Result<(), DomainError> {
+    let why = match (flag, setting) {
+        (Enrollment::Off, Some(HandMadeAgents::Off)) => {
+            "EMBER_HAND_MADE_AGENTS is `off` and enrollment is off: no agent could be connected"
+        }
+        (Enrollment::Paused | Enrollment::On, None) => {
+            "EMBER_ENROLLMENT is `on` or `paused`: set EMBER_HAND_MADE_AGENTS to `on` or `off`"
+        }
+        _ => return Ok(()),
+    };
+    Err(DomainError::InvalidInput(why.into()))
 }
 
 /// With enrollment `on`, the server does not start while an existing agent may
@@ -271,6 +290,11 @@ impl EmberRuntimeConfig {
             .transpose()?
             .unwrap_or_default();
 
+        let hand_made_agents = env_non_empty("EMBER_HAND_MADE_AGENTS")
+            .or(overlay.hand_made_agents)
+            .map(|setting| setting.parse::<HandMadeAgents>())
+            .transpose()?;
+
         let client_ip_from_right = env_non_empty("EMBER_CLIENT_IP_FROM_RIGHT")
             .or_else(|| {
                 overlay.client_ip_from_right.map(|value| match value {
@@ -318,6 +342,7 @@ impl EmberRuntimeConfig {
             projects_enabled,
             enrollment,
             client_ip_from_right,
+            hand_made_agents,
         })
     }
 
@@ -397,6 +422,7 @@ impl EmberRuntimeConfig {
             )
         };
 
+        check_hand_made(self.enrollment, self.hand_made_agents)?;
         check_client_ip(self.enrollment, self.client_ip_from_right)?;
         check_agent_keys(self.enrollment, repo.as_ref()).await?;
 
@@ -475,6 +501,7 @@ mod tests {
             projects_enabled: false,
             enrollment: Enrollment::Off,
             client_ip_from_right: None,
+            hand_made_agents: None,
         };
 
         let client = cfg.client_config();
@@ -515,6 +542,7 @@ mod tests {
             projects_enabled: false,
             enrollment: Enrollment::Off,
             client_ip_from_right: None,
+            hand_made_agents: None,
         };
 
         let infra = cfg.build_infra().await.expect("build infra");
@@ -547,6 +575,7 @@ mod tests {
             projects_enabled: false,
             enrollment: Enrollment::Off,
             client_ip_from_right: None,
+            hand_made_agents: None,
         }
     }
 
@@ -859,6 +888,7 @@ mod enrollment_tests {
             let config = EmberRuntimeConfig {
                 enrollment: flag,
                 client_ip_from_right: setting,
+                hand_made_agents: Some(HandMadeAgents::On),
                 ..EmberRuntimeConfig::from_vars(|_| None).unwrap()
             };
             let built = config.build_infra().await;
@@ -866,6 +896,70 @@ mod enrollment_tests {
             if let Err(error) = built {
                 let error = error.to_string();
                 assert!(error.contains("EMBER_CLIENT_IP_FROM_RIGHT"), "{error}");
+            }
+        }
+    }
+
+    #[test]
+    fn hand_made_agents_is_on_or_off() {
+        let read = |value: &str| {
+            EmberRuntimeConfig::from_vars(|key| {
+                (key == "EMBER_HAND_MADE_AGENTS").then(|| value.to_owned())
+            })
+            .map(|config| config.hand_made_agents)
+        };
+        assert_eq!(read("on").unwrap(), Some(HandMadeAgents::On));
+        assert_eq!(read("off").unwrap(), Some(HandMadeAgents::Off));
+        assert_eq!(read("").unwrap(), None);
+        for value in ["OFF", "false", "0"] {
+            let error = read(value).unwrap_err().to_string();
+            assert!(error.contains("EMBER_HAND_MADE_AGENTS"), "{error}");
+        }
+        let path = std::env::temp_dir().join(format!("ember-hand-{}.json", std::process::id()));
+        std::fs::write(&path, r#"{"hand_made_agents":"off"}"#).unwrap();
+        let config = EmberRuntimeConfig::from_vars(|key| {
+            (key == "EMBER_CONFIG_PATH").then(|| path.display().to_string())
+        })
+        .unwrap();
+        assert_eq!(config.hand_made_agents, Some(HandMadeAgents::Off));
+        std::fs::remove_file(&path).unwrap();
+    }
+
+    /// The start table of agent enrollment section 14.4.
+    #[tokio::test]
+    async fn the_server_starts_only_with_a_way_to_connect_an_agent() {
+        use Enrollment::{Off as Disabled, On as Enabled, Paused};
+        use HandMadeAgents::{Off, On};
+        let position = Some(ClientIpFromRight::Off);
+        for (flag, hand_made, position, starts) in [
+            (Disabled, None, None, true),
+            (Disabled, Some(On), None, true),
+            (Disabled, Some(Off), None, false),
+            (Disabled, Some(Off), position, false),
+            (Paused, None, None, false),
+            (Paused, Some(On), None, true),
+            (Paused, Some(Off), None, true),
+            (Enabled, None, position, false),
+            (Enabled, Some(On), None, false),
+            (Enabled, Some(Off), None, false),
+            (Enabled, Some(On), position, true),
+            (Enabled, Some(Off), position, true),
+        ] {
+            let config = EmberRuntimeConfig {
+                enrollment: flag,
+                client_ip_from_right: position,
+                hand_made_agents: hand_made,
+                ..EmberRuntimeConfig::from_vars(|_| None).unwrap()
+            };
+            let built = config.build_infra().await;
+            assert_eq!(built.is_ok(), starts, "{flag:?} {hand_made:?} {position:?}");
+            if let Err(error) = built {
+                let error = error.to_string();
+                assert!(
+                    error.contains("EMBER_HAND_MADE_AGENTS")
+                        || error.contains("EMBER_CLIENT_IP_FROM_RIGHT"),
+                    "{error}"
+                );
             }
         }
     }

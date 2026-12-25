@@ -95,6 +95,7 @@ fn sample_agent() -> AgentProfile {
         machine_id: None,
         created_by: None,
         key_version: None,
+        registration: Default::default(),
     }
 }
 
@@ -121,6 +122,7 @@ fn sample_task(id: &str, status: TaskStatus) -> Task {
         error_msg: None,
         cancel_reason: None,
         cancelled_while_running: false,
+        started_by_uid: None,
         created_by: "user-1".into(),
         created_at: now,
         updated_at: now,

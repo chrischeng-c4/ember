@@ -94,6 +94,7 @@ pub fn router(state: Arc<AppState>, app_check: Option<AppCheck>) -> Router {
         .route("/machine-requests", post(enrollment::create_request))
         .route("/machine-requests/status", post(enrollment::request_status))
         .route("/machine", get(enrollment::get_own_machine))
+        .route("/machine/agents", post(enrollment::register_agent))
         .layer(DefaultBodyLimit::max(MAX_MACHINE_BODY_BYTES))
         .with_state(Arc::clone(&state));
 

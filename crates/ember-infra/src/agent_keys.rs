@@ -1,9 +1,10 @@
 //! What both repositories write and refuse for `agent_keys`
 //! (`docs/design/agent-enrollment.md`, section 5.2). They only read and write.
 
+use ember_domain::enrollment::{AuditAction, AuditEvent, Machine};
 use ember_domain::{
-    AgentKey, AgentProfile, AgentSecret, AgentStatus, DomainError, KeyCheck, KeyState,
-    check_agent_key, is_registered_agent, verify_hash_ct,
+    AgentKey, AgentProfile, AgentSecret, AgentStatus, DomainError, KeyCheck, KeySetBy, KeyState,
+    RevokedBy, check_agent_key, is_registered_agent, verify_hash_ct,
 };
 
 use crate::repo::KeyAdoption;
@@ -140,12 +141,36 @@ pub(crate) fn is_repeat(
         && check_agent_key(key_hash, key, Some(agent), secret) == KeyCheck::Accepted
 }
 
+/// What a revoke by a person does to the record of a registered agent and its
+/// machine: the place is free again, once. Gives the event if it was active.
+pub(crate) fn release_revoked(
+    agent: &mut AgentProfile,
+    machine: Option<&mut Machine>,
+    uid: &str,
+    now: chrono::DateTime<chrono::Utc>,
+) -> Option<AuditEvent> {
+    let machine = machine?;
+    if agent.status == AgentStatus::Revoked {
+        return None;
+    }
+    if std::mem::take(&mut agent.registration.holds_place) {
+        machine.places_used = machine.places_used.saturating_sub(1);
+    }
+    agent.registration.dormant_at = None;
+    agent.registration.revoked_by = Some(RevokedBy::Person);
+    let mut event = AuditEvent::new(AuditAction::AgentRevoked, uid, &machine.id, now);
+    event.agent_id = Some(agent.id.clone());
+    event.project_id = Some(agent.project_id.clone());
+    Some(event)
+}
+
 /// Changes `agent` for a replacement with `secret`, or refuses it.
 pub(crate) fn replace_key(
     agent: &mut AgentProfile,
     old: Option<&AgentSecret>,
     secret: &AgentSecret,
-) -> Result<(), DomainError> {
+    uid: &str,
+) -> Result<Option<AuditEvent>, DomainError> {
     let secret_revoked =
         !is_registered_agent(agent) && old.is_some_and(|old| old.revoked_at.is_some());
     if agent.status == AgentStatus::Revoked || secret_revoked {
@@ -154,8 +179,18 @@ pub(crate) fn replace_key(
             agent.id
         )));
     }
+    // Only a person comes here for a registered agent, its owner.
+    if is_registered_agent(agent) {
+        agent.registration.key_set_by = Some(KeySetBy::Owner);
+    }
     agent.key_version = Some(key_version(agent) + 1);
     agent.key_prefix.clone_from(&secret.key_prefix);
     agent.updated_at = secret.created_at;
-    Ok(())
+    Ok(agent.machine_id.as_ref().map(|machine| {
+        let action = AuditAction::AgentKeyReplaced;
+        let mut event = AuditEvent::new(action, uid, machine, secret.created_at);
+        event.agent_id = Some(agent.id.clone());
+        event.project_id = Some(agent.project_id.clone());
+        event
+    }))
 }

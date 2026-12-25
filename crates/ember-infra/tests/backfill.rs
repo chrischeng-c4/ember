@@ -132,6 +132,7 @@ fn task(id: &str, project_id: &str) -> Task {
         error_msg: None,
         cancel_reason: None,
         cancelled_while_running: false,
+        started_by_uid: None,
         created_by: "uid".into(),
         created_at: at(),
         updated_at: at(),
@@ -156,6 +157,7 @@ fn agent(id: &str, slug: &str, project_id: &str) -> (AgentProfile, AgentSecret) 
         machine_id: None,
         created_by: None,
         key_version: None,
+        registration: Default::default(),
     };
     let secret = AgentSecret {
         agent_id: id.into(),

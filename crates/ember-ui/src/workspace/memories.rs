@@ -828,6 +828,7 @@ mod tests {
             machine_id: None,
             created_by: None,
             key_version: None,
+            registration: Default::default(),
         }]);
         state.agents_loaded.1.set(true);
         let out = draw();

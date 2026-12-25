@@ -10,10 +10,11 @@ use axum::http::header::{AUTHORIZATION, CONTENT_TYPE};
 use axum::http::{Method, Request, StatusCode};
 use chrono::{DateTime, Duration, Utc};
 use ember_api::{AppState, router};
+use ember_domain::enrollment::{Allowlist, NewMachineRequest, Verdict};
 use ember_domain::{AgentPresence, AgentProfile, PollState};
 use ember_infra::{
-    AgentAuth, EmberInfra, EmberRuntimeConfig, HumanAuth, InMemoryRepository, LocalArtifactStore,
-    ProjectAdmin, ProjectStore, RecordingNotifier, Repository,
+    AgentAuth, EmberInfra, EmberRuntimeConfig, EnrollmentStore, HumanAuth, InMemoryRepository,
+    LocalArtifactStore, ProjectAdmin, ProjectStore, RecordingNotifier, Repository,
 };
 use serde_json::{Value, json};
 use tower::ServiceExt;
@@ -89,6 +90,7 @@ fn hub() -> Hub {
         projects_enabled: false,
         enrollment: Default::default(),
         client_ip_from_right: None,
+        hand_made_agents: None,
     };
     let client_config = config.client_config();
     let infra = EmberInfra {
@@ -302,6 +304,41 @@ async fn a_mention_comes_once_and_only_then_is_the_agent_written() {
 
 impl Hub {
     /// An agent record as stored, with `extra` fields. Gives its key.
+    /// An approved machine with this id.
+    async fn machine_record(&self, id: &str) {
+        let now = Utc::now();
+        self.repo
+            .ensure_default_project(now)
+            .await
+            .expect("general");
+        let new = NewMachineRequest {
+            machine_id: id.into(),
+            machine_name: "Mini".into(),
+            credential_hash: ember_domain::hash_api_key(id),
+            old_hash: None,
+        };
+        let everybody = Allowlist {
+            uids: Vec::new(),
+            everybody: true,
+        };
+        let (request, _) = self
+            .repo
+            .create_machine_request(&new, None, &everybody, now)
+            .await
+            .expect("request");
+        let verdict = Verdict {
+            approve: true,
+            uid: "alex".into(),
+            name: "Alex".into(),
+            project_ids: vec!["default".into()],
+            ..Verdict::default()
+        };
+        self.repo
+            .decide_machine_request(&request.user_code, &verdict, &move || now)
+            .await
+            .expect("approve");
+    }
+
     async fn stored(&self, name: &str, extra: Value) -> String {
         let (key, prefix, hash) = ember_domain::generate_api_key();
         let mut doc = json!({
@@ -385,7 +422,14 @@ async fn the_later_of_both_times_starts_the_cursor() {
 #[tokio::test]
 async fn a_registered_agent_gets_no_mentions() {
     let hub = hub();
-    let machine = hub.stored("machine", json!({"machine_id": "m1"})).await;
+    // A registered agent without the record of its machine is refused.
+    hub.machine_record("m1").await;
+    let machine = hub
+        .stored(
+            "machine",
+            json!({"machine_id": "m1", "project_id": "default"}),
+        )
+        .await;
     let person = hub.stored("person", json!({})).await;
     let before = hub.record("machine").await;
     hub.say("@machine @person for you").await;

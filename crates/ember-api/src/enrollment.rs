@@ -4,7 +4,7 @@
 //! Two endpoints need no sign-in, so nothing here echoes a body or puts a code,
 //! a credential or a hash into an error or a log.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::net::{IpAddr, SocketAddr};
 use std::sync::{Arc, Mutex, PoisonError};
 
@@ -16,13 +16,13 @@ use axum::http::{HeaderMap, StatusCode};
 use chrono::{DateTime, Duration, Utc};
 use ember_domain::enrollment::{
     Access, Allowlist, AuditEvent, LIMIT_WINDOW_SECS, Limit, Machine, MachineRequest,
-    NewMachineRequest, POLL_INTERVAL_SECS, REQUESTS_PER_SOURCE, RequestState,
+    NewMachineRequest, POLL_INTERVAL_SECS, RENEWALS_PER_MACHINE, REQUESTS_PER_SOURCE, RequestState,
     STATUS_PER_SOURCE_MINUTE, Verdict, check_credential, limit_window, machine_projects,
 };
 use ember_domain::{
-    ClientIpFromRight, DEFAULT_PROJECT_ID, DomainError, Enrollment, EnrollmentError,
-    ProjectSummary, can_be_document_id, clean_name, hash_api_key, machine_credential_id,
-    normalize_user_code, show_user_code,
+    AgentProfile, ClientIpFromRight, DEFAULT_PROJECT_ID, DomainError, Enrollment, EnrollmentError,
+    HandMadeAgents, ProjectSummary, RegisterRequest, can_be_document_id, clean_name, hash_api_key,
+    machine_credential_id, normalize_user_code, show_user_code,
 };
 use ember_infra::PushEvent;
 use serde::de::DeserializeOwned;
@@ -41,13 +41,19 @@ const REMEMBERED: usize = 10_000;
 /// the one that runs.
 const QUEUE_LENGTH: u32 = 32;
 
+/// The most registrations of one machine that an instance holds, with the one
+/// that runs. A machine can have 100 places, so with more than 64 registrations
+/// of one at once the rest get `429` first and are sent again.
+const REGISTRATION_QUEUE: u32 = 64;
+
 /// What this instance remembers of the public endpoints. It saves reads; the
 /// limits themselves are counted in the store, but for those of the status and
 /// of refused credentials.
 ///
 /// It also makes the requests for a connection of this instance take turns, so
 /// that their transactions do not abort each other until they give up: one new
-/// request and one renewal run at a time.
+/// request and one renewal run at a time. Only a renewal with a good credential
+/// waits for one.
 #[derive(Default)]
 pub(crate) struct Memory {
     remembered: Mutex<Remembered>,
@@ -72,22 +78,99 @@ struct Remembered {
     /// New requests and renewals that run or wait.
     queued_new: u32,
     queued_renewals: u32,
-    /// New requests of a source that run or wait. It has no more entries than
-    /// the queue has places.
+    /// Requests that run or wait, by who asks: the source of a new request, the
+    /// machine of a renewal. It has no more entries than the queues have places.
     in_flight: HashMap<String, u32>,
-    /// Requests that this instance has stored for a source in the present
-    /// window.
+    /// Requests that this instance has stored in the present window, by who
+    /// asked.
     stored: Table<u32>,
+    /// Credential hashes of stored requests that were sent again less than 5
+    /// seconds ago.
+    repeated: Table<()>,
+    /// Credential hashes of the requests that run or wait. It has no more
+    /// entries than the queues have places.
+    waiting: HashSet<String>,
+    /// By machine id: the turn of its registrations, and how many run or wait.
+    registrations: HashMap<String, (Arc<tokio::sync::Mutex<()>>, u32)>,
+}
+
+/// A place among the registrations of one machine.
+struct Registering<'a> {
+    memory: &'a Memory,
+    machine_id: String,
+    turn: Arc<tokio::sync::Mutex<()>>,
+}
+
+impl Drop for Registering<'_> {
+    fn drop(&mut self) {
+        let mut memory = self.memory.lock();
+        if let Some((_, count)) = memory.registrations.get_mut(&self.machine_id) {
+            *count -= 1;
+            if *count == 0 {
+                memory.registrations.remove(&self.machine_id);
+            }
+        }
+    }
+}
+
+/// A read that counts for its source until it turns out not to be refused.
+/// Dropping it gives the count back.
+struct Counted<'a> {
+    memory: &'a Memory,
+    source: Option<String>,
+}
+
+impl Counted<'_> {
+    /// The request was refused, or its answer is recorded elsewhere.
+    fn keep(mut self) {
+        self.source = None;
+    }
+}
+
+impl Drop for Counted<'_> {
+    fn drop(&mut self) {
+        if let Some(source) = &self.source {
+            self.memory.lock().release(source);
+        }
+    }
+}
+
+impl Remembered {
+    fn release(&mut self, source: &str) {
+        let entries = &mut self.refusals.entries;
+        if let Some((_, count)) = entries.get_mut(source) {
+            *count = count.saturating_sub(1);
+            if *count == 0 {
+                entries.remove(source);
+            }
+        }
+    }
 }
 
 /// A place in a queue. Dropping it gives the place back.
 struct Place<'a> {
     memory: &'a Memory,
     renewal: bool,
-    source: Option<String>,
+    asker: Option<String>,
+    hash: Option<String>,
 }
 
 impl Place<'_> {
+    /// A request is in a queue only once. Before the first one is stored there
+    /// is nothing to answer the second one with.
+    fn only(mut self, credential_hash: &str) -> Result<Self, DomainError> {
+        if !self
+            .memory
+            .lock()
+            .waiting
+            .insert(credential_hash.to_owned())
+        {
+            return Err(limited(Limit::Status, poll_interval()));
+        }
+        self.hash = Some(credential_hash.to_owned());
+        Ok(self)
+    }
+
     /// Waits until the requests before this one in its queue are over.
     async fn turn(&self) -> tokio::sync::MutexGuard<'_, ()> {
         if self.renewal {
@@ -106,11 +189,14 @@ impl Drop for Place<'_> {
         } else {
             memory.queued_new -= 1;
         }
-        let Some(source) = &self.source else { return };
-        if let Some(count) = memory.in_flight.get_mut(source) {
+        if let Some(hash) = &self.hash {
+            memory.waiting.remove(hash);
+        }
+        let Some(asker) = &self.asker else { return };
+        if let Some(count) = memory.in_flight.get_mut(asker) {
             *count -= 1;
             if *count == 0 {
-                memory.in_flight.remove(source);
+                memory.in_flight.remove(asker);
             }
         }
     }
@@ -174,23 +260,45 @@ fn minute_end(now: DateTime<Utc>) -> DateTime<Utc> {
     now + Duration::seconds(60 - now.timestamp().rem_euclid(60))
 }
 
+/// Who a renewal of `machine_id` is from, for its places. No source address has
+/// this form.
+fn of_machine(machine_id: &str) -> String {
+    format!("machine:{machine_id}")
+}
+
 fn poll_interval() -> Duration {
     Duration::seconds(i64::try_from(POLL_INTERVAL_SECS).unwrap_or(5))
 }
 
-/// Counts one more request of `source` in this minute, up to 120.
+/// Counts one more request of `source` in this minute, up to 120. False if the
+/// table has no room for the source, which then is not counted.
 fn count_source(
     sources: &mut Table<u32>,
     source: &str,
     now: DateTime<Utc>,
-) -> Result<(), DomainError> {
+) -> Result<bool, DomainError> {
     let end = minute_end(now);
     match sources.entry(source, now, end) {
         Some(count) if *count < STATUS_PER_SOURCE_MINUTE => {
             *count += 1;
-            Ok(())
+            Ok(true)
         }
-        _ => Err(limited(Limit::Status, end - now)),
+        Some(_) => Err(limited(Limit::Status, end - now)),
+        None => Ok(false),
+    }
+}
+
+/// For a request that has to be counted: without room for its source it is
+/// refused, so that filling the table takes no limit away.
+fn count_or_refuse(
+    sources: &mut Table<u32>,
+    source: &str,
+    now: DateTime<Utc>,
+) -> Result<(), DomainError> {
+    if count_source(sources, source, now)? {
+        Ok(())
+    } else {
+        Err(limited(Limit::Status, minute_end(now) - now))
     }
 }
 
@@ -202,24 +310,30 @@ impl Memory {
     }
 
     /// Before a request for a connection goes on to the store. A source may
-    /// have as many new requests here as it has left in its window, and one
-    /// even then: the store answers a repeated request, and refuses a new one.
+    /// have as many new requests here as it has left in its window, a machine as
+    /// many renewals, and either one even then: the store answers a repeated
+    /// request, and refuses a new one.
     fn enter(
         &self,
         renewal: bool,
-        source: Option<&str>,
+        asker: Option<&str>,
         now: DateTime<Utc>,
     ) -> Result<Place<'_>, DomainError> {
         let mut memory = self.lock();
-        if let Some(source) = source {
+        if let Some(asker) = asker {
+            let (limit, scope) = if renewal {
+                (RENEWALS_PER_MACHINE, Limit::Machine)
+            } else {
+                (REQUESTS_PER_SOURCE, Limit::Source)
+            };
             let stored = memory
                 .stored
-                .until(source, now)
-                .and_then(|_| memory.stored.entries.get(source))
+                .until(asker, now)
+                .and_then(|_| memory.stored.entries.get(asker))
                 .map_or(0, |(_, count)| *count);
-            let running = memory.in_flight.get(source).copied().unwrap_or(0);
-            if running >= REQUESTS_PER_SOURCE.saturating_sub(stored).max(1) {
-                return Err(limited(Limit::Source, poll_interval()));
+            let running = memory.in_flight.get(asker).copied().unwrap_or(0);
+            if running >= limit.saturating_sub(stored).max(1) {
+                return Err(limited(scope, poll_interval()));
             }
         }
         let queued = if renewal {
@@ -231,21 +345,39 @@ impl Memory {
             return Err(limited(Limit::Hub, poll_interval()));
         }
         *queued += 1;
-        if let Some(source) = source {
-            *memory.in_flight.entry(source.to_owned()).or_default() += 1;
+        if let Some(asker) = asker {
+            *memory.in_flight.entry(asker.to_owned()).or_default() += 1;
         }
         Ok(Place {
             memory: self,
             renewal,
-            source: source.map(str::to_owned),
+            asker: asker.map(str::to_owned),
+            hash: None,
         })
     }
 
-    /// Counts a request that was stored for `source`.
-    fn count_stored(&self, source: &str, now: DateTime<Utc>) {
+    /// Before a stored request is read for a repeat.
+    fn check_repeated(&self, hash: &str, now: DateTime<Utc>) -> Result<(), DomainError> {
+        match self.lock().repeated.until(hash, now) {
+            Some(until) => Err(limited(Limit::Status, until - now)),
+            None => Ok(()),
+        }
+    }
+
+    /// One answer to a repeat for each credential in 5 seconds.
+    fn count_repeated(&self, hash: &str, now: DateTime<Utc>) -> Result<(), DomainError> {
+        let until = now + poll_interval();
+        match self.lock().repeated.entry(hash, now, until) {
+            Some(()) => Ok(()),
+            None => Err(limited(Limit::Status, poll_interval())),
+        }
+    }
+
+    /// Counts a request that was stored for `asker`.
+    fn count_stored(&self, asker: &str, now: DateTime<Utc>) {
         let (_, left) = limit_window(now);
         let until = now + Duration::seconds(i64::try_from(left).unwrap_or(LIMIT_WINDOW_SECS));
-        if let Some(count) = self.lock().stored.entry(source, now, until) {
+        if let Some(count) = self.lock().stored.entry(asker, now, until) {
             *count += 1;
         }
     }
@@ -284,7 +416,7 @@ impl Memory {
             return Err(limited(Limit::Status, until - now));
         }
         if let Some(source) = source {
-            count_source(&mut memory.sources, source, now)?;
+            count_or_refuse(&mut memory.sources, source, now)?;
         }
         let until = now + poll_interval();
         match memory.answered.entry(credential_hash, now, until) {
@@ -293,51 +425,94 @@ impl Memory {
         }
     }
 
-    /// Before a credential is read on `GET /machine` or for a renewal. The same
-    /// two limits as the status, but only refused credentials count, so a
-    /// client that is accepted has none. It takes a place of its source;
-    /// [`Self::answer_credential`] gives it back.
+    /// Before a credential is read on `GET /machine`, for a renewal or for a
+    /// registration. The same two limits as the status, but only refused
+    /// credentials count, so a client that is accepted has none. It takes a
+    /// place of its source, which [`Self::answer_credential`] or dropping the
+    /// guard gives back. Without room for the source it takes none, and the
+    /// request goes on as one of an unknown source.
     fn admit_credential(
         &self,
         credential_hash: &str,
         source: Option<&str>,
         now: DateTime<Utc>,
-    ) -> Result<(), DomainError> {
+    ) -> Result<Counted<'_>, DomainError> {
         let mut memory = self.lock();
         if let Some(until) = memory.refused.until(credential_hash, now) {
             return Err(limited(Limit::Status, until - now));
         }
-        match source {
-            Some(source) => count_source(&mut memory.refusals, source, now),
+        let counted = match source {
+            Some(source) => count_source(&mut memory.refusals, source, now)?.then_some(source),
+            None => None,
+        };
+        Ok(self.counted(counted))
+    }
+
+    /// Keeps the count of a refused credential, and gives it back otherwise.
+    fn answer_credential<T>(
+        &self,
+        credential_hash: &str,
+        counted: Counted<'_>,
+        outcome: &Result<T, DomainError>,
+        now: DateTime<Utc>,
+    ) {
+        if let Err(refused) = outcome
+            && refused.status_code() < 500
+        {
+            // Without room, the count of the source still holds.
+            let until = now + poll_interval();
+            self.lock().refused.entry(credential_hash, now, until);
+            counted.keep();
+        }
+    }
+
+    /// The guard of a count of `source`.
+    fn counted(&self, source: Option<&str>) -> Counted<'_> {
+        Counted {
+            memory: self,
+            source: source.map(str::to_owned),
+        }
+    }
+
+    /// Before a read for a request without a credential. It counts with the
+    /// refused credentials of its source.
+    fn admit_source(
+        &self,
+        source: Option<&str>,
+        now: DateTime<Utc>,
+    ) -> Result<Counted<'_>, DomainError> {
+        if let Some(source) = source {
+            count_or_refuse(&mut self.lock().refusals, source, now)?;
+        }
+        Ok(self.counted(source))
+    }
+
+    /// Whether this credential was refused less than 5 seconds ago.
+    fn check_refused(&self, key: &str, now: DateTime<Utc>) -> Result<(), DomainError> {
+        match self.lock().refused.until(key, now) {
+            Some(until) => Err(limited(Limit::Status, until - now)),
             None => Ok(()),
         }
     }
 
-    fn answer_credential<T>(
-        &self,
-        credential_hash: &str,
-        source: Option<&str>,
-        outcome: &Result<T, DomainError>,
-        now: DateTime<Utc>,
-    ) {
+    /// A place in the queue of the registrations of a machine. Only a good
+    /// credential of it gets here.
+    fn registering(&self, machine_id: &str) -> Result<Registering<'_>, DomainError> {
         let mut memory = self.lock();
-        match outcome {
-            // Without room, the count of the source still holds.
-            Err(refused) if refused.status_code() < 500 => {
-                let until = now + poll_interval();
-                memory.refused.entry(credential_hash, now, until);
-            }
-            _ => {
-                let Some(source) = source else { return };
-                let entries = &mut memory.refusals.entries;
-                if let Some((_, count)) = entries.get_mut(source) {
-                    *count = count.saturating_sub(1);
-                    if *count == 0 {
-                        entries.remove(source);
-                    }
-                }
-            }
+        let (turn, count) = memory
+            .registrations
+            .entry(machine_id.to_owned())
+            .or_default();
+        if *count >= REGISTRATION_QUEUE {
+            return Err(limited(Limit::Machine, poll_interval()));
         }
+        *count += 1;
+        let turn = Arc::clone(turn);
+        Ok(Registering {
+            memory: self,
+            machine_id: machine_id.to_owned(),
+            turn,
+        })
     }
 
     /// At most one warning a minute.
@@ -443,11 +618,7 @@ fn ensure_on(state: &AppState) -> Result<(), DomainError> {
 }
 
 fn allowlist(state: &AppState) -> Allowlist {
-    Allowlist {
-        uids: state.config.allowed_uids.clone(),
-        everybody: state.config.allowed_uids.is_empty()
-            && state.config.firebase_auth_emulator_host.is_some(),
-    }
+    state.rules.allowed.clone()
 }
 
 /// The body, without a message that repeats a part of it.
@@ -492,6 +663,42 @@ fn new_request(body: &Bytes, old: Option<&Credential>) -> Result<NewMachineReque
     })
 }
 
+/// What needs no turn in a queue: a request that is stored already, and one
+/// for a known machine id without a credential. The transaction checks both
+/// again.
+async fn before_the_queue(
+    state: &AppState,
+    new: &NewMachineRequest,
+    now: DateTime<Utc>,
+) -> Result<Option<MachineRequest>, DomainError> {
+    let hash = &new.credential_hash;
+    state.machines.check_repeated(hash, now)?;
+    let stored = state.repo.machine_request(hash).await?;
+    if let Some(stored) = stored.filter(|stored| !stored.deleted(now)) {
+        state.machines.count_repeated(hash, now)?;
+        return if new.repeats(&stored) {
+            Ok(Some(stored))
+        } else {
+            Err(DomainError::Conflict(
+                "another request has this credential".into(),
+            ))
+        };
+    }
+    if new.old_hash.is_none() && state.repo.machine(&new.machine_id).await?.is_some() {
+        return Err(EnrollmentError::MachineExists.into());
+    }
+    Ok(None)
+}
+
+fn code_view(status: StatusCode, request: &MachineRequest) -> (StatusCode, Json<CodeView>) {
+    let view = CodeView {
+        user_code: show_user_code(&request.user_code),
+        expires_at: request.expires_at,
+        interval_secs: POLL_INTERVAL_SECS,
+    };
+    (status, Json(view))
+}
+
 /// `POST /machine-requests`: without a sign-in, or with the old credential.
 pub async fn create_request(
     State(state): State<Arc<AppState>>,
@@ -518,9 +725,58 @@ pub async fn create_request(
     for &(limit, key) in &limits {
         state.machines.check_full(limit, key, now)?;
     }
+    // Both limits are asked before anything is read.
+    let renewal = match &old {
+        Some(old) => {
+            let caller = caller_source(&state, &headers, now);
+            let key = format!("renew:{}", old.hash);
+            let counted = state
+                .machines
+                .admit_credential(&key, caller.as_deref(), now)?;
+            Some((key, counted))
+        }
+        None => None,
+    };
+    let unsigned = match &old {
+        Some(_) => None,
+        None => Some(state.machines.admit_source(source.as_deref(), now)?),
+    };
+    let found = before_the_queue(&state, &new, now).await;
+    if let (Err(refused), Some(counted)) = (&found, unsigned)
+        && refused.status_code() == 409
+    {
+        counted.keep();
+    }
+    if let Some(stored) = found? {
+        return Ok(code_view(StatusCode::OK, &stored));
+    }
+    // A renewal waits for a turn only with a good credential. A refused one is
+    // answered and counted here, a good one after the transaction.
+    let renewal = match renewal {
+        Some((key, counted)) => {
+            let machine = state.repo.machine(&new.machine_id).await?;
+            let checked = new.check_machine(machine.as_ref(), now, &allowlist(&state));
+            let counted = if checked.is_err() {
+                state
+                    .machines
+                    .answer_credential(&key, counted, &checked, now);
+                None
+            } else {
+                Some(counted)
+            };
+            checked?;
+            counted.map(|counted| (key, counted))
+        }
+        None => None,
+    };
+    let asker = match &old {
+        Some(_) => Some(of_machine(&new.machine_id)),
+        None => source.clone(),
+    };
     let place = state
         .machines
-        .enter(old.is_some(), source.as_deref(), now)?;
+        .enter(old.is_some(), asker.as_deref(), now)?
+        .only(&new.credential_hash)?;
     let _turn = place.turn().await;
     // What was true before the wait may not be now.
     let now = (state.clock)();
@@ -528,29 +784,17 @@ pub async fn create_request(
         state.machines.check_full(limit, key, now)?;
     }
     // A renewal with a credential that was just refused is not read again.
-    let renewal = match &old {
-        Some(old) => {
-            let caller = caller_source(&state, &headers, now);
-            state.machines.admit_credential(
-                &format!("renew:{}", old.hash),
-                caller.as_deref(),
-                now,
-            )?;
-            Some((old, caller))
-        }
-        None => None,
-    };
+    if let Some((key, ..)) = &renewal {
+        state.machines.check_refused(key, now)?;
+    }
     let stored = state
         .repo
         .create_machine_request(&new, source.as_deref(), &allowlist(&state), now)
         .await;
-    if let Some((old, caller)) = renewal {
-        state.machines.answer_credential(
-            &format!("renew:{}", old.hash),
-            caller.as_deref(),
-            &stored,
-            now,
-        );
+    if let Some((key, counted)) = renewal {
+        state
+            .machines
+            .answer_credential(&key, counted, &stored, now);
     }
     if let Err(DomainError::Enrollment(EnrollmentError::RateLimited { scope, .. })) = &stored {
         for &(limit, key) in limits.iter().filter(|(limit, _)| limit == scope) {
@@ -558,22 +802,15 @@ pub async fn create_request(
         }
     }
     let (request, created) = stored?;
-    if let (true, Some(source)) = (created, &source) {
-        state.machines.count_stored(source, now);
+    if let (true, Some(asker)) = (created, &asker) {
+        state.machines.count_stored(asker, now);
     }
     let status = if created {
         StatusCode::CREATED
     } else {
         StatusCode::OK
     };
-    Ok((
-        status,
-        Json(CodeView {
-            user_code: show_user_code(&request.user_code),
-            expires_at: request.expires_at,
-            interval_secs: POLL_INTERVAL_SECS,
-        }),
-    ))
+    Ok(code_view(status, &request))
 }
 
 /// What a machine sees of itself. Apart from this it can read nothing.
@@ -667,10 +904,11 @@ pub async fn request_status(
     Ok(Json(view))
 }
 
-/// The machine of `credential`, if that may read it.
-async fn read_own(
+/// The machine of `credential`, if that may have this `access`.
+async fn read_machine(
     state: &AppState,
     credential: &Credential,
+    access: Access,
     now: DateTime<Utc>,
 ) -> Result<Machine, DomainError> {
     let machine = state
@@ -678,13 +916,7 @@ async fn read_own(
         .machine(&credential.machine_id)
         .await?
         .ok_or_else(unknown_credential)?;
-    check_credential(
-        &machine,
-        &credential.hash,
-        Access::Read,
-        now,
-        &allowlist(state),
-    )?;
+    check_credential(&machine, &credential.hash, access, now, &allowlist(state))?;
     Ok(machine)
 }
 
@@ -696,18 +928,12 @@ pub async fn get_own_machine(
     let credential = credential(&headers)?;
     let now = (state.clock)();
     let source = caller_source(&state, &headers, now);
-    state.machines.admit_credential(
-        &format!("read:{}", credential.hash),
-        source.as_deref(),
-        now,
-    )?;
-    let read = read_own(&state, &credential, now).await;
-    state.machines.answer_credential(
-        &format!("read:{}", credential.hash),
-        source.as_deref(),
-        &read,
-        now,
-    );
+    let key = format!("read:{}", credential.hash);
+    let counted = state
+        .machines
+        .admit_credential(&key, source.as_deref(), now)?;
+    let read = read_machine(&state, &credential, Access::Read, now).await;
+    state.machines.answer_credential(&key, counted, &read, now);
     let machine = read?;
     Ok(Json(own_machine(&state, machine).await?))
 }
@@ -911,10 +1137,75 @@ pub async fn decide_request(
 }
 
 #[derive(Serialize)]
+pub struct Places {
+    used: u32,
+    max: u32,
+}
+
+#[derive(Serialize)]
+pub struct RegisteredView {
+    agent: AgentProfile,
+    key_version: u64,
+    places: Places,
+}
+
+/// `POST /machine/agents`, with the machine credential: a new agent, a repeat,
+/// or a new key for one (section 5).
+pub async fn register_agent(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+    body: Bytes,
+) -> Result<(StatusCode, Json<RegisteredView>), ApiError> {
+    let credential = credential(&headers)?;
+    ensure_on(&state)?;
+    let request: RegisterRequest = parsed(&body, "a registration")?;
+    let request = request.checked()?;
+    // The credential is checked before the request waits for anything, under
+    // the limits of `GET /machine`. The transaction checks it again.
+    let now = (state.clock)();
+    let source = caller_source(&state, &headers, now);
+    let key = format!("register:{}", credential.hash);
+    let counted = state
+        .machines
+        .admit_credential(&key, source.as_deref(), now)?;
+    let good = read_machine(&state, &credential, Access::Use, now).await;
+    state.machines.answer_credential(&key, counted, &good, now);
+    good?;
+    let registering = state.machines.registering(&credential.machine_id)?;
+    let _turn = registering.turn.lock().await;
+    let clock = Arc::clone(&state.clock);
+    let registered = state
+        .repo
+        .register_agent(
+            &credential.machine_id,
+            &credential.hash,
+            &request,
+            &allowlist(&state),
+            &move || clock(),
+        )
+        .await?;
+    let status = if registered.created {
+        StatusCode::CREATED
+    } else {
+        StatusCode::OK
+    };
+    Ok((
+        status,
+        Json(RegisteredView {
+            agent: registered.agent,
+            key_version: registered.key_version,
+            places: Places {
+                used: registered.places_used,
+                max: registered.max_agents,
+            },
+        }),
+    ))
+}
+
+#[derive(Serialize)]
 pub struct MachineList {
     machines: Vec<MachineView>,
     enrollment: &'static str,
-    /// Always `on` until the setting of E3 exists.
     hand_made_agents: &'static str,
 }
 
@@ -932,7 +1223,10 @@ pub async fn list_machines(
             Enrollment::Paused => "paused",
             Enrollment::Off => "off",
         },
-        hand_made_agents: "on",
+        hand_made_agents: match state.rules.hand_made {
+            HandMadeAgents::On => "on",
+            HandMadeAgents::Off => "off",
+        },
     }))
 }
 
@@ -1107,3 +1401,6 @@ mod tests {
         ask("c", "new", 60).unwrap();
     }
 }
+
+#[cfg(test)]
+mod request_tests;

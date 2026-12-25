@@ -1629,6 +1629,7 @@ mod tests {
             machine_id: None,
             created_by: None,
             key_version: None,
+            registration: Default::default(),
         }
     }
 

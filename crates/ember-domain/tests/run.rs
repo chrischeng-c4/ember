@@ -8,6 +8,9 @@ fn at(time: &str) -> DateTime<Utc> {
     time.parse().expect("time")
 }
 
+/// The id of a registered agent has this form.
+const REGISTERED: &str = "7b213f9a9c04d1ee51aa000000000000";
+
 fn agent(id: &str, project: &str, extra: Value) -> AgentProfile {
     let mut doc = json!({
         "id": id, "project_id": project, "name": id, "slug": id, "status": "active",
@@ -39,7 +42,11 @@ fn agents() -> Vec<AgentProfile> {
         agent("foreign", "other", json!({})),
         agent("general", "default", json!({})),
         agent("revoked", "p", json!({"status": "revoked"})),
-        agent("registered", "p", json!({"machine_id": "m"})),
+        agent(
+            REGISTERED,
+            "p",
+            json!({"machine_id": "m", "created_by": "owner"}),
+        ),
     ]
 }
 
@@ -57,7 +64,13 @@ fn an_unassigned_task_is_for_the_active_hand_made_agents_of_its_project() {
 fn an_assigned_task_is_only_for_its_assignee_if_it_may() {
     let keys = |assigned| run_of(&task(TaskStatus::Queued, Some(assigned)), &agents()).poll_keys;
     assert_eq!(keys("b"), ["b"]);
-    assert_eq!(keys("registered"), ["registered"]);
+    // A registered agent has a task only from its owner (agent enrollment 8.2).
+    assert!(keys(REGISTERED).is_empty());
+    let mut started = task(TaskStatus::Queued, Some(REGISTERED));
+    started.started_by_uid = Some("owner".into());
+    assert_eq!(run_of(&started, &agents()).poll_keys, [REGISTERED]);
+    started.started_by_uid = Some("somebody".into());
+    assert!(run_of(&started, &agents()).poll_keys.is_empty());
     for refused in ["foreign", "general", "revoked", "unknown", ""] {
         assert!(keys(refused).is_empty(), "{refused}");
     }

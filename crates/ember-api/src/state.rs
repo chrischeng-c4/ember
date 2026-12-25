@@ -4,16 +4,19 @@ use std::time::{Duration, Instant};
 
 use chrono::{DateTime, Utc};
 
+use ember_domain::enrollment::{Allowlist, Machine};
 use ember_domain::{
     AgentPresence, AgentProfile, ArtifactMeta, AttachmentRef, ClientConfig, DEFAULT_PROJECT_ID,
-    DomainError, Project, ProjectStatus, ProjectSummary, can_be_document_id, choose_project,
-    ensure_assignable, ensure_project_open, mention_candidates, mentioned_in_project, same_project,
-    should_offload_content,
+    DomainError, EnrollmentError, Project, ProjectStatus, ProjectSummary, Refusal, Task, Work,
+    WorkRules, can_be_document_id, choose_project, ensure_assignable, ensure_project_open,
+    in_project, is_registered_agent, may_act, may_work, mention_candidates, mentioned_in_project,
+    same_project, should_offload_content,
 };
 use ember_infra::{
     AgentAuth, ArtifactStore, EmberInfra, EmberRuntimeConfig, HumanAuth, PushEvent, PushNotifier,
     Repository,
 };
+use tokio::sync::OnceCell;
 use tracing::warn;
 
 use crate::enrollment::Memory;
@@ -42,6 +45,8 @@ pub struct AppState {
     pub(crate) machines: Memory,
     /// The time, so that a test can move it.
     pub(crate) clock: Clock,
+    /// Who may work (agent enrollment, sections 8.2 and 8.3).
+    pub(crate) rules: WorkRules,
 }
 
 /// Where enrollment takes the time from.
@@ -50,9 +55,18 @@ pub type Clock = Arc<dyn Fn() -> DateTime<Utc> + Send + Sync>;
 impl AppState {
     /// Constructs [`AppState`] from an assembled [`EmberInfra`].
     pub fn from_infra(infra: EmberInfra) -> Self {
+        let rules = WorkRules {
+            hand_made: infra.config.hand_made_agents.unwrap_or_default(),
+            allowed: Allowlist {
+                uids: infra.config.allowed_uids.clone(),
+                // As for signing in.
+                everybody: infra.human_auth.allows_everybody(),
+            },
+        };
         Self {
+            repo: infra.repo.with_rules(rules.clone()),
+            rules,
             config: infra.config,
-            repo: infra.repo,
             artifacts: infra.artifacts,
             push: infra.push,
             human_auth: infra.human_auth,
@@ -182,6 +196,102 @@ impl AppState {
         agent
     }
 
+    /// Whether the key of this agent may be used at all, and on `path`: the
+    /// machine and the owner of a registered one, and the setting for one that
+    /// a person created.
+    pub(crate) async fn admit_agent(
+        &self,
+        agent: &AgentProfile,
+        path: &str,
+    ) -> Result<(), DomainError> {
+        let machine = self.machine_of(agent).await?;
+        match may_act(&self.rules, agent, machine.as_ref()) {
+            // What a dormant agent may do comes with E4.
+            Ok(()) | Err(Refusal::Dormant) => {}
+            Err(Refusal::HandMadeOff) => {
+                return Err(EnrollmentError::HandMadeDisabled { assigning: false }.into());
+            }
+            Err(Refusal::OwnerNotAllowed) => return Err(EnrollmentError::OwnerNotAllowed.into()),
+            Err(_) => return Err(DomainError::Unauthorized("agent API key is revoked".into())),
+        }
+        // A registered agent without a project may only ask who it is.
+        if is_registered_agent(agent)
+            && agent.project_id.is_empty()
+            && !matches!(path, "/agent/me" | "/agents/me")
+        {
+            return Err(EnrollmentError::ProjectNotAllowed.into());
+        }
+        Ok(())
+    }
+
+    /// The machine of a registered agent. Nothing is read for another one.
+    async fn machine_of(&self, agent: &AgentProfile) -> Result<Option<Machine>, DomainError> {
+        match agent.machine_id.as_deref() {
+            Some(id) => self.repo.machine(id).await,
+            None => Ok(None),
+        }
+    }
+
+    /// Refuses, before anything is written, to give work of `project_id` to an
+    /// agent that may not have it from `uid`. The write checks it again.
+    pub(crate) async fn ensure_may_assign(
+        &self,
+        agent_id: &str,
+        project_id: &str,
+        uid: &str,
+    ) -> Result<(), DomainError> {
+        let agent = self.assignable_agent(agent_id, project_id).await?;
+        let machine = self.machine_of(&agent).await?;
+        let work = Work {
+            project_id,
+            project_active: true,
+            assigned: Some(agent_id),
+            started_by: Some(uid),
+        };
+        may_work(&self.rules, &agent, machine.as_ref(), work).map_err(Refusal::for_person)
+    }
+
+    /// The tasks of `agent`, read once for each request: `read` keeps them.
+    pub(crate) async fn tasks_of<'a>(
+        &self,
+        agent: &AgentProfile,
+        read: &'a OnceCell<Vec<Task>>,
+    ) -> Result<&'a [Task], DomainError> {
+        let tasks = read
+            .get_or_try_init(|| self.repo.tasks_of_agent(&agent.id))
+            .await?;
+        Ok(tasks)
+    }
+
+    /// The metadata of a file that `agent` may reach: one of its project, and
+    /// for a registered agent only its own or one of its tasks.
+    pub(crate) async fn file_for_agent(
+        &self,
+        artifact_id: &str,
+        agent: &AgentProfile,
+        read: &OnceCell<Vec<Task>>,
+    ) -> Result<Option<ArtifactMeta>, DomainError> {
+        let Some(meta) = self.file_in_project(artifact_id, &agent.project_id).await? else {
+            return Ok(None);
+        };
+        if !is_registered_agent(agent) {
+            return Ok(Some(meta));
+        }
+        // The rule of a registered agent for the project. Until P6 a stored
+        // file without a project is read as General, so it counts as one here.
+        if !in_project(&agent.id, &agent.project_id, &meta.project_id) {
+            return Ok(None);
+        }
+        if meta.created_by == agent.id {
+            return Ok(Some(meta));
+        }
+        let tasks = self.tasks_of(agent, read).await?;
+        let of_its_task = tasks
+            .iter()
+            .any(|task| task.artifact_ids.iter().any(|id| id == artifact_id));
+        Ok(of_its_task.then_some(meta))
+    }
+
     /// The metadata of a file of `project_id`, without its content. `None` if
     /// there is no such file there.
     pub(crate) async fn file_in_project(
@@ -202,6 +312,15 @@ impl AppState {
         agent_id: &str,
         project_id: &str,
     ) -> Result<(), DomainError> {
+        self.assignable_agent(agent_id, project_id).await.map(drop)
+    }
+
+    /// The agent, if it is in `project_id`.
+    async fn assignable_agent(
+        &self,
+        agent_id: &str,
+        project_id: &str,
+    ) -> Result<AgentProfile, DomainError> {
         let agent = if can_be_document_id(agent_id) {
             match self.repo.get_agent(agent_id).await {
                 Ok(agent) => Some(agent),
@@ -211,7 +330,8 @@ impl AppState {
         } else {
             None
         };
-        ensure_assignable(agent.as_ref(), project_id)
+        ensure_assignable(agent.as_ref(), project_id)?;
+        agent.ok_or_else(|| DomainError::NotFound(format!("agent {agent_id}")))
     }
 
     /// The agents of `project_id` that a text calls: slug and agent id, in the

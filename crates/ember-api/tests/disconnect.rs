@@ -15,7 +15,7 @@ use ember_api::{AppState, router};
 use ember_domain::{ClientIpFromRight, Enrollment, hash_api_key};
 use ember_infra::{
     AgentAuth, EmberInfra, EmberRuntimeConfig, FirestoreRepository, HumanAuth, LocalArtifactStore,
-    ProjectStore, RecordingNotifier,
+    ProjectStore, RecordingNotifier, Repository,
 };
 use serde_json::{Value, json};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
@@ -80,6 +80,7 @@ async fn hub_with(client_ip: ClientIpFromRight) -> Hub {
         projects_enabled: true,
         enrollment: Enrollment::On,
         client_ip_from_right: Some(client_ip),
+        hand_made_agents: None,
     };
     let client_config = config.client_config();
     let infra = EmberInfra {
@@ -319,33 +320,101 @@ async fn one_source_cannot_crowd_out_the_others() {
     assert_eq!(within(late).await.unwrap(), 429);
 }
 
-/// A request for a known machine without its credential has the same limit.
+/// A request for a known machine without its credential is refused before the
+/// queue: it takes no place and uses none of the requests of its source.
 #[tokio::test]
 #[ignore = "needs the Firestore emulator"]
-async fn a_known_machine_id_without_a_credential_has_the_limit_too() {
+async fn a_known_machine_id_without_a_credential_takes_no_place() {
     let hub = hub_with(ClientIpFromRight::Position(1)).await;
     let (id, _) = machine(&hub).await;
     let gate = hub.repo.pause_next();
     let first = send_from(&hub.app, "192.0.2.1", None, &connection());
     within(gate.reached()).await;
-    let mut burst = JoinSet::new();
-    for _ in 0..10 {
+    for _ in 0..40 {
         let body = json!({
             "machine_name": "Mini",
             "machine_id": id,
             "credential_hash": hash_api_key(&Uuid::new_v4().to_string()),
         });
-        let call = send_from(&hub.app, "192.0.2.1", None, &body);
+        let refused = send_from(&hub.app, "192.0.2.1", None, &body);
+        assert_eq!(within(refused).await.unwrap(), 409);
+    }
+    gate.resume();
+    assert_eq!(within(first).await.unwrap(), 201);
+    let next = send_from(&hub.app, "192.0.2.1", None, &connection());
+    assert_eq!(within(next).await.unwrap(), 201);
+}
+
+/// Sends a request and gives its status, in a task of its own.
+fn spawned(app: &Router, path: &str, bearer: &str, body: &Value) -> JoinHandle<u16> {
+    let sent = app.clone().oneshot(post(path, Some(bearer), body));
+    tokio::spawn(async move { sent.await.unwrap().status().as_u16() })
+}
+
+fn registration() -> Value {
+    let key = hash_api_key(&Uuid::new_v4().to_string());
+    json!({
+        "installation_id": Uuid::new_v4().to_string(), "name": "Coder",
+        "key_prefix": "emb_0123abcd", "key_hash": key, "accepts_tasks": true,
+        "replace_key_version": null, "project_id": "default",
+    })
+}
+
+/// While a registration holds its turn, a wrong credential is refused without
+/// one, and the threads are not in its way.
+#[tokio::test]
+#[ignore = "needs the Firestore emulator"]
+async fn a_registration_that_is_held_delays_no_refusal_and_no_message() {
+    let hub = hub().await;
+    let (id, credential) = machine(&hub).await;
+    // A thread that would take the same turn, if the two shared their turns.
+    let now = Utc::now();
+    let thread = serde_json::from_value(json!({
+        "id": id, "project_id": "default", "title": "T", "status": "open",
+        "created_by": ALEX, "created_at": now, "updated_at": now, "last_message_at": now,
+    }))
+    .expect("thread");
+    hub.repo.create_thread(thread).await.expect("create");
+    let gate = hub.repo.pause_next();
+    let first = spawned(&hub.app, "/machine/agents", &credential, &registration());
+    within(gate.reached()).await;
+
+    let secret = format!("{}{}", Uuid::new_v4().simple(), Uuid::new_v4().simple());
+    let wrong = format!("emm_{id}_{secret}");
+    for status in [401, 429] {
+        let refused = spawned(&hub.app, "/machine/agents", &wrong, &registration());
+        assert_eq!(within(refused).await.unwrap(), status);
+    }
+    let message = json!({"content": "go on"});
+    let path = format!("/threads/{id}/messages");
+    let said = spawned(&hub.app, &path, &person(), &message);
+    assert_eq!(within(said).await.unwrap(), 201);
+    gate.resume();
+    assert_eq!(within(first).await.unwrap(), 201);
+}
+
+/// The registrations of one machine wait for each other, up to 64 of them.
+#[tokio::test]
+#[ignore = "needs the Firestore emulator"]
+async fn the_queue_of_registrations_has_a_length() {
+    let hub = hub().await;
+    let (_, credential) = machine(&hub).await;
+    let gate = hub.repo.pause_next();
+    let first = spawned(&hub.app, "/machine/agents", &credential, &registration());
+    within(gate.reached()).await;
+    let mut burst = JoinSet::new();
+    for _ in 0..70 {
+        let call = spawned(&hub.app, "/machine/agents", &credential, &registration());
         burst.spawn(async move { call.await.unwrap() });
     }
-    for _ in 0..6 {
+    for _ in 0..7 {
         assert_eq!(within(burst.join_next()).await.unwrap().unwrap(), 429);
     }
     gate.resume();
     assert_eq!(within(first).await.unwrap(), 201);
     while let Some(status) = within(burst.join_next()).await {
         let status = status.unwrap();
-        assert!((400..500).contains(&status) && status != 429, "{status}");
+        assert!(status < 500 && status != 429, "{status}");
     }
 }
 
