@@ -17,6 +17,9 @@ use super::time::time_view;
 use crate::bridge::{self, ApiError, encode_uri_component};
 use crate::reactive::reactive_slot;
 
+/// The Unarchive button next to the notice of an archived thread or task.
+const ARCHIVE_UNARCHIVE_ID: &str = "ember-archive-unarchive";
+
 const TITLE_ID: &str = "ember-screen-title";
 const NEW_ID: &str = "ember-new-project";
 
@@ -124,7 +127,7 @@ pub(super) fn archive_notice_action(state: WorkspaceState, id: &str) -> View {
     view! {
         <button
             type="button"
-            id="ember-archive-unarchive"
+            id=ARCHIVE_UNARCHIVE_ID
             class="ember-card-button"
             on:click=move |_| unarchive(state, &id)
         >
@@ -148,6 +151,9 @@ pub(super) fn apply_unarchived(
     let name = find(state, id).map_or_else(|| id.to_owned(), |p| p.name);
     match reply {
         Ok(project) => {
+            // Asked before the lists are drawn again. A field in use keeps the focus.
+            let own = format!("project-unarchive-{id}");
+            let free = bridge::focus_is_free_or_on(&[&own, ARCHIVE_UNARCHIVE_ID]);
             // A linked task was shown read only; the list has it again.
             if state
                 .linked_task
@@ -161,7 +167,9 @@ pub(super) fn apply_unarchived(
                 "{name} is active again. Its agents start working again within 15 minutes."
             ));
             // The button is gone with the archived state.
-            bridge::focus_or(TITLE_ID, TITLE_ID);
+            if free {
+                bridge::focus_or(TITLE_ID, TITLE_ID);
+            }
         }
         Err(err) => {
             state.set_error(match err.code.as_str() {
@@ -181,6 +189,7 @@ pub(super) fn apply_unarchived(
 fn row_button(
     id: String,
     label: &'static str,
+    project: &str,
     icon: &'static str,
     off: bool,
     run: impl Fn(&str) + 'static,
@@ -190,6 +199,7 @@ fn row_button(
         .attr("type", "button")
         .attr("id", id)
         .attr("class", "ember-card-button")
+        .attr("aria-label", format!("{label} {project}"))
         .on("click", move |_| {
             if !off {
                 run(&opener);
@@ -275,6 +285,7 @@ fn active_row(state: WorkspaceState, project: Project) -> View {
     let rename = row_button(
         format!("project-rename-{id}"),
         "Rename",
+        &project.name,
         icons::EDIT,
         false,
         {
@@ -288,6 +299,7 @@ fn active_row(state: WorkspaceState, project: Project) -> View {
         row_button(
             format!("project-archive-{id}"),
             "Archive",
+            &project.name,
             icons::ARCHIVE,
             false,
             move |opener| open_archive(state, &id, opener),
@@ -309,9 +321,11 @@ fn active_row(state: WorkspaceState, project: Project) -> View {
 fn archived_row(state: WorkspaceState, project: Project) -> View {
     let id = project.id.clone();
     let pending = project.cleanup_pending;
+    let name = project.name.clone();
     let unarchive_button = row_button(
         format!("project-unarchive-{id}"),
         "Unarchive",
+        &name,
         icons::UNARCHIVE,
         pending,
         {
@@ -334,6 +348,7 @@ fn archived_row(state: WorkspaceState, project: Project) -> View {
         let resume = row_button(
             format!("project-continue-{id}"),
             "Continue archiving",
+            &name,
             icons::ARCHIVE,
             false,
             move |opener| {

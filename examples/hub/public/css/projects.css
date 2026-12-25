@@ -948,3 +948,42 @@
   border-color: transparent;
   background: var(--md-sys-color-surface-container-highest);
 }
+
+.ember-project-unknown {
+  display: none;
+}
+
+@media (max-width: 860px) {
+  /* The buttons of a phone are 48px high. */
+  .ember-manage-new .sm-button {
+    min-height: 48px;
+  }
+
+  /* The top bar of the full screen form: 64px, the title in the middle. */
+  #ember-project-dialog[data-kind="new"] .sm-dialog__surface {
+    padding-top: 0;
+  }
+
+  #ember-project-dialog[data-kind="new"] .sm-dialog__header {
+    box-sizing: border-box;
+    display: flex;
+    flex: none;
+    flex-direction: column;
+    justify-content: center;
+    height: 64px;
+    margin-block: 0;
+    padding-block: 0;
+  }
+
+  #ember-project-dialog[data-kind="new"] .sm-dialog__headline {
+    margin-block: 0;
+  }
+
+  #ember-project-dialog[data-kind="new"] .sm-dialog__body {
+    padding-top: 24px;
+  }
+
+  #ember-project-dialog[data-kind="new"] .ember-project-close {
+    top: 8px;
+  }
+}

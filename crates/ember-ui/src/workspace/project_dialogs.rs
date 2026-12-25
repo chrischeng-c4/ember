@@ -49,6 +49,31 @@ pub(super) struct ProjectDialog {
     pub(super) new_id: String,
 }
 
+/// What the archive dialog is drawn from. The counts of a running archive are not
+/// part of it, so that an answer changes texts and keeps the live region.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum Step {
+    Ready,
+    Sending,
+    Archiving,
+    Stopped { remaining: usize },
+    Unknown,
+}
+
+impl Phase {
+    pub(super) fn step(&self) -> Step {
+        match self {
+            Phase::Ready => Step::Ready,
+            Phase::Sending => Step::Sending,
+            Phase::Archiving { .. } => Step::Archiving,
+            Phase::Stopped { remaining, .. } => Step::Stopped {
+                remaining: *remaining,
+            },
+            Phase::Unknown => Step::Unknown,
+        }
+    }
+}
+
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub(super) enum Phase {
     /// The form, or the confirmation. Nothing is on its way.
@@ -773,9 +798,12 @@ fn name_note(state: WorkspaceState, shown: &ProjectDialog) -> View {
     };
     let wanted = clean_name(&name).unwrap_or_default().to_lowercase();
     let list = state.projects.0.get();
-    let taken = list
-        .iter()
-        .any(|p| p.name.to_lowercase() == wanted && own.as_ref().is_none_or(|own| own.id != p.id));
+    // The list can have the new project before the answer to the form arrives.
+    let taken = list.iter().any(|p| {
+        p.id != shown.new_id
+            && p.name.to_lowercase() == wanted
+            && own.as_ref().is_none_or(|own| own.id != p.id)
+    });
     let text = if taken {
         let slug = own.map_or_else(
             || {
@@ -975,8 +1003,74 @@ fn confirmation(state: WorkspaceState, id: &str) -> View {
     }
 }
 
+/// The running archive. Only the texts and the progress bar change with an answer.
+fn render_archiving(state: WorkspaceState, serial: u64, id: &str) -> View {
+    let counts = move || match state.dialog_phase.0.get() {
+        Phase::Archiving {
+            cancelled,
+            remaining: Some(remaining),
+        } => Some((cancelled, cancelled + remaining)),
+        _ => None,
+    };
+    let shown = move |class: &'static str| {
+        move || {
+            if counts().is_some() {
+                class.to_owned()
+            } else {
+                format!("{class} ember-project-unknown")
+            }
+        }
+    };
+    let progress = el("progress")
+        .attr("aria-label", "Tasks cancelled")
+        .attr("class", shown("ember-project-progress"))
+        .attr("max", move || {
+            counts().map_or(1, |(_, total)| total).to_string()
+        })
+        .attr("value", move || {
+            counts().map_or(0, |(cancelled, _)| cancelled).to_string()
+        });
+    let text = el("p")
+        .attr("class", shown("ember-project-text"))
+        .child(move || {
+            counts().map_or_else(String::new, |(cancelled, total)| {
+                format!("{cancelled} of {total} tasks cancelled")
+            })
+        });
+    let body = view! {
+        <div role="status">
+            {View::from(progress)}
+            {View::from(text)}
+            <p class="ember-project-text">
+                "The project is archived already. No agent can start work in it."
+            </p>
+        </div>
+    };
+    let close = action(
+        CANCEL_ID,
+        "ember-card-button",
+        || "Close",
+        move || counts().is_none(),
+        move || leave(state),
+    );
+    build(
+        state,
+        serial,
+        &format!("Archiving {}\u{2026}", name_of(state, id)),
+        "archive",
+        body,
+        vec![close],
+        CANCEL_ID,
+    )
+}
+
 fn render_archive(state: WorkspaceState, serial: u64, id: &str) -> View {
-    let phase = state.dialog_phase.0.get();
+    // Every answer of a running archive changes the phase and the project list.
+    // The dialog must not be drawn again for those, so only the step is read here.
+    if state.dialog_step.get() == Step::Archiving {
+        return weave::untrack(|| render_archiving(state, serial, id));
+    }
+    let phase = state.dialog_phase.0.get_untracked();
     let error = state.dialog_error.0.get();
     let name = name_of(state, id);
     let off = |yes: bool| move || yes;
@@ -1008,31 +1102,7 @@ fn render_archive(state: WorkspaceState, serial: u64, id: &str) -> View {
             view! { <div>{form_alert(error)}{confirmation(state, id)}</div> },
             vec![close("Cancel", false), accept("Archive project", danger)],
         ),
-        Phase::Archiving {
-            cancelled,
-            remaining,
-        } => {
-            let count = remaining.map_or(View::Empty, |remaining| {
-                let total = cancelled + remaining;
-                let text = format!("{cancelled} of {total} tasks cancelled");
-                view! {
-                    <progress max=total.to_string() value=cancelled.to_string()></progress>
-                    <p class="ember-project-text">{text}</p>
-                }
-            });
-            (
-                format!("Archiving {name}\u{2026}"),
-                view! {
-                    <div role="status">
-                        {count}
-                        <p class="ember-project-text">
-                            "The project is archived already. No agent can start work in it."
-                        </p>
-                    </div>
-                },
-                vec![close("Close", remaining.is_none())],
-            )
-        }
+        Phase::Archiving { .. } => unreachable!("drawn by render_archiving"),
         Phase::Stopped { remaining, .. } => {
             let (left, next) = match remaining {
                 0 => (

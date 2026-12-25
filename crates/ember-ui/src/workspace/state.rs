@@ -1,13 +1,13 @@
 //! State shared by every workspace screen.
 
-use super::project_dialogs::{MachineChoice, Phase, ProjectDialog, drop_dialog};
+use super::project_dialogs::{MachineChoice, Phase, ProjectDialog, Step, drop_dialog};
 use chrono::{DateTime, Utc};
 use std::collections::{BTreeMap, BTreeSet};
 
 use ember_domain::{
     AgentProfile, ClientConfig, MemoryEntry, Message, Project, Task, TaskStatus, Thread,
 };
-use weave::{ReadSignal, WriteSignal, signal};
+use weave::{ReadSignal, WriteSignal, memo, signal};
 
 use super::composer::Staged;
 use super::projects::Link;
@@ -247,6 +247,7 @@ pub(super) struct WorkspaceState {
     /// The open dialog of projects, and what it shows.
     pub(super) dialog: SignalPair<Option<ProjectDialog>>,
     pub(super) dialog_phase: SignalPair<Phase>,
+    pub(super) dialog_step: ReadSignal<Step>,
     pub(super) dialog_error: SignalPair<Option<String>>,
     pub(super) dialog_name: SignalPair<String>,
     /// The archive that the open dialog continues.
@@ -311,6 +312,7 @@ pub(super) struct WorkspaceState {
 
 impl WorkspaceState {
     pub(super) fn new() -> Self {
+        let dialog_phase = signal(Phase::Ready);
         Self {
             config: signal(None),
             auth_user: signal(None),
@@ -390,7 +392,8 @@ impl WorkspaceState {
             managing: signal(false),
             can_create: signal(false),
             dialog: signal(None),
-            dialog_phase: signal(Phase::Ready),
+            dialog_phase,
+            dialog_step: memo(move || dialog_phase.0.get().step()),
             dialog_error: signal(None),
             dialog_name: signal(String::new()),
             dialog_seq: signal(None),

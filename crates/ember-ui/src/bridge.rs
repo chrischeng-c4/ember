@@ -487,6 +487,25 @@ pub fn focus(id: &str) {
     let _ = id;
 }
 
+/// Whether the focus is on nothing, or on one of these elements. An element
+/// without an id counts as something else.
+pub fn focus_is_free_or_on(ids: &[&str]) -> bool {
+    #[cfg(test)]
+    return test_dom::focused().is_none_or(|on| ids.contains(&on.as_str()));
+    #[cfg(all(not(test), target_arch = "wasm32"))]
+    {
+        let active = web_sys::window()
+            .and_then(|w| w.document())
+            .and_then(|d| d.active_element());
+        active.is_none_or(|on| on.tag_name() == "BODY" || ids.contains(&on.id().as_str()))
+    }
+    #[cfg(all(not(test), not(target_arch = "wasm32")))]
+    {
+        let _ = ids;
+        true
+    }
+}
+
 /// Opens the `<dialog>` with this id as a modal, once it is on the page.
 pub fn show_modal(id: &str) {
     #[cfg(target_arch = "wasm32")]

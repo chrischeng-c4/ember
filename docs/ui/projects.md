@@ -13,6 +13,9 @@ The rules for when each entry appears are in [Projects](../design/projects.md), 
 - **Phone:** **Projects** is an item of the ⋮ menu, between Enable Push and Sign Out.
 - **Desktop:** the header has no account menu today. When the entry is to be shown, the name and email become a button that opens a menu with them and **Projects**. Enable Push and Sign Out stay where they are. Without the entry, the header is as before.
 - **Manage projects** in the switcher and **Projects** in the account menu open the same screen. It is not one of the four tabs, so none of them is selected there.
+- A screen reader hears the progress of an archive: the message stays in place and its text changes.
+- The buttons of a row are named with their project, for example "Archive Atlas website".
+- After Unarchive the focus goes to the screen's title, but not away from another field that has it.
 - A dialog that closes gives the focus back to the button that opened it, or to the screen's title when that button is gone.
 - With creating turned off, the screen has no New project button and says "Creating projects is turned off."
 - The New project dialog shows "Machines that can register agents here" only when the person has a machine that is not revoked. With none, or when `GET /machines` fails, the block is not there, and no text speaks of machines.
