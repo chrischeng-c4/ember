@@ -17,6 +17,7 @@ use crate::enrollment_tests::{
 use crate::firestore_repo::FirestoreRepository;
 use crate::projects::ProjectAdmin;
 use crate::repo::Repository;
+use crate::test_wait::{while_busy, within};
 
 /// A database of its own for each test.
 async fn repo() -> FirestoreRepository {
@@ -80,14 +81,14 @@ async fn while_held<A: Send + 'static, B: Send + 'static>(
 ) -> (A, B) {
     let gate = repo.pause_next();
     let first = tokio::spawn(first);
-    tokio::time::timeout(Duration::from_secs(20), gate.reached())
-        .await
-        .expect("the transaction does not get to its pause");
+    within("the first to reach its pause", gate.reached()).await;
     let mut second = tokio::spawn(second);
     let early = tokio::time::timeout(Duration::from_secs(2), &mut second).await;
     assert!(early.is_err(), "the second passed between read and write");
     gate.resume();
-    (first.await.expect("join"), second.await.expect("join"))
+    let first = within("the first to end", first).await;
+    let second = within("the second to end", second).await;
+    (first.expect("join"), second.expect("join"))
 }
 
 #[tokio::test]
@@ -98,12 +99,8 @@ async fn a_second_decision_waits_for_the_first() {
     let new = request(&machine_id(), None);
     let code = ask(&repo, &new, None).await.expect("request");
     let decision = |repo: FirestoreRepository, code: String, project: &'static str| async move {
-        loop {
-            match decide(&repo, &code, &approval(&[project], None), start()).await {
-                Err(ember_domain::DomainError::Busy(_)) => tokio::task::yield_now().await,
-                done => return done,
-            }
-        }
+        let verdict = approval(&[project], None);
+        while_busy("a decision", || decide(&repo, &code, &verdict, start())).await
     };
     let (first, second) = while_held(
         &repo,
@@ -135,12 +132,11 @@ async fn an_approval_that_reads_before_the_expiry_and_ends_after_it_is_refused()
                 .await
         })
     };
-    tokio::time::timeout(Duration::from_secs(20), gate.reached())
-        .await
-        .expect("no pause");
+    within("the decision to reach its pause", gate.reached()).await;
     *clock.lock().expect("clock") = start() + chrono::Duration::minutes(10);
     gate.resume();
-    assert_eq!(code_of(held.await.expect("join")), "CODE_EXPIRED");
+    let held = within("the decision to end", held).await.expect("join");
+    assert_eq!(code_of(held), "CODE_EXPIRED");
     assert!(repo.machine(&new.machine_id).await.expect("read").is_none());
 }
 
@@ -156,12 +152,10 @@ async fn an_archive_waits_for_a_change_of_the_projects_and_the_other_way() {
             .await
     };
     let archive = |repo: FirestoreRepository| async move {
-        loop {
-            match repo.archive_project(BEACON, None, "alex", start()).await {
-                Err(ember_domain::DomainError::Busy(_)) => tokio::task::yield_now().await,
-                done => return done,
-            }
-        }
+        while_busy("an archive", || {
+            repo.archive_project(BEACON, None, "alex", start())
+        })
+        .await
     };
     let (changed, archived) = while_held(
         &repo,
@@ -192,12 +186,8 @@ async fn a_renewal_waits_for_a_change_of_the_projects_and_sees_it() {
     let renew = {
         let (repo, code) = (repo.clone(), code.clone());
         async move {
-            loop {
-                match decide(&repo, &code, &approval(&[ATLAS], Some(1)), start()).await {
-                    Err(ember_domain::DomainError::Busy(_)) => tokio::task::yield_now().await,
-                    done => return done,
-                }
-            }
+            let verdict = approval(&[ATLAS], Some(1));
+            while_busy("a renewal", || decide(&repo, &code, &verdict, start())).await
         }
     };
     let (changed, renewed) = while_held(&repo, change, renew).await;
@@ -377,14 +367,7 @@ async fn a_revoke_waits_for_a_registration_and_both_are_counted() {
     };
     let revoke = {
         let (repo, id) = (repo.clone(), first.agent.id.clone());
-        async move {
-            loop {
-                match repo.revoke_agent_as(&id, "alex", start()).await {
-                    Err(ember_domain::DomainError::Busy(_)) => tokio::task::yield_now().await,
-                    done => return done,
-                }
-            }
-        }
+        async move { while_busy("a revoke", || repo.revoke_agent_as(&id, "alex", start())).await }
     };
     let (second, revoke) = while_held(&repo, second, revoke).await;
     second.expect("register");
@@ -407,12 +390,10 @@ async fn an_archive_waits_for_a_registration() {
     let archive = {
         let repo = repo.clone();
         async move {
-            loop {
-                match repo.archive_project(ATLAS, None, "alex", start()).await {
-                    Err(ember_domain::DomainError::Busy(_)) => tokio::task::yield_now().await,
-                    done => return done,
-                }
-            }
+            while_busy("an archive", || {
+                repo.archive_project(ATLAS, None, "alex", start())
+            })
+            .await
         }
     };
     let (made, archive) = while_held(&repo, made, archive).await;

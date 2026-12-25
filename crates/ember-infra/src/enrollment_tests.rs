@@ -15,6 +15,7 @@ use ember_domain::{
 use uuid::Uuid;
 
 use crate::repo::Repository;
+use crate::test_wait::{while_busy, within};
 
 pub(crate) const ATLAS: &str = "6f1d9c2a-0b7e-4a53-9a1f-2f4c8d5e7b10";
 pub(crate) const BEACON: &str = "7a2e0d3b-1c8f-4b64-8b20-3a5d9e6f8c21";
@@ -274,10 +275,13 @@ pub(crate) async fn of_two_decisions_at_once_one_wins(repo: Arc<dyn Repository>)
             ..approval(&[], None)
         },
     );
-    let (one, two) = tokio::join!(
-        decide(repo.as_ref(), &code, &approve, start()),
-        decide(repo.as_ref(), &code, &deny, start()),
-    );
+    let both = async {
+        tokio::join!(
+            decide(repo.as_ref(), &code, &approve, start()),
+            decide(repo.as_ref(), &code, &deny, start()),
+        )
+    };
+    let (one, two) = within("two decisions at once", both).await;
     let (won, lost) = match (one, two) {
         (Ok(true), Err(lost)) => (AuditAction::MachineApproved, lost),
         (Err(lost), Ok(true)) => (AuditAction::MachineDenied, lost),
@@ -623,15 +627,14 @@ pub(crate) async fn registrations_at_once_keep_the_limit(
         let machine = machine.clone();
         running.spawn(async move {
             let request = registration(ATLAS);
-            loop {
-                match register_on(repo.as_ref(), &machine, &request).await {
-                    Err(DomainError::Busy(_)) => tokio::task::yield_now().await,
-                    done => return done.map(drop),
-                }
-            }
+            while_busy("a registration", || {
+                register_on(repo.as_ref(), &machine, &request)
+            })
+            .await
+            .map(drop)
         });
     }
-    let outcomes = running.join_all().await;
+    let outcomes = within("six registrations", running.join_all()).await;
     assert_eq!(outcomes.iter().filter(|o| o.is_ok()).count(), 3);
     for refused in outcomes.into_iter().filter_map(Result::err) {
         assert_eq!(refused.error_code(), "AGENT_LIMIT");

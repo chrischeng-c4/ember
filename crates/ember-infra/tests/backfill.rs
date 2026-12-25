@@ -2,6 +2,9 @@
 //! `docs/design/projects.md`, section 8.2. The Firestore variants need the
 //! emulator: `cargo test -p ember-infra -- --ignored`.
 
+#[path = "../src/test_wait.rs"]
+mod test_wait;
+
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -19,6 +22,7 @@ use ember_infra::{
     ProjectStore, Repository,
 };
 use serde_json::{Value, json};
+use test_wait::within;
 use uuid::Uuid;
 
 const DATABASES: [&str; 2] = ["(default)", "named-db"];
@@ -517,10 +521,13 @@ async fn the_counter_is_created_once_and_never_written_again(hub: Hub) {
         .await
         .expect("project");
 
-    let (one, two) = tokio::join!(
-        store.ensure_project_counter(),
-        store.ensure_project_counter()
-    );
+    let both = async {
+        tokio::join!(
+            store.ensure_project_counter(),
+            store.ensure_project_counter()
+        )
+    };
+    let (one, two) = within("two first counters", both).await;
     let created = [one.expect("first"), two.expect("second")];
     assert_eq!(created.iter().filter(|&&c| c).count(), 1, "{created:?}");
     let counter = ProjectCounter {
@@ -586,10 +593,13 @@ async fn projects_are_stored_with_their_slug(hub: Hub) {
     );
 
     // Same name at once: two slugs.
-    let (one, two) = tokio::join!(
-        store.create_project(new_project("Twin")),
-        store.create_project(new_project("Twin"))
-    );
+    let both = async {
+        tokio::join!(
+            store.create_project(new_project("Twin")),
+            store.create_project(new_project("Twin"))
+        )
+    };
+    let (one, two) = within("two projects with one name", both).await;
     assert_ne!(one.expect("one").slug, two.expect("two").slug);
 
     let taken = store.create_project(NewProject {
@@ -872,16 +882,19 @@ async fn a_changed_counter_stays_on_firestore() {
             total: 9,
         };
         let files = Files::default();
-        let (report, written) = tokio::join!(
-            run(&hub, &files, Mode::Run),
-            repo.db()
-                .fluent()
-                .update()
-                .in_col("project_counters")
-                .document_id("hub")
-                .object(&changed)
-                .execute::<ProjectCounter>()
-        );
+        let both = async {
+            tokio::join!(
+                run(&hub, &files, Mode::Run),
+                repo.db()
+                    .fluent()
+                    .update()
+                    .in_col("project_counters")
+                    .document_id("hub")
+                    .object(&changed)
+                    .execute::<ProjectCounter>()
+            )
+        };
+        let (report, written) = within("the run and a change", both).await;
         written.expect("change");
         assert!(report.success());
         assert_eq!(
@@ -935,7 +948,8 @@ async fn a_run_during_writes_loses_no_change_on_firestore() {
                 .expect("cursor");
         };
         let files = Files::default();
-        let (report, ()) = tokio::join!(run(&hub, &files, Mode::Run), writes);
+        let both = async { tokio::join!(run(&hub, &files, Mode::Run), writes) };
+        let (report, ()) = within("the run and the writes", both).await;
         assert!(report.success(), "{:?}", report.failures);
 
         for i in 0..20 {

@@ -18,6 +18,10 @@ pub mod projects;
 pub mod push;
 pub mod repo;
 pub mod run_backfill;
+#[cfg(test)]
+mod test_wait;
+#[cfg(test)]
+mod test_wait_tests;
 
 pub use artifacts::{
     ArtifactStore, FileBackfill, FileList, FileState, GcsArtifactStore, LocalArtifactStore,

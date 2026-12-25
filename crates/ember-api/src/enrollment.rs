@@ -208,9 +208,11 @@ impl Drop for Place<'_> {
 }
 
 /// Entries that end at a time. It never holds more than [`REMEMBERED`]. While
-/// it is full of live entries it takes no new key, and the caller refuses that
-/// request: the entries it has, and so their limits, stay. Ended entries are
-/// looked for at most once a second.
+/// it is full of live entries it takes no new key, and the entries it has, and
+/// so their limits, stay. What becomes of that request is up to the caller: a
+/// status request and a new request for a connection are refused, a request
+/// with a credential is read as one of an unknown source (section 3.3). Ended
+/// entries are looked for at most once a second.
 struct Table<V> {
     entries: HashMap<String, (DateTime<Utc>, V)>,
     swept: Option<DateTime<Utc>>,

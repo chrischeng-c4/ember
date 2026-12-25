@@ -4,6 +4,9 @@
 //! Every scenario runs in memory and, ignored by default, on the Firestore
 //! emulator: `cargo test -p ember-infra --test project_archive -- --ignored`.
 
+#[path = "../src/test_wait.rs"]
+mod test_wait;
+
 use std::sync::Arc;
 
 use chrono::Utc;
@@ -14,6 +17,7 @@ use ember_domain::{
 };
 use ember_infra::{FirestoreRepository, InMemoryRepository, Repository};
 use serde_json::json;
+use test_wait::within;
 use uuid::Uuid;
 
 const PROJECT: &str = "6f1d9c2a-0b7e-4a53-9a1f-2f4c8d5e7b10";
@@ -328,10 +332,13 @@ async fn an_archive_at_the_same_time_leaves_no_open_task(new: impl AsyncFn() -> 
         let repo = seeded(new().await).await;
         let task = prepared(&*repo, op).await;
         let got = async {
-            let (written, archived) = tokio::join!(
-                run(&*repo, op, &task),
-                repo.archive_project(PROJECT, None, "u", Utc::now()),
-            );
+            let both = async {
+                tokio::join!(
+                    run(&*repo, op, &task),
+                    repo.archive_project(PROJECT, None, "u", Utc::now()),
+                )
+            };
+            let (written, archived) = within("a write and an archive", both).await;
             Both(written, archived.map(drop))
         }
         .await;
@@ -378,10 +385,13 @@ async fn a_project_is_created_once_and_renamed(new: impl AsyncFn() -> Store) {
         "0a000000-0000-4000-8000-000000000001",
         "0a000000-0000-4000-8000-000000000002",
     );
-    let (one, other) = tokio::join!(
-        repo.create_project_as(request(second, "Borealis")),
-        repo.create_project_as(request(third, "Borealis")),
-    );
+    let both = async {
+        tokio::join!(
+            repo.create_project_as(request(second, "Borealis")),
+            repo.create_project_as(request(third, "Borealis")),
+        )
+    };
+    let (one, other) = within("two projects with one name", both).await;
     let (one, other) = (one.unwrap(), other.unwrap());
     assert!(one.1 && other.1);
     assert_ne!(one.0.slug, other.0.slug);

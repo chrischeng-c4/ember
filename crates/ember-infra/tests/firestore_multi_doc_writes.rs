@@ -5,6 +5,9 @@
 //! and every backend must give the same observations.
 //! Run with the emulator: `cargo test -p ember-infra --test firestore_multi_doc_writes -- --ignored`.
 
+#[path = "../src/test_wait.rs"]
+mod test_wait;
+
 use std::collections::BTreeMap;
 use std::sync::Arc;
 
@@ -14,6 +17,7 @@ use ember_domain::{
 };
 use ember_infra::{FirestoreRepository, InMemoryRepository, Repository};
 use serde_json::{Value, json};
+use test_wait::within;
 use tokio::task::JoinSet;
 use uuid::Uuid;
 
@@ -423,8 +427,7 @@ async fn busy_thread(servers: Vec<Arc<dyn Repository>>) -> (Vec<String>, Value) 
                 .map(drop)
         });
     }
-    let failures: Vec<String> = writes
-        .join_all()
+    let failures: Vec<String> = within("the writes of a thread", writes.join_all())
         .await
         .into_iter()
         .filter_map(|outcome| outcome.err().map(|err| err.to_string()))

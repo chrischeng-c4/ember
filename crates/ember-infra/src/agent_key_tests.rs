@@ -8,6 +8,7 @@ use uuid::Uuid;
 
 use crate::key_backfill::backfill_keys;
 use crate::repo::{KeyAdoption, Repository};
+use crate::test_wait::within;
 
 #[async_trait::async_trait]
 pub(crate) trait Harness: Repository {
@@ -123,10 +124,13 @@ pub(crate) async fn an_existing_agent_gets_its_document_at_the_first_request(rep
 pub(crate) async fn two_first_requests_at_once_both_succeed(repo: &dyn Harness) {
     for _ in 0..5 {
         let (id, key) = old_agent(repo).await;
-        let (one, two) = tokio::join!(
-            repo.authenticate_agent_key(&key),
-            repo.authenticate_agent_key(&key)
-        );
+        let both = async {
+            tokio::join!(
+                repo.authenticate_agent_key(&key),
+                repo.authenticate_agent_key(&key)
+            )
+        };
+        let (one, two) = within("two first requests", both).await;
         assert_eq!(one.expect("first").id, id);
         assert_eq!(two.expect("second").id, id);
     }
@@ -220,10 +224,13 @@ pub(crate) async fn one_slug_and_one_key_go_to_one_agent(repo: &dyn Harness) {
     for round in 0..5 {
         let slug = format!("twin-{round}");
         let (a, b) = (new_id(), new_id());
-        let (one, two) = tokio::join!(
-            repo.create_agent(profile(&a, &slug), secret(&a, &hash())),
-            repo.create_agent(profile(&b, &slug), secret(&b, &hash()))
-        );
+        let both = async {
+            tokio::join!(
+                repo.create_agent(profile(&a, &slug), secret(&a, &hash())),
+                repo.create_agent(profile(&b, &slug), secret(&b, &hash()))
+            )
+        };
+        let (one, two) = within("two agents with one slug", both).await;
         assert!(one.is_ok() != two.is_ok(), "{one:?} {two:?}");
         for outcome in [one, two] {
             if let Err(err) = outcome {
@@ -233,10 +240,13 @@ pub(crate) async fn one_slug_and_one_key_go_to_one_agent(repo: &dyn Harness) {
 
         let key = hash();
         let (a, b) = (new_id(), new_id());
-        let (one, two) = tokio::join!(
-            repo.create_agent(profile(&a, &format!("ka-{round}")), secret(&a, &key)),
-            repo.create_agent(profile(&b, &format!("kb-{round}")), secret(&b, &key))
-        );
+        let both = async {
+            tokio::join!(
+                repo.create_agent(profile(&a, &format!("ka-{round}")), secret(&a, &key)),
+                repo.create_agent(profile(&b, &format!("kb-{round}")), secret(&b, &key))
+            )
+        };
+        let (one, two) = within("two agents with one key", both).await;
         assert!(one.is_ok() != two.is_ok(), "{one:?} {two:?}");
         for outcome in [one, two] {
             if let Err(err) = outcome {

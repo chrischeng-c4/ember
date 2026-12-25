@@ -16,6 +16,7 @@ use uuid::Uuid;
 use super::super::FirestoreRepository;
 use crate::projects::{ProjectAdmin, ProjectStore};
 use crate::repo::Repository;
+use crate::test_wait::{while_busy, within};
 
 const PROJECT: &str = "6f1d9c2a-0b7e-4a53-9a1f-2f4c8d5e7b10";
 
@@ -83,23 +84,20 @@ async fn archive_during<T: Send + 'static>(
 ) -> T {
     let gate = repo.pause_next();
     let first = tokio::spawn(first);
-    tokio::time::timeout(Duration::from_secs(20), gate.reached())
-        .await
-        .expect("the project is not read in the transaction");
+    within("the project to be read in the transaction", gate.reached()).await;
     let other = repo.clone();
     let mut archive = tokio::spawn(async move {
-        loop {
-            match other.archive_project(PROJECT, None, "u", Utc::now()).await {
-                Err(DomainError::Busy(_)) => tokio::task::yield_now().await,
-                done => return done,
-            }
-        }
+        while_busy("an archive", || {
+            other.archive_project(PROJECT, None, "u", Utc::now())
+        })
+        .await
     });
     let early = tokio::time::timeout(Duration::from_secs(2), &mut archive).await;
     assert!(early.is_err(), "the archive passed between read and write");
     gate.resume();
-    let got = first.await.expect("join");
-    archive.await.expect("join").expect("archive");
+    let got = within("the first to end", first).await.expect("join");
+    let archived = within("the archive to end", archive).await;
+    archived.expect("join").expect("archive");
     got
 }
 
