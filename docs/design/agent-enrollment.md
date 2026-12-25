@@ -396,7 +396,7 @@ Places and the limits of 5.1 are per machine, not per project. A slug is unique 
 |---|---|---|
 | Registered, in project A | In project A | By the rules of section 8.2 |
 | Registered, in project A | Without a project | None, as for another project |
-| Registered, but its record has no project | Anything | None. Every request except `/agent/me` and `/agent/retire` is refused with `403 PROJECT_NOT_ALLOWED`. |
+| Registered, but its record has no project | Anything | None. Every request except `/agent/me` and `/agent/retire` is refused with `403 PROJECT_NOT_ALLOWED`. `/agent/me` answers `200` with `"project_id": ""` and `"project": null`, not General. |
 
 This also holds for a registered agent in the default project. projects.md reads a missing field as the default project until its last PR (P6), but only for people and hand-made agents. So the backfill (P2), which also covers files, must be complete, also in its second run right before P6. After that run, **`hub projects backfill --check` must succeed before P6 is deployed** (projects.md section 8.3). **P6** must be done in production before enrollment is turned on.
 

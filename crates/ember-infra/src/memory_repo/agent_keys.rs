@@ -158,6 +158,10 @@ impl StoreState {
             .get(agent_id)
             .cloned()
             .ok_or_else(|| DomainError::NotFound(format!("agent {agent_id}")))?;
+        // A revoke of a revoked agent changes nothing (section 7.2).
+        if agent.status == AgentStatus::Revoked {
+            return Ok(agent);
+        }
         let secret = self
             .agent_secrets
             .get(agent_id)
