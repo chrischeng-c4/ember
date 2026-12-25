@@ -40,6 +40,7 @@ macro_rules! scenarios {
 
 scenarios!(
     a_second_revoke_changes_nothing,
+    a_registration_passes_the_name_of_a_hand_made_agent,
     a_machine_is_stored_renewed_and_changed,
     a_new_project_joins_its_machines,
     renewals_count_for_their_machine,
@@ -478,6 +479,25 @@ async fn a_registration_reserves_its_slug() {
         .await
         .expect("read");
     assert!(holder.is_some());
+}
+
+/// The query of the agents would hide a slug document that is not written, so
+/// the document itself is read.
+#[tokio::test]
+#[ignore = "needs the Firestore emulator"]
+async fn a_hand_made_agent_reserves_its_slug() {
+    #[derive(serde::Deserialize)]
+    struct Holder {
+        agent_id: String,
+    }
+    let repo = repo().await;
+    seed(&repo).await;
+    let (agent, _) = hand_made(&repo, "reviewer").await;
+    let holder: Option<Holder> =
+        crate::firestore_repo::read_in(repo.db(), "agent_slugs", "reviewer")
+            .await
+            .expect("read");
+    assert_eq!(holder.expect("reserved").agent_id, agent.id);
 }
 
 /// A hash that only `agent_secrets` has, as before E1.

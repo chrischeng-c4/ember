@@ -10,7 +10,7 @@ use ember_domain::enrollment::{Actor, Allowlist, AuditAction, NewMachineRequest,
 use ember_domain::{
     AgentProfile, AgentScope, AgentSecret, AskApprovalRequest, CheckpointTaskRequest,
     DecideApprovalRequest, DomainError, FailTaskRequest, HandMadeAgents, NewProject,
-    RegisterRequest, Registered, Task, WorkRules, hash_api_key,
+    RegisterRequest, Registered, Task, WorkRules, hash_api_key, slugs_of,
 };
 use uuid::Uuid;
 
@@ -487,6 +487,20 @@ pub(crate) async fn a_registered_agent_is_stored_and_revoked(repo: &dyn Reposito
     }
 }
 
+/// A slug goes to one agent: a registration does not get that of a hand-made
+/// one, whose name would give it the same.
+pub(crate) async fn a_registration_passes_the_name_of_a_hand_made_agent(repo: &dyn Repository) {
+    seed(repo).await;
+    let machine = connected(repo, &[ATLAS]).await;
+    let request = registration(ATLAS);
+    let wanted = slugs_of(&machine.0, &request).swap_remove(0);
+    hand_made(repo, &wanted).await;
+    let made = register_on(repo, &machine, &request)
+        .await
+        .expect("register");
+    assert_ne!(made.agent.slug, wanted);
+}
+
 /// Section 7.2: a revoke of an agent that is already revoked succeeds and
 /// changes nothing.
 pub(crate) async fn a_second_revoke_changes_nothing(repo: &dyn Repository) {
@@ -788,6 +802,7 @@ mod memory {
 
     scenarios!(
         a_second_revoke_changes_nothing,
+        a_registration_passes_the_name_of_a_hand_made_agent,
         a_machine_is_stored_renewed_and_changed,
         a_new_project_joins_its_machines,
         renewals_count_for_their_machine,

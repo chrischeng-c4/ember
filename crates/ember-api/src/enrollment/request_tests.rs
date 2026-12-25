@@ -678,3 +678,25 @@ async fn poll_once(sent: &mut Outcome) -> Option<(u16, String)> {
         () = std::future::ready(()) => None,
     }
 }
+
+/// Section 3.3: an accepted registration leaves no count of its source, and a
+/// refused one leaves one.
+#[tokio::test]
+async fn a_registration_counts_for_its_source_only_if_refused() {
+    let hub = hub(ClientIpFromRight::Position(1)).await;
+    let known = hub.connected().await;
+    let from = Some("203.0.113.50");
+    let count = || hub.refusals_of("203.0.113.50");
+    assert_eq!(hub.register(&known, from).await.0, 201);
+    assert_eq!(count(), 0, "given back");
+
+    let wrong = Machine::of(known.id.clone());
+    assert_eq!(hub.register(&wrong, from).await.0, 401);
+    assert_eq!(count(), 1);
+    // The same one is not read again for 5 seconds, and not counted again.
+    hub.pass(Duration::seconds(4));
+    assert_eq!(hub.register(&wrong, from).await.0, 429);
+    assert_eq!(count(), 1);
+    assert_eq!(hub.register(&known, from).await.0, 201);
+    assert_eq!(count(), 1, "only its own count is given back");
+}
