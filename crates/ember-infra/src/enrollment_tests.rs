@@ -487,6 +487,38 @@ pub(crate) async fn a_registered_agent_is_stored_and_revoked(repo: &dyn Reposito
     }
 }
 
+/// Section 7.2: a revoke of an agent that is already revoked succeeds and
+/// changes nothing.
+pub(crate) async fn a_second_revoke_changes_nothing(repo: &dyn Repository) {
+    seed(repo).await;
+    let machine = connected(repo, &[ATLAS]).await;
+    let made = register_on(repo, &machine, &registration(ATLAS))
+        .await
+        .expect("register");
+    register_on(repo, &machine, &registration(ATLAS))
+        .await
+        .expect("another one keeps its place");
+    let (by_hand, _) = hand_made(repo, "reviewer").await;
+    let later = start() + Duration::hours(1);
+    for id in [made.agent.id, by_hand.id] {
+        let first = repo
+            .revoke_agent_as(&id, "bea", start())
+            .await
+            .expect("revoke");
+        let stored = repo.get_agent(&id).await.expect("agent");
+        let events = repo.machine_events(&machine.0).await.expect("events");
+        let second = repo
+            .revoke_agent_as(&id, "alex", later)
+            .await
+            .expect("again");
+        assert_eq!(second, first);
+        assert_eq!(repo.get_agent(&id).await.expect("agent"), stored);
+        assert_eq!(places(repo, &machine.0).await, 1);
+        let after = repo.machine_events(&machine.0).await.expect("events");
+        assert_eq!(after, events);
+    }
+}
+
 /// The rule of section 8.3 in the transactions that write a task.
 pub(crate) async fn a_registered_agent_works_only_for_its_owner(repo: &dyn Repository) {
     seed(repo).await;
@@ -755,6 +787,7 @@ mod memory {
     }
 
     scenarios!(
+        a_second_revoke_changes_nothing,
         a_machine_is_stored_renewed_and_changed,
         a_new_project_joins_its_machines,
         renewals_count_for_their_machine,

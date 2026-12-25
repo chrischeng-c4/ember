@@ -2,7 +2,7 @@
 //! scenario runs on the in-memory repository here and on Firestore in
 //! `firestore_repo/agent_keys/tests.rs`.
 
-use chrono::{Duration, Utc};
+use chrono::{DateTime, Duration, Utc};
 use ember_domain::{AgentProfile, AgentSecret, AgentStatus, DomainError, KeyState, hash_api_key};
 use uuid::Uuid;
 
@@ -291,6 +291,21 @@ pub(crate) async fn a_key_of_another_agent_cannot_be_taken(repo: &dyn Harness) {
     );
 }
 
+/// A revoke that is sent again keeps the time of the first one.
+pub(crate) async fn a_second_revoke_keeps_the_secret(repo: &dyn Harness) {
+    let (id, _) = new_agent(repo).await;
+    let at = DateTime::from_timestamp(1_800_000_000, 0).expect("time");
+    repo.revoke_agent(&id, at).await.expect("revoke");
+    let first = repo.secret_of(&id).await.expect("secret");
+    let agent = repo.get_agent(&id).await.expect("agent");
+    repo.revoke_agent(&id, at + Duration::hours(1))
+        .await
+        .expect("again");
+    let second = repo.secret_of(&id).await.expect("secret");
+    assert_eq!(second.revoked_at, first.revoked_at);
+    assert_eq!(repo.get_agent(&id).await.expect("agent"), agent);
+}
+
 /// Only the present key makes a replacement a repeat.
 pub(crate) async fn an_earlier_key_of_the_agent_is_not_taken_again(repo: &dyn Harness) {
     let (id, first) = old_agent(repo).await;
@@ -464,6 +479,7 @@ macro_rules! scenarios {
             two_first_requests_at_once_both_succeed
             a_replaced_key_never_works_again
             a_revoked_key_never_works_again
+            a_second_revoke_keeps_the_secret
             a_key_that_changed_after_it_was_found_is_not_added
             after_a_rollback_the_old_key_is_refused
             one_slug_and_one_key_go_to_one_agent

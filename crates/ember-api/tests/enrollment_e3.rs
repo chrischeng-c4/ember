@@ -1291,7 +1291,9 @@ async fn an_agent_without_a_project_reads_and_writes_nothing() {
         hub.agent_says(agent.key(), &thread, json!({"content": "hi"}))
             .await
             .is(403, "PROJECT_NOT_ALLOWED");
-        hub.me(agent.key()).await.ok(200);
+        let me = hub.me(agent.key()).await.ok(200);
+        assert_eq!(me["project_id"], "");
+        assert_eq!(me["project"], Value::Null, "it is in no project");
     }
 }
 

@@ -39,6 +39,7 @@ macro_rules! scenarios {
 }
 
 scenarios!(
+    a_second_revoke_changes_nothing,
     a_machine_is_stored_renewed_and_changed,
     a_new_project_joins_its_machines,
     renewals_count_for_their_machine,
