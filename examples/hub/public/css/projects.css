@@ -944,7 +944,7 @@
   display: none;
 }
 
-.ember-manage-actions [id^="project-unarchive-"]:disabled {
+.ember-manage-actions [id^="project-unarchive-"][aria-disabled="true"] {
   border-color: transparent;
   background: var(--md-sys-color-surface-container-highest);
 }
