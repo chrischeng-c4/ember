@@ -1,10 +1,14 @@
 //! A token has one owner in Firestore.
 //! Run with the emulator: `cargo test -p ember-infra -- --ignored`.
 
+#[path = "../src/test_wait.rs"]
+mod test_wait;
+
 use chrono::Utc;
 use ember_domain::{DeviceRegistration, device_id_for_token};
 use ember_infra::{FirestoreRepository, Repository};
 use serde_json::json;
+use test_wait::within;
 use uuid::Uuid;
 
 const DATABASES: [&str; 2] = ["(default)", "named-db"];
@@ -94,10 +98,13 @@ async fn registrations_at_the_same_time_leave_one_record() {
     for database in DATABASES {
         let repo = connect(database).await;
         for _ in 0..5 {
-            let (a, b) = tokio::join!(
-                repo.upsert_device(device("demo-user-a", &hashed())),
-                repo.upsert_device(device("demo-user-b", &hashed())),
-            );
+            let both = async {
+                tokio::join!(
+                    repo.upsert_device(device("demo-user-a", &hashed())),
+                    repo.upsert_device(device("demo-user-b", &hashed())),
+                )
+            };
+            let (a, b) = within("two registrations", both).await;
             a.expect("a");
             b.expect("b");
             assert_eq!(records(&repo).await.len(), 1, "{database}");

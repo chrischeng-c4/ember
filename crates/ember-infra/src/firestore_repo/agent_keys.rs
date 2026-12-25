@@ -302,6 +302,10 @@ impl FirestoreRepository {
             else {
                 return Ok(None);
             };
+            // A revoke of a revoked agent changes nothing (section 7.2).
+            if agent.status == AgentStatus::Revoked {
+                return Ok(Some(Err(agent)));
+            }
             let mut secret: Option<AgentSecret> = if is_registered_agent(&agent) {
                 None
             } else {
@@ -332,13 +336,17 @@ impl FirestoreRepository {
             if let Some(secret) = secret.as_mut() {
                 secret.revoked_at = Some(now);
             }
-            Ok::<_, DomainError>(Some((agent, secret, writes, released)))
+            Ok::<_, DomainError>(Some(Ok((agent, secret, writes, released))))
         }
         .await?;
         between.await;
-        let Some((agent, secret, writes, released)) = planned else {
+        let Some(planned) = planned else {
             let missing = DomainError::NotFound(format!("agent {agent_id}"));
             return Ok(End::Rollback(Err(missing)));
+        };
+        let (agent, secret, writes, released) = match planned {
+            Ok(planned) => planned,
+            Err(unchanged) => return Ok(End::Rollback(Ok(unchanged))),
         };
         if let Some((machine, event)) = released {
             if let Some(machine) = machine {

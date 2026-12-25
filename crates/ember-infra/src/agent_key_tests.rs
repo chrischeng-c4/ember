@@ -2,12 +2,13 @@
 //! scenario runs on the in-memory repository here and on Firestore in
 //! `firestore_repo/agent_keys/tests.rs`.
 
-use chrono::{Duration, Utc};
+use chrono::{DateTime, Duration, Utc};
 use ember_domain::{AgentProfile, AgentSecret, AgentStatus, DomainError, KeyState, hash_api_key};
 use uuid::Uuid;
 
 use crate::key_backfill::backfill_keys;
 use crate::repo::{KeyAdoption, Repository};
+use crate::test_wait::within;
 
 #[async_trait::async_trait]
 pub(crate) trait Harness: Repository {
@@ -123,10 +124,13 @@ pub(crate) async fn an_existing_agent_gets_its_document_at_the_first_request(rep
 pub(crate) async fn two_first_requests_at_once_both_succeed(repo: &dyn Harness) {
     for _ in 0..5 {
         let (id, key) = old_agent(repo).await;
-        let (one, two) = tokio::join!(
-            repo.authenticate_agent_key(&key),
-            repo.authenticate_agent_key(&key)
-        );
+        let both = async {
+            tokio::join!(
+                repo.authenticate_agent_key(&key),
+                repo.authenticate_agent_key(&key)
+            )
+        };
+        let (one, two) = within("two first requests", both).await;
         assert_eq!(one.expect("first").id, id);
         assert_eq!(two.expect("second").id, id);
     }
@@ -220,10 +224,13 @@ pub(crate) async fn one_slug_and_one_key_go_to_one_agent(repo: &dyn Harness) {
     for round in 0..5 {
         let slug = format!("twin-{round}");
         let (a, b) = (new_id(), new_id());
-        let (one, two) = tokio::join!(
-            repo.create_agent(profile(&a, &slug), secret(&a, &hash())),
-            repo.create_agent(profile(&b, &slug), secret(&b, &hash()))
-        );
+        let both = async {
+            tokio::join!(
+                repo.create_agent(profile(&a, &slug), secret(&a, &hash())),
+                repo.create_agent(profile(&b, &slug), secret(&b, &hash()))
+            )
+        };
+        let (one, two) = within("two agents with one slug", both).await;
         assert!(one.is_ok() != two.is_ok(), "{one:?} {two:?}");
         for outcome in [one, two] {
             if let Err(err) = outcome {
@@ -233,10 +240,13 @@ pub(crate) async fn one_slug_and_one_key_go_to_one_agent(repo: &dyn Harness) {
 
         let key = hash();
         let (a, b) = (new_id(), new_id());
-        let (one, two) = tokio::join!(
-            repo.create_agent(profile(&a, &format!("ka-{round}")), secret(&a, &key)),
-            repo.create_agent(profile(&b, &format!("kb-{round}")), secret(&b, &key))
-        );
+        let both = async {
+            tokio::join!(
+                repo.create_agent(profile(&a, &format!("ka-{round}")), secret(&a, &key)),
+                repo.create_agent(profile(&b, &format!("kb-{round}")), secret(&b, &key))
+            )
+        };
+        let (one, two) = within("two agents with one key", both).await;
         assert!(one.is_ok() != two.is_ok(), "{one:?} {two:?}");
         for outcome in [one, two] {
             if let Err(err) = outcome {
@@ -289,6 +299,21 @@ pub(crate) async fn a_key_of_another_agent_cannot_be_taken(repo: &dyn Harness) {
         matches!(outcome, Err(DomainError::Conflict(_))),
         "{outcome:?}"
     );
+}
+
+/// A revoke that is sent again keeps the time of the first one.
+pub(crate) async fn a_second_revoke_keeps_the_secret(repo: &dyn Harness) {
+    let (id, _) = new_agent(repo).await;
+    let at = DateTime::from_timestamp(1_800_000_000, 0).expect("time");
+    repo.revoke_agent(&id, at).await.expect("revoke");
+    let first = repo.secret_of(&id).await.expect("secret");
+    let agent = repo.get_agent(&id).await.expect("agent");
+    repo.revoke_agent(&id, at + Duration::hours(1))
+        .await
+        .expect("again");
+    let second = repo.secret_of(&id).await.expect("secret");
+    assert_eq!(second.revoked_at, first.revoked_at);
+    assert_eq!(repo.get_agent(&id).await.expect("agent"), agent);
 }
 
 /// Only the present key makes a replacement a repeat.
@@ -464,6 +489,7 @@ macro_rules! scenarios {
             two_first_requests_at_once_both_succeed
             a_replaced_key_never_works_again
             a_revoked_key_never_works_again
+            a_second_revoke_keeps_the_secret
             a_key_that_changed_after_it_was_found_is_not_added
             after_a_rollback_the_old_key_is_refused
             one_slug_and_one_key_go_to_one_agent

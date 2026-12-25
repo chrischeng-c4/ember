@@ -5,14 +5,15 @@ use std::time::Duration;
 
 use chrono::{DateTime, Duration as Seconds, Utc};
 use ember_domain::{
-    AgentProfile, AgentScope, AgentSecret, AskApprovalRequest, DecideApprovalRequest, DomainError,
-    Task, TaskStatus, Thread, run_of,
+    AgentProfile, AgentScope, AgentSecret, AskApprovalRequest, DecideApprovalRequest, Task,
+    TaskStatus, Thread, run_of,
 };
 use serde_json::{Value, json};
 use uuid::Uuid;
 
 use super::{COL_TASK_RUNS, FirestoreRepository, StoredRun, read_in};
 use crate::repo::Repository;
+use crate::test_wait::{while_lost, within};
 
 #[tokio::test]
 #[ignore = "needs the Firestore emulator"]
@@ -49,12 +50,7 @@ async fn run_write_of_the_backfill_does_not_undo_a_newer_state() {
     let mut cancel = None;
     let between = async {
         let mut running = tokio::spawn(async move {
-            loop {
-                match other.cancel_task("one", Utc::now()).await {
-                    Err(DomainError::Conflict(_)) => tokio::task::yield_now().await,
-                    done => return done,
-                }
-            }
+            while_lost("a cancel", || other.cancel_task("one", Utc::now())).await
         });
         // It waits for the transaction of the backfill, or has finished.
         let early = tokio::time::timeout(Duration::from_secs(2), &mut running).await;
@@ -64,7 +60,7 @@ async fn run_write_of_the_backfill_does_not_undo_a_newer_state() {
     let (running, early) = cancel.expect("between ran");
     match early {
         Some(done) => done.expect("join"),
-        None => running.await.expect("join"),
+        None => within("the cancel", running).await.expect("join"),
     }
     .expect("cancel");
     // A backfill that lost to the cancel runs again, as the command does.

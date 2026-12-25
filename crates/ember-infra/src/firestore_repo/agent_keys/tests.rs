@@ -20,6 +20,7 @@ use crate::agent_keys::{active_key, key_version};
 use crate::key_backfill::backfill_keys;
 use crate::log_redact::RedactHashes;
 use crate::repo::Repository;
+use crate::test_wait::{while_busy, within};
 
 #[async_trait::async_trait]
 impl Harness for FirestoreRepository {
@@ -103,19 +104,15 @@ enum Change {
 }
 
 async fn change(repo: FirestoreRepository, id: String, new: String, change: Change) {
-    loop {
-        let done = match change {
-            Change::Replace => repo.rotate_agent_key(&id, secret(&id, &new)).await,
-            Change::Revoke => repo.revoke_agent(&id, Utc::now()).await,
-        };
-        match done {
-            Err(DomainError::Busy(_)) => tokio::task::yield_now().await,
-            done => {
-                done.expect("change");
-                return;
-            }
+    let (repo, id, new) = (&repo, &id, &new);
+    while_busy("a change of the key", || async move {
+        match change {
+            Change::Replace => repo.rotate_agent_key(id, secret(id, new)).await,
+            Change::Revoke => repo.revoke_agent(id, Utc::now()).await,
         }
-    }
+    })
+    .await
+    .expect("change");
 }
 
 /// Starts `other` and waits for it a while: it may wait for the locks of the
@@ -136,7 +133,7 @@ async fn meanwhile<T: Send + 'static>(
 async fn finish<T>(started: (tokio::task::JoinHandle<T>, Option<T>)) -> T {
     match started {
         (_, Some(done)) => done,
-        (running, None) => running.await.expect("join"),
+        (running, None) => within("the other request", running).await.expect("join"),
     }
 }
 
@@ -379,7 +376,8 @@ async fn thirty_at_once(servers: usize, rounds: usize) {
             let (hub, key) = (hubs[n % servers].clone(), key.clone());
             asked.spawn(async move { hub.authenticate_agent_key(&key).await });
         }
-        for (n, outcome) in asked.join_all().await.into_iter().enumerate() {
+        let outcomes = within("thirty first requests", asked.join_all()).await;
+        for (n, outcome) in outcomes.into_iter().enumerate() {
             let agent = outcome.unwrap_or_else(|err| panic!("round {round}, {n}: {err}"));
             assert_eq!(agent.id, id);
         }
@@ -402,23 +400,19 @@ async fn a_request_that_waited_for_its_turn_starts_no_transaction() {
         let (repo, key) = (repo.clone(), key.clone());
         tokio::spawn(async move { repo.authenticate_agent_key(&key).await })
     };
-    let limit = Duration::from_secs(20);
-
     let gate = repo.pause_next();
     let first = request(&repo);
     // It has the turn and its transaction, and has written nothing.
-    tokio::time::timeout(limit, gate.reached())
-        .await
-        .expect("the first request");
-    tokio::time::timeout(limit, repo.queued.notified())
-        .await
-        .expect("its turn");
+    within("the first request", gate.reached()).await;
+    within("its turn", repo.queued.notified()).await;
 
     let (log, guard) = capture(false);
     let mut second = request(&repo);
-    tokio::time::timeout(limit, repo.queued.notified())
-        .await
-        .expect("the second request does not wait for a turn");
+    within(
+        "the second request to wait for a turn",
+        repo.queued.notified(),
+    )
+    .await;
     // It cannot go on while the first holds the turn, however long this is.
     // Without the turn it starts its own transaction within this time.
     let early = tokio::time::timeout(Duration::from_secs(2), &mut second).await;
@@ -426,8 +420,10 @@ async fn a_request_that_waited_for_its_turn_starts_no_transaction() {
     assert!(!log.text().contains("new transaction"), "a transaction");
 
     gate.resume();
-    let first = first.await.expect("join").expect("first");
-    let second = second.await.expect("join").expect("second");
+    let first = within("the first request to end", first).await;
+    let second = within("the second request to end", second).await;
+    let first = first.expect("join").expect("first");
+    let second = second.expect("join").expect("second");
     drop(guard);
     assert_eq!((first.id, second.id), (id.clone(), id));
     assert!(!log.text().contains("new transaction"), "a transaction");

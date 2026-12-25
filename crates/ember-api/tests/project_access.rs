@@ -2,6 +2,9 @@
 //! sections 3.2, 4 and 6). The API has no projects endpoint yet, so the tests
 //! store the second project and its content with the repository functions.
 
+#[path = "../../ember-infra/src/test_wait.rs"]
+mod test_wait;
+
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -15,14 +18,16 @@ use chrono::Utc;
 use ember_api::{AppState, router};
 use ember_domain::{
     AgentProfile, AgentSecret, AgentStatus, ArtifactMeta, DomainError, INLINE_CONTENT_LIMIT_BYTES,
-    MemoryEntry, MemoryScope, Message, MessageRole, NewProject, Task, TaskStatus, Thread,
-    ThreadStatus,
+    MemoryEntry, MemoryScope, Message, MessageRole, NewProject, RegisterRequest, Task, TaskStatus,
+    Thread, ThreadStatus,
+    enrollment::{Allowlist, NewMachineRequest, Verdict},
 };
 use ember_infra::{
     AgentAuth, ArtifactStore, EmberInfra, EmberRuntimeConfig, FirestoreRepository, HumanAuth,
     InMemoryRepository, LocalArtifactStore, ProjectStore, RecordingNotifier, Repository,
 };
 use serde_json::{Value, json};
+use test_wait::within;
 use tower::ServiceExt;
 use uuid::Uuid;
 
@@ -1335,7 +1340,8 @@ async fn one_push_for_each_request(f: &Fixture) {
     let uri = format!("/api/v1/agent/threads/{}/messages", f.my_thread);
     let before = pushes().await;
     let post = |i: u8| f.post(&uri, &f.mine.key, json!({"content": format!("{i}")}));
-    let replies = tokio::join!(post(0), post(1), post(2), post(3));
+    let all = async { tokio::join!(post(0), post(1), post(2), post(3)) };
+    let replies = within("four messages", all).await;
     let replies = [replies.0, replies.1, replies.2, replies.3];
     let written = replies
         .iter()
@@ -1489,7 +1495,8 @@ async fn firestore_checks_the_project_inside_the_transaction() {
             .expect("stage");
         tx.commit().await.expect("commit");
     };
-    let (reply, ()) = tokio::join!(claim, change);
+    let both = async { tokio::join!(claim, change) };
+    let (reply, ()) = within("the claim and the change", both).await;
 
     // The claim either loses to the change (409) or sees it (404).
     assert!(
@@ -1580,8 +1587,10 @@ async fn firestore_checks_the_assignee_inside_the_transaction() {
     );
 
     holding.rollback().await.expect("release");
-    creation.await.expect("join").expect("created");
-    change.await.expect("join").expect("changed");
+    let created = within("the creation", creation).await;
+    created.expect("join").expect("created");
+    let changed = within("the change", change).await;
+    changed.expect("join").expect("changed");
 }
 
 /// A creation that fails after it read the thread ends its transaction, so the
@@ -1713,4 +1722,112 @@ async fn firestore_finds_memories_by_an_equal_scope() {
             MemoryScope::Shared | MemoryScope::Agent(_)
         ));
     }
+}
+
+// ---------------------------------------------------------------------------
+// A damaged record (agent enrollment, section 5.4)
+// ---------------------------------------------------------------------------
+
+/// A registered agent of a machine of `PERSON`, in the other project.
+async fn registered(f: &Fixture) -> Agent {
+    let allowed = Allowlist {
+        uids: vec![PERSON.to_owned()],
+        everybody: false,
+    };
+    let now = Utc::now();
+    let new = NewMachineRequest {
+        machine_id: Uuid::new_v4().simple().to_string(),
+        machine_name: "Mini".into(),
+        credential_hash: ember_domain::hash_api_key(&id()),
+        old_hash: None,
+    };
+    let (request, _) = f
+        .repo
+        .create_machine_request(&new, None, &allowed, now)
+        .await
+        .expect("request");
+    let verdict = Verdict {
+        approve: true,
+        uid: PERSON.into(),
+        name: "Person".into(),
+        project_ids: vec![OTHER.into()],
+        ..Verdict::default()
+    };
+    f.repo
+        .decide_machine_request(&request.user_code, &verdict, &move || now)
+        .await
+        .expect("approve");
+    let (key, key_prefix, key_hash) = ember_domain::generate_api_key();
+    let request = RegisterRequest {
+        installation_id: id(),
+        name: "Coder".into(),
+        description: String::new(),
+        capabilities: Vec::new(),
+        key_prefix,
+        key_hash,
+        accepts_tasks: true,
+        replace_key_version: None,
+        project_id: Some(OTHER.into()),
+    };
+    let made = f
+        .repo
+        .register_agent(
+            &new.machine_id,
+            &new.credential_hash,
+            &request,
+            &allowed,
+            &move || now,
+        )
+        .await
+        .expect("register");
+    Agent {
+        id: made.agent.id,
+        slug: made.agent.slug,
+        key,
+    }
+}
+
+/// `agent` has lost its project: it can ask who it is, is in no project and
+/// gets no work.
+async fn is_in_no_project(f: &Fixture, agent: &Agent) {
+    let me = f.get("/api/v1/agent/me", &agent.key).await;
+    assert_eq!(me.status, StatusCode::OK, "{}", me.body);
+    let me = me.json();
+    assert_eq!(me["id"], agent.id.as_str());
+    assert_eq!(me["project_id"], "");
+    assert_eq!(me["project"], Value::Null);
+    let poll = f.get("/api/v1/agent/poll", &agent.key).await;
+    assert_eq!(poll.status, StatusCode::FORBIDDEN, "{}", poll.body);
+    assert_eq!(poll.json()["code"], "PROJECT_NOT_ALLOWED");
+}
+
+#[tokio::test]
+async fn an_agent_whose_record_has_no_project_is_in_none() {
+    let repo = Arc::new(InMemoryRepository::new());
+    let f = Fixture::on("demo-ember", repo.clone(), repo.as_ref()).await;
+    let agent = registered(&f).await;
+    repo.forget_project(&agent.id).await;
+    is_in_no_project(&f, &agent).await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "needs the Firestore emulator"]
+async fn firestore_an_agent_whose_record_has_no_project_is_in_none() {
+    let (f, firestore) = Fixture::firestore().await;
+    let agent = registered(&f).await;
+    // The field is named and the object has none, so it is deleted.
+    firestore
+        .db()
+        .fluent()
+        .update()
+        .fields(["project_id"])
+        .in_col("agents")
+        .document_id(&agent.id)
+        .object(&json!({}))
+        .execute::<Value>()
+        .await
+        .expect("write");
+    let stored = f.repo.get_agent(&agent.id).await.expect("agent");
+    assert_eq!(stored.project_id, "");
+    is_in_no_project(&f, &agent).await;
 }

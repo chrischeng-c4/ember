@@ -10,11 +10,12 @@ use ember_domain::enrollment::{Actor, Allowlist, AuditAction, NewMachineRequest,
 use ember_domain::{
     AgentProfile, AgentScope, AgentSecret, AskApprovalRequest, CheckpointTaskRequest,
     DecideApprovalRequest, DomainError, FailTaskRequest, HandMadeAgents, NewProject,
-    RegisterRequest, Registered, Task, WorkRules, hash_api_key,
+    RegisterRequest, Registered, Task, WorkRules, hash_api_key, slugs_of,
 };
 use uuid::Uuid;
 
 use crate::repo::Repository;
+use crate::test_wait::{while_busy, within};
 
 pub(crate) const ATLAS: &str = "6f1d9c2a-0b7e-4a53-9a1f-2f4c8d5e7b10";
 pub(crate) const BEACON: &str = "7a2e0d3b-1c8f-4b64-8b20-3a5d9e6f8c21";
@@ -274,10 +275,13 @@ pub(crate) async fn of_two_decisions_at_once_one_wins(repo: Arc<dyn Repository>)
             ..approval(&[], None)
         },
     );
-    let (one, two) = tokio::join!(
-        decide(repo.as_ref(), &code, &approve, start()),
-        decide(repo.as_ref(), &code, &deny, start()),
-    );
+    let both = async {
+        tokio::join!(
+            decide(repo.as_ref(), &code, &approve, start()),
+            decide(repo.as_ref(), &code, &deny, start()),
+        )
+    };
+    let (one, two) = within("two decisions at once", both).await;
     let (won, lost) = match (one, two) {
         (Ok(true), Err(lost)) => (AuditAction::MachineApproved, lost),
         (Err(lost), Ok(true)) => (AuditAction::MachineDenied, lost),
@@ -487,6 +491,52 @@ pub(crate) async fn a_registered_agent_is_stored_and_revoked(repo: &dyn Reposito
     }
 }
 
+/// A slug goes to one agent: a registration does not get that of a hand-made
+/// one, whose name would give it the same.
+pub(crate) async fn a_registration_passes_the_name_of_a_hand_made_agent(repo: &dyn Repository) {
+    seed(repo).await;
+    let machine = connected(repo, &[ATLAS]).await;
+    let request = registration(ATLAS);
+    let wanted = slugs_of(&machine.0, &request).swap_remove(0);
+    hand_made(repo, &wanted).await;
+    let made = register_on(repo, &machine, &request)
+        .await
+        .expect("register");
+    assert_ne!(made.agent.slug, wanted);
+}
+
+/// Section 7.2: a revoke of an agent that is already revoked succeeds and
+/// changes nothing.
+pub(crate) async fn a_second_revoke_changes_nothing(repo: &dyn Repository) {
+    seed(repo).await;
+    let machine = connected(repo, &[ATLAS]).await;
+    let made = register_on(repo, &machine, &registration(ATLAS))
+        .await
+        .expect("register");
+    register_on(repo, &machine, &registration(ATLAS))
+        .await
+        .expect("another one keeps its place");
+    let (by_hand, _) = hand_made(repo, "reviewer").await;
+    let later = start() + Duration::hours(1);
+    for id in [made.agent.id, by_hand.id] {
+        let first = repo
+            .revoke_agent_as(&id, "bea", start())
+            .await
+            .expect("revoke");
+        let stored = repo.get_agent(&id).await.expect("agent");
+        let events = repo.machine_events(&machine.0).await.expect("events");
+        let second = repo
+            .revoke_agent_as(&id, "alex", later)
+            .await
+            .expect("again");
+        assert_eq!(second, first);
+        assert_eq!(repo.get_agent(&id).await.expect("agent"), stored);
+        assert_eq!(places(repo, &machine.0).await, 1);
+        let after = repo.machine_events(&machine.0).await.expect("events");
+        assert_eq!(after, events);
+    }
+}
+
 /// The rule of section 8.3 in the transactions that write a task.
 pub(crate) async fn a_registered_agent_works_only_for_its_owner(repo: &dyn Repository) {
     seed(repo).await;
@@ -577,15 +627,14 @@ pub(crate) async fn registrations_at_once_keep_the_limit(
         let machine = machine.clone();
         running.spawn(async move {
             let request = registration(ATLAS);
-            loop {
-                match register_on(repo.as_ref(), &machine, &request).await {
-                    Err(DomainError::Busy(_)) => tokio::task::yield_now().await,
-                    done => return done.map(drop),
-                }
-            }
+            while_busy("a registration", || {
+                register_on(repo.as_ref(), &machine, &request)
+            })
+            .await
+            .map(drop)
         });
     }
-    let outcomes = running.join_all().await;
+    let outcomes = within("six registrations", running.join_all()).await;
     assert_eq!(outcomes.iter().filter(|o| o.is_ok()).count(), 3);
     for refused in outcomes.into_iter().filter_map(Result::err) {
         assert_eq!(refused.error_code(), "AGENT_LIMIT");
@@ -755,6 +804,8 @@ mod memory {
     }
 
     scenarios!(
+        a_second_revoke_changes_nothing,
+        a_registration_passes_the_name_of_a_hand_made_agent,
         a_machine_is_stored_renewed_and_changed,
         a_new_project_joins_its_machines,
         renewals_count_for_their_machine,

@@ -1,3 +1,6 @@
+#[path = "../../ember-infra/src/test_wait.rs"]
+mod test_wait;
+
 use std::collections::BTreeMap;
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -21,6 +24,7 @@ use ember_infra::{
 };
 use serde::de::DeserializeOwned;
 use serde_json::{Value, json};
+use test_wait::within;
 use tower::ServiceExt;
 use uuid::Uuid;
 
@@ -1277,7 +1281,8 @@ async fn memory_same_id_race(h: TestHarness) {
         let note = put_ok(&h, key, None, own_scope(&a), &format!("note {round}")).await;
         let change = put(&h, key, Some(&note.id), own_scope(&a), "changed");
         let removal = delete(&h, human, &note.id);
-        let ((changed, _), (removed, _)) = tokio::join!(change, removal);
+        let both = async { tokio::join!(change, removal) };
+        let ((changed, _), (removed, _)) = within("a change and a removal", both).await;
 
         // The change came first, or it finds nothing: it never creates.
         assert!(
@@ -1508,7 +1513,7 @@ async fn poll_keeps_a_concurrent_revoke(_h: TestHarness, repo: Arc<dyn Repositor
         tokio::time::sleep(std::time::Duration::from_millis(round * 2)).await;
         repo.revoke_agent(&id, Utc::now()).await.expect("revoke");
         for poller in pollers {
-            poller.await.expect("poller");
+            within("a poller", poller).await.expect("poller");
         }
 
         let stored = repo.get_agent(&id).await.expect("get");
@@ -1528,7 +1533,8 @@ async fn rotate_cannot_outlive_a_concurrent_revoke(h: TestHarness, _repo: Arc<dy
             )
         };
         let (rotate, revoke) = (call("rotate-key"), call("revoke"));
-        let (rotate, revoke) = (rotate.await.unwrap(), revoke.await.unwrap());
+        let rotate = within("the rotation", rotate).await.unwrap();
+        let revoke = within("the revoke", revoke).await.unwrap();
 
         assert_eq!(revoke.0, StatusCode::OK, "round {round}");
         let mut keys = vec![agent.api_key.clone()];

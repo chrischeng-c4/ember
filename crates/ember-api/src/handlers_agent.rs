@@ -28,7 +28,13 @@ pub async fn agent_me(
     AuthedAgent(agent): AuthedAgent,
     State(state): State<Arc<AppState>>,
 ) -> Result<Json<AgentMe>, ApiError> {
-    let project = state.project_summary(&agent.project_id).await?;
+    // A registered agent without a project is in none, not in General
+    // (agent enrollment, section 5.4).
+    let project = if is_registered_agent(&agent) && agent.project_id.is_empty() {
+        None
+    } else {
+        state.project_summary(&agent.project_id).await?
+    };
     Ok(Json(AgentMe { agent, project }))
 }
 

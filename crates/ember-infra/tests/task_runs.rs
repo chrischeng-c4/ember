@@ -5,6 +5,9 @@
 #[path = "support/invariant.rs"]
 mod invariant;
 
+#[path = "../src/test_wait.rs"]
+mod test_wait;
+
 use chrono::{DateTime, Duration, Utc};
 use ember_domain::{
     AgentPresence, AgentProfile, AgentScope, AgentSecret, AskApprovalRequest,
@@ -16,6 +19,7 @@ use ember_infra::{FirestoreRepository, InMemoryRepository, POLL_TASK_LIMIT, Poll
 use gcloud_sdk::google::firestore::v1::value::ValueType;
 use invariant::assert_run_agrees;
 use serde_json::{Value, json};
+use test_wait::within;
 use tokio::task::JoinSet;
 use uuid::Uuid;
 
@@ -335,7 +339,7 @@ async fn reads_with_finished_tasks(repo: std::sync::Arc<dyn Repository>, finishe
                 repo.cancel_task(&id, Utc::now()).await.expect("cancel");
             });
         }
-        writes.join_all().await;
+        within("fifty tasks to end", writes.join_all()).await;
     }
     create(repo.as_ref(), "open-1", None).await;
     create(repo.as_ref(), "open-2", Some("a")).await;
