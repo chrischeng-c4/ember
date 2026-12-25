@@ -54,6 +54,9 @@ pub struct ProjectView {
     #[serde(flatten)]
     project: Project,
     is_default: bool,
+    /// Only in the list: whether a project can be created here (section 5.7).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    can_create: Option<bool>,
 }
 
 impl From<Project> for ProjectView {
@@ -67,6 +70,7 @@ impl From<Project> for ProjectView {
         Self {
             project,
             is_default,
+            can_create: None,
         }
     }
 }
@@ -126,11 +130,19 @@ pub async fn list_projects(
     if !projects.iter().any(|p| p.id == DEFAULT_PROJECT_ID) {
         projects.push(general_without_document());
     }
+    let can_create = state.config.projects_enabled
+        && projects
+            .iter()
+            .any(|p| p.id == DEFAULT_PROJECT_ID && p.backfilled_at.is_some());
     if query.include.as_deref() != Some("archived") {
         projects.retain(|p| p.status == ProjectStatus::Active);
     }
     projects.sort_by(|a, b| (&a.name, &a.slug).cmp(&(&b.name, &b.slug)));
-    Ok(Json(projects.into_iter().map(ProjectView::from).collect()))
+    let listed = projects.into_iter().map(|project| ProjectView {
+        can_create: Some(can_create),
+        ..ProjectView::from(project)
+    });
+    Ok(Json(listed.collect()))
 }
 
 #[derive(Debug, Deserialize)]

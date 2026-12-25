@@ -10,7 +10,7 @@ use ember_domain::{
     AgentProfile, DEFAULT_PROJECT_ID, Project, ProjectStatus, Task, TaskStatus, Thread,
     parse_mentions, same_project,
 };
-use weave::{View, el, view};
+use weave::{View, el, memo, view};
 use weave_surface::{
     ButtonAction, ButtonAppearance, ButtonOptions, SelectOptions, TextFieldKind, TextFieldOptions,
     WeaveHandler, button, select, text_field,
@@ -18,7 +18,9 @@ use weave_surface::{
 
 use super::agents::load_agents;
 use super::icons::{self, outline};
+use super::manage::{load_open_left, open_manage};
 use super::memories::load_memories;
+use super::project_dialogs::{drop_dialog, open_new, reset_dialogs};
 use super::state::{AgentErrors, MemoryErrors, Tab, WorkspaceState};
 use super::threads::{load_messages, load_threads, select_thread, skeleton};
 use crate::bridge::{self, ApiError, encode_uri_component};
@@ -41,10 +43,29 @@ pub(super) enum Link {
 // The list
 // -----------------------------------------------------------------------------
 
+/// One entry of `GET /projects`.
+#[derive(Debug, Clone, serde::Deserialize)]
+pub(super) struct ProjectEntry {
+    #[serde(flatten)]
+    pub(super) project: Project,
+    #[serde(default)]
+    pub(super) can_create: bool,
+}
+
+/// Whether the account menu leads to Manage projects (section 5.7).
+pub(super) fn has_entry(state: WorkspaceState) -> bool {
+    state.projects_loaded.0.get()
+        && (state.can_create.0.get()
+            || state
+                .projects
+                .0
+                .with(|list| list.iter().any(|p| p.id != DEFAULT_PROJECT_ID)))
+}
+
 pub(super) fn load_projects(state: WorkspaceState) {
     let seq = begin_projects_load(state);
     bridge::spawn_local(async move {
-        let reply = bridge::api_get::<Vec<Project>>("/api/v1/projects?include=archived").await;
+        let reply = bridge::api_get::<Vec<ProjectEntry>>("/api/v1/projects?include=archived").await;
         apply_projects(state, seq, reply);
     });
 }
@@ -60,13 +81,17 @@ pub(super) fn begin_projects_load(state: WorkspaceState) -> u64 {
 pub(super) fn apply_projects(
     state: WorkspaceState,
     seq: u64,
-    reply: Result<Vec<Project>, ApiError>,
+    reply: Result<Vec<ProjectEntry>, ApiError>,
 ) {
     // A slow reply must not undo a newer one.
     if seq <= state.projects_applied.0.get_untracked() {
         return;
     }
     state.projects_applied.1.set(seq);
+    if let Ok(entries) = &reply {
+        state.can_create.1.set(entries.iter().any(|e| e.can_create));
+    }
+    let reply = reply.map(|list| list.into_iter().map(|e| e.project).collect::<Vec<_>>());
     let Ok(list) = reply else {
         state.projects_failed.1.set(true);
         // The screens go on in All projects.
@@ -88,6 +113,33 @@ pub(super) fn apply_projects(
     }
     reconcile(state);
     resolve_link(state);
+    if state.managing.0.get_untracked() {
+        load_open_left(state);
+    }
+}
+
+/// Puts the answer of a change into the list, before the list is read again.
+pub(super) fn store_project(state: WorkspaceState, project: Project) {
+    let mut list = state.projects.0.get_untracked();
+    let before = active_ids(&list);
+    list.retain(|p| p.id != project.id);
+    list.push(project);
+    list.sort_by(|a, b| (&a.name, &a.slug).cmp(&(&b.name, &b.slug)));
+    // A list that was asked for before the change must not undo it.
+    state
+        .projects_applied
+        .1
+        .set(state.projects_requested.0.get_untracked());
+    let changed = before != active_ids(&list);
+    state.projects.1.set(list);
+    drop_lost_choice(state);
+    if changed {
+        load_threads(state);
+        load_agents(state);
+        load_memories(state);
+    }
+    reconcile(state);
+    load_projects(state);
 }
 
 /// Forgets what belongs to the user who signs out. The browser keeps the choice.
@@ -99,6 +151,11 @@ pub(super) fn reset_projects(state: WorkspaceState) {
     state.projects.1.set(Vec::new());
     state.projects_loaded.1.set(false);
     state.projects_failed.1.set(false);
+    state.can_create.1.set(false);
+    state.managing.1.set(false);
+    state.unarchiving.1.set(BTreeSet::new());
+    state.open_left.1.set(BTreeMap::new());
+    reset_dialogs(state);
     state.chosen_project.1.set(None);
     state.project_search.1.set(String::new());
     clear_form_choices(state);
@@ -220,6 +277,7 @@ pub(super) fn choose(state: WorkspaceState, project: Option<String>) {
     if changed {
         // Like leaving a screen: what was asked for there is not shown here.
         clear_form_choices(state);
+        drop_dialog(state);
         state.confirm.1.set(None);
         state.confirm_error.1.set(None);
         state.issued_key.1.set(None);
@@ -814,8 +872,50 @@ pub(super) fn render_switcher(state: WorkspaceState) -> View {
         }))
         .child(reactive_slot("div", "ember-project-list", move || {
             render_project_list(state)
-        }));
+        }))
+        .child({
+            let can_create = memo(move || state.can_create.0.get());
+            reactive_slot("div", "ember-project-commands", move || {
+                render_project_commands(state, can_create.get())
+            })
+        });
     View::Fragment(vec![toggle.into(), menu.into()])
+}
+
+/// What the switcher does besides choosing.
+fn render_project_commands(state: WorkspaceState, can_create: bool) -> View {
+    let create = if can_create {
+        view! {
+            <button
+                type="button"
+                id="ember-project-new"
+                class="ember-project-command"
+                on:click=move |_| {
+                    bridge::hide_popover(MENU_ID);
+                    open_new(state, SWITCH_ID);
+                }
+            >
+                {outline(icons::PLUS)}
+                <span>"New project"</span>
+            </button>
+        }
+    } else {
+        View::Empty
+    };
+    view! {
+        {create}
+        <button
+            type="button"
+            class="ember-project-command"
+            on:click=move |_| {
+                bridge::hide_popover(MENU_ID);
+                open_manage(state);
+            }
+        >
+            {outline(icons::GRID)}
+            <span>"Manage projects"</span>
+        </button>
+    }
 }
 
 fn render_search(state: WorkspaceState) -> View {

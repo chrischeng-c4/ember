@@ -12,13 +12,27 @@ use weave_surface::{
 
 use super::agents::render_agents_tab;
 use super::icons::{self, logo, outline};
+use super::manage::{open_manage, render_manage};
 use super::memories::render_memories_tab;
-use super::projects::{has_switcher, render_switcher, shows};
+use super::project_dialogs::render_project_dialog;
+use super::projects::{has_entry, has_switcher, render_switcher, shows};
 use super::state::{Access, Hold, Tab, WorkspaceState};
 use super::tasks::render_tasks_tab;
 use super::threads::render_threads_tab;
 use crate::bridge::{self, AuthUser};
 use crate::reactive::reactive_slot;
+
+/// The "Projects" item of both account menus. A macro, because the type of a menu
+/// item names the host of Surface.
+macro_rules! projects_item {
+    ($state:expr) => {
+        MenuItem::new(
+            "Projects",
+            MenuItemAction::Command(WeaveHandler::new(move |_| open_manage($state))),
+        )
+        .leading_icon(MaterialSymbol::Folder)
+    };
+}
 
 pub(super) fn render_header(app_name: String, state: WorkspaceState) -> View {
     let badge_text = move || match state.config.0.get() {
@@ -45,9 +59,15 @@ pub(super) fn render_header(app_name: String, state: WorkspaceState) -> View {
                     }
                 })}
             </div>
-            {reactive_slot("div", "ember-header-actions", move || {
-                render_header_actions(state)
-            })}
+            {{
+                // Only a change of the entry draws the actions again, so a list
+                // that is read again does not close the menu.
+                let entry = memo(move || has_entry(state));
+                reactive_slot("div", "ember-header-actions", move || {
+                    entry.get();
+                    render_header_actions(state)
+                })
+            }}
         </header>
     }
 }
@@ -66,6 +86,7 @@ fn render_header_actions(state: WorkspaceState) -> View {
         "Enable Push"
     };
     let (name, email) = account_lines(&user);
+    let entry = weave::untrack(|| has_entry(state));
     let name_title = email.is_none().then(|| name.clone());
     let pill_email = email.clone().map_or(View::Empty, |email| {
         let title = email.clone();
@@ -112,35 +133,57 @@ fn render_header_actions(state: WorkspaceState) -> View {
                 MenuItem::new(line, MenuItemAction::Command(WeaveHandler::noop())).disabled(true),
             );
         }
+        options = options.divider().item(
+            MenuItem::new(
+                push_label,
+                MenuItemAction::Command(WeaveHandler::new(move |_| {
+                    trigger_enable_push(state);
+                })),
+            )
+            .leading_icon(MaterialSymbol::Notifications),
+        );
+        // Projects sits between push and Sign Out (section 5.7).
+        if entry {
+            options = options.item(projects_item!(state));
+        }
         menu(
-            options
-                .divider()
-                .item(
-                    MenuItem::new(
-                        push_label,
-                        MenuItemAction::Command(WeaveHandler::new(move |_| {
-                            trigger_enable_push(state);
-                        })),
-                    )
-                    .leading_icon(MaterialSymbol::Notifications),
+            options.item(
+                MenuItem::new(
+                    "Sign Out",
+                    MenuItemAction::Command(WeaveHandler::new(move |_| sign_out(state))),
                 )
-                .item(
-                    MenuItem::new(
-                        "Sign Out",
-                        MenuItemAction::Command(WeaveHandler::new(move |_| sign_out(state))),
-                    )
-                    .leading_icon(MaterialSymbol::Logout),
-                ),
+                .leading_icon(MaterialSymbol::Logout),
+            ),
         )
     });
+
+    // With a way into Manage projects, the name opens a menu (section 5.7).
+    let pill = if entry {
+        let trigger = el("button")
+            .attr("type", "button")
+            .attr("id", "ember-account-wide-button")
+            .attr("class", "ember-user-pill ember-user-pill-button")
+            .attr("aria-label", format!("Account: {name}"))
+            .attr("aria-haspopup", "menu")
+            .child(view! { <span class="ember-user-lines">{pill_name}{pill_email}</span> })
+            .child(outline(icons::CHEVRON));
+        let mut options = MenuOptions::new("ember-account-wide", trigger.into())
+            .label("Account")
+            .placement(MenuPlacement::BottomEnd);
+        for line in std::iter::once(&name).chain(email.as_ref()) {
+            options = options.item(
+                MenuItem::new(line, MenuItemAction::Command(WeaveHandler::noop())).disabled(true),
+            );
+        }
+        menu(options.divider().item(projects_item!(state))).unwrap_or(View::Empty)
+    } else {
+        view! { <div class="ember-user-pill">{pill_name}{pill_email}</div> }
+    };
 
     view! {
         <div class="ember-actions-wide">
             {push}
-            <div class="ember-user-pill">
-                {pill_name}
-                {pill_email}
-            </div>
+            {pill}
             {out}
         </div>
         <div class="ember-actions-phone">{account}</div>
@@ -359,6 +402,9 @@ pub(super) fn render_authenticated_layout(state: WorkspaceState) -> View {
             {render_nav(state)}
             <main class="ember-main">
                 {reactive_slot("div", "ember-tab-content", move || {
+                    if state.managing.0.get() {
+                        return render_manage(state);
+                    }
                     match state.active_tab.0.get() {
                         Tab::Threads => render_threads_tab(state),
                         Tab::Tasks => render_tasks_tab(state),
@@ -367,6 +413,9 @@ pub(super) fn render_authenticated_layout(state: WorkspaceState) -> View {
                     }
                 })}
             </main>
+            {reactive_slot("div", "ember-project-dialog-slot", move || {
+                render_project_dialog(state)
+            })}
         </div>
     }
 }
@@ -377,7 +426,7 @@ fn render_nav(state: WorkspaceState) -> View {
                         icon: &'static str,
                         badge_fn: fn(WorkspaceState) -> usize| {
         let current = move || {
-            if state.active_tab.0.get() == tab {
+            if !state.managing.0.get() && state.active_tab.0.get() == tab {
                 "page"
             } else {
                 "false"

@@ -11,6 +11,7 @@ use weave::{View, el, memo, view};
 use weave_surface::{TextFieldOptions, WeaveHandler, text_field};
 
 use super::icons::{self, outline};
+use super::manage::archive_notice_action;
 use super::projects::{empty_text, name_of, name_tag, project_tag, resolve_link, shows};
 use super::shared::render_attachment_button;
 use super::state::{TaskAction, TaskFilter, WorkspaceState};
@@ -126,7 +127,10 @@ fn render_archived_task(state: WorkspaceState, task: Task) -> View {
     view! {
         <section class="ember-tasks">
             <h2 id="ember-screen-title" tabindex="-1">"Tasks & Approvals"</h2>
-            <p class="ember-archive-notice" role="status">{text}</p>
+            <div class="ember-archive-row">
+                <p class="ember-archive-notice" role="status">{text}</p>
+                {archive_notice_action(state, &task.project_id)}
+            </div>
             <div class="ember-task-grid">{task_card(state, task, true)}</div>
         </section>
     }

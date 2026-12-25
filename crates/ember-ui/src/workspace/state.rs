@@ -1,12 +1,13 @@
 //! State shared by every workspace screen.
 
+use super::project_dialogs::{MachineChoice, Phase, ProjectDialog, Step, drop_dialog};
 use chrono::{DateTime, Utc};
 use std::collections::{BTreeMap, BTreeSet};
 
 use ember_domain::{
     AgentProfile, ClientConfig, MemoryEntry, Message, Project, Task, TaskStatus, Thread,
 };
-use weave::{ReadSignal, WriteSignal, signal};
+use weave::{ReadSignal, WriteSignal, memo, signal};
 
 use super::composer::Staged;
 use super::projects::Link;
@@ -239,6 +240,30 @@ pub(super) struct WorkspaceState {
     pub(super) task_pending: SignalPair<BTreeMap<String, TaskAction>>,
 
     // Agents, memories and their confirmations.
+    /// Manage projects is shown in place of the four screens.
+    pub(super) managing: SignalPair<bool>,
+    /// What `GET /projects` says about this hub.
+    pub(super) can_create: SignalPair<bool>,
+    /// The open dialog of projects, and what it shows.
+    pub(super) dialog: SignalPair<Option<ProjectDialog>>,
+    pub(super) dialog_phase: SignalPair<Phase>,
+    pub(super) dialog_step: ReadSignal<Step>,
+    pub(super) dialog_error: SignalPair<Option<String>>,
+    pub(super) dialog_name: SignalPair<String>,
+    /// The archive that the open dialog continues.
+    pub(super) dialog_seq: SignalPair<Option<u64>>,
+    /// `archive_seq` of the project when its archive dialog was opened.
+    pub(super) dialog_base: SignalPair<u64>,
+    /// Tasks that the answers to this dialog have cancelled.
+    pub(super) dialog_cancelled: SignalPair<usize>,
+    /// Open tasks of the unfinished archives, by project.
+    pub(super) open_left: SignalPair<BTreeMap<String, usize>>,
+    /// Numbers the dialogs, so that a late reply finds its own.
+    pub(super) dialog_serial: SignalPair<u64>,
+    pub(super) machines: SignalPair<Vec<MachineChoice>>,
+    pub(super) machines_picked: SignalPair<BTreeSet<String>>,
+    /// Projects whose unarchive is on its way.
+    pub(super) unarchiving: SignalPair<BTreeSet<String>>,
     /// Counts sign-outs; replies to an earlier user are dropped.
     pub(super) session: SignalPair<u64>,
     /// Counts departures from the Agents screen.
@@ -287,6 +312,7 @@ pub(super) struct WorkspaceState {
 
 impl WorkspaceState {
     pub(super) fn new() -> Self {
+        let dialog_phase = signal(Phase::Ready);
         Self {
             config: signal(None),
             auth_user: signal(None),
@@ -363,6 +389,21 @@ impl WorkspaceState {
             tasks_moved_at: signal(0.0),
             task_pending: signal(BTreeMap::new()),
 
+            managing: signal(false),
+            can_create: signal(false),
+            dialog: signal(None),
+            dialog_phase,
+            dialog_step: memo(move || dialog_phase.0.get().step()),
+            dialog_error: signal(None),
+            dialog_name: signal(String::new()),
+            dialog_seq: signal(None),
+            dialog_base: signal(0),
+            dialog_cancelled: signal(0),
+            open_left: signal(BTreeMap::new()),
+            dialog_serial: signal(0),
+            machines: signal(Vec::new()),
+            machines_picked: signal(BTreeSet::new()),
+            unarchiving: signal(BTreeSet::new()),
             session: signal(0),
             agent_visit: signal(0),
             agents_loaded: signal(false),
@@ -421,11 +462,32 @@ impl WorkspaceState {
         if old != tab {
             self.release_banner();
         }
+        drop_dialog(self);
+        if self.managing.0.get_untracked() {
+            self.managing.1.set(false);
+            self.release_banner();
+        }
         // The Tasks screen goes back to all tasks.
         if self.linked_task.0.with_untracked(Option::is_some) {
             self.linked_task.1.set(None);
         }
         self.active_tab.1.set(tab);
+    }
+
+    /// Leaves the present screen for one that is not a tab.
+    pub(super) fn leave_screen(self) {
+        drop_dialog(self);
+        self.issued_key.1.set(None);
+        self.copy_result.1.set(None);
+        self.agent_errors.1.set(AgentErrors::default());
+        self.memory_errors.1.set(MemoryErrors::default());
+        self.agent_visit.1.update(|n| *n += 1);
+        self.confirm_error.1.set(None);
+        self.confirm.1.set(None);
+        if self.linked_task.0.with_untracked(Option::is_some) {
+            self.linked_task.1.set(None);
+        }
+        self.release_banner();
     }
 
     pub(super) fn set_error(self, message: impl Into<String>) {

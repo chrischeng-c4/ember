@@ -16,6 +16,9 @@ use super::agents::{
 use super::composer::Staged;
 use super::forget_user;
 use super::memories::{apply_memories, begin_memories_load, begin_save, render_memories_tab};
+use super::projects::NoProject;
+use super::projects::ProjectEntry;
+use super::projects::project_for_new;
 use super::projects::{
     Link, apply_linked_task, apply_linked_thread, apply_projects, begin_projects_load, choose,
     chosen, open_link, render_switcher, restore_choice,
@@ -30,15 +33,15 @@ use super::threads::{
 };
 use crate::bridge::{self, ApiError, AuthUser, PickedFile};
 
-const ATLAS: &str = "p-atlas";
-const BILLING: &str = "p-billing";
+pub(super) const ATLAS: &str = "p-atlas";
+pub(super) const BILLING: &str = "p-billing";
 
 /// The view with the content of its reactive slots.
-fn html(view: impl FnOnce() -> View) -> String {
+pub(super) fn html(view: impl FnOnce() -> View) -> String {
     crate::reactive::render_expanded(view)
 }
 
-fn project(id: &str, name: &str, slug: &str, status: ProjectStatus) -> Project {
+pub(super) fn project(id: &str, name: &str, slug: &str, status: ProjectStatus) -> Project {
     Project {
         id: id.into(),
         name: name.into(),
@@ -57,11 +60,11 @@ fn project(id: &str, name: &str, slug: &str, status: ProjectStatus) -> Project {
     }
 }
 
-fn general() -> Project {
+pub(super) fn general() -> Project {
     project("default", "General", "general", ProjectStatus::Active)
 }
 
-fn atlas() -> Project {
+pub(super) fn atlas() -> Project {
     project(
         ATLAS,
         "Atlas website",
@@ -70,7 +73,7 @@ fn atlas() -> Project {
     )
 }
 
-fn billing() -> Project {
+pub(super) fn billing() -> Project {
     project(
         BILLING,
         "Billing service",
@@ -79,7 +82,7 @@ fn billing() -> Project {
     )
 }
 
-fn thread(id: &str, project: &str, unread: bool) -> Thread {
+pub(super) fn thread(id: &str, project: &str, unread: bool) -> Thread {
     Thread {
         id: id.into(),
         project_id: project.into(),
@@ -96,7 +99,7 @@ fn thread(id: &str, project: &str, unread: bool) -> Thread {
     }
 }
 
-fn task(id: &str, project: &str, status: TaskStatus) -> Task {
+pub(super) fn task(id: &str, project: &str, status: TaskStatus) -> Task {
     let mut task = sample_task(status);
     task.id = id.into();
     task.project_id = project.into();
@@ -112,7 +115,7 @@ fn task(id: &str, project: &str, status: TaskStatus) -> Task {
     task
 }
 
-fn agent(slug: &str, project: &str) -> AgentProfile {
+pub(super) fn agent(slug: &str, project: &str) -> AgentProfile {
     AgentProfile {
         id: format!("id-{slug}"),
         project_id: project.into(),
@@ -122,7 +125,7 @@ fn agent(slug: &str, project: &str) -> AgentProfile {
     }
 }
 
-fn memory(id: &str, project: &str) -> MemoryEntry {
+pub(super) fn memory(id: &str, project: &str) -> MemoryEntry {
     MemoryEntry {
         id: id.into(),
         project_id: project.into(),
@@ -154,7 +157,7 @@ fn message(thread: &str, content: &str) -> Message {
     }
 }
 
-fn signed_in() -> WorkspaceState {
+pub(super) fn signed_in() -> WorkspaceState {
     let state = WorkspaceState::new();
     state.access.1.set(Access::Allowed);
     state.account.1.set(Some("user-a".into()));
@@ -168,33 +171,43 @@ fn signed_in() -> WorkspaceState {
     state
 }
 
-fn load_projects(state: WorkspaceState, projects: Vec<Project>) {
+pub(super) fn load_projects(state: WorkspaceState, projects: Vec<Project>) {
     let seq = begin_projects_load(state);
-    apply_projects(state, seq, Ok(projects));
+    apply_projects(state, seq, Ok(entries(projects)));
 }
 
-fn load_threads(state: WorkspaceState, threads: Vec<Thread>) {
+pub(super) fn entries(projects: Vec<Project>) -> Vec<ProjectEntry> {
+    projects
+        .into_iter()
+        .map(|project| ProjectEntry {
+            project,
+            can_create: false,
+        })
+        .collect()
+}
+
+pub(super) fn load_threads(state: WorkspaceState, threads: Vec<Thread>) {
     let seq = begin_threads_load(state);
     apply_threads(state, seq, Ok(threads));
 }
 
-fn load_tasks(state: WorkspaceState, tasks: Vec<Task>) {
+pub(super) fn load_tasks(state: WorkspaceState, tasks: Vec<Task>) {
     let seq = begin_load(state);
     apply_tasks(state, seq, Ok(tasks));
 }
 
-fn load_agents(state: WorkspaceState, agents: Vec<AgentProfile>) {
+pub(super) fn load_agents(state: WorkspaceState, agents: Vec<AgentProfile>) {
     let seq = begin_agents_load(state);
     apply_agents(state, seq, Ok(agents));
 }
 
-fn load_memories(state: WorkspaceState, memories: Vec<MemoryEntry>) {
+pub(super) fn load_memories(state: WorkspaceState, memories: Vec<MemoryEntry>) {
     let seq = begin_memories_load(state);
     apply_memories(state, seq, Ok(memories));
 }
 
 /// General, Atlas and Billing, with one thing of each kind in each.
-fn hub() -> WorkspaceState {
+pub(super) fn hub() -> WorkspaceState {
     let state = signed_in();
     load_projects(state, vec![atlas(), billing(), general()]);
     load_threads(
@@ -432,7 +445,7 @@ fn a_slow_reply_does_not_bring_back_an_older_project_list() {
     let state = signed_in();
     let old = begin_projects_load(state);
     load_projects(state, vec![atlas(), billing(), general()]);
-    apply_projects(state, old, Ok(vec![general()]));
+    apply_projects(state, old, Ok(entries(vec![general()])));
     assert_eq!(state.projects.0.get_untracked().len(), 3);
 }
 
@@ -1057,4 +1070,24 @@ fn signing_out_forgets_a_link_that_is_not_open_yet() {
     forget_user(state);
     assert_eq!(state.pending_link.0.get_untracked(), None);
     assert_eq!(state.link_project.0.get_untracked(), None);
+}
+
+#[test]
+fn a_form_cannot_create_in_a_project_that_is_gone_or_archived() {
+    let state = hub();
+    let old = project(
+        "p-old",
+        "Old campaign",
+        "old-campaign",
+        ProjectStatus::Archived,
+    );
+    load_projects(state, vec![atlas(), billing(), general(), old]);
+    for id in ["p-nowhere", "p-old"] {
+        assert_eq!(
+            project_for_new(state, id),
+            Err(NoProject::NotChosen),
+            "{id}"
+        );
+    }
+    assert_eq!(project_for_new(state, ATLAS), Ok(ATLAS.to_owned()));
 }

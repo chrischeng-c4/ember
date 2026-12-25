@@ -278,6 +278,44 @@ async fn a_second_project_needs_the_flag_and_the_backfill() {
 }
 
 #[tokio::test]
+async fn every_entry_says_whether_a_project_can_be_created() {
+    for (enabled, backfill_done, expected) in [
+        (true, true, true),
+        (true, false, false),
+        (false, true, false),
+        (false, false, false),
+    ] {
+        let hub = bare(enabled);
+        if backfill_done {
+            backfilled(&hub).await;
+            // Also an archived one, and one that is not General.
+            hub.repo
+                .create_project(NewProject {
+                    id: ATLAS.into(),
+                    name: "Atlas".into(),
+                    created_by: PERSON.into(),
+                    created_at: Utc::now(),
+                })
+                .await
+                .unwrap();
+        }
+        for uri in ["/api/v1/projects", "/api/projects?include=archived"] {
+            let (status, listed) = hub.get(uri).await;
+            assert_eq!(status, 200);
+            let listed = listed.as_array().expect("a list");
+            assert!(!listed.is_empty());
+            for entry in listed {
+                assert_eq!(
+                    entry["can_create"],
+                    json!(expected),
+                    "enabled {enabled}, backfill {backfill_done}: {entry}"
+                );
+            }
+        }
+    }
+}
+
+#[tokio::test]
 async fn create_read_and_rename() {
     let hub = hub().await;
     for prefix in ["/api/v1", "/api"] {

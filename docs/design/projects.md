@@ -209,8 +209,8 @@ A workspace without a project registers no agent and takes no task.
 
 ### 5.1 Switching
 
-- While there are fewer than two active projects, there is no switcher, and no screen or form shows anything about projects (decided by the repository owner on 2026-12-21). The design's "No projects yet" in the switcher, and how a person then reaches New project, belong to P5b.
-- The switcher is in the header of every screen. It lists **All projects**, then the active projects by name, then **New project** and **Manage projects**.
+- While there are fewer than two active projects, there is no switcher, and no screen or form shows anything about projects (decided by the repository owner on 2026-12-21). The one exception is the entry **Projects** in the account menu (section 5.7).
+- The switcher is in the header of every screen. It lists **All projects**, then the active projects by name, then **New project** (only where projects can be created, section 5.7) and **Manage projects**.
 - It filters all four screens. The browser remembers the last choice for each account. Without one, or when that project is archived or does not exist any more, it is All projects.
 - A project shows the number of threads that are unread for this person plus tasks that wait for approval or have stopped (`needs_human`, or an expired lease that the page knows of). The badges at Threads and Tasks count the chosen project. (Counting stopped tasks is a default set on 2026-12-20, [connector protocol](agent-connector-protocol.md) section 20.3.) A dot on the switcher says that another project needs attention.
 - With more than 8 projects, the list has a field that filters it by name or slug.
@@ -254,7 +254,9 @@ The design is on the project's design canvas. The repository owner confirmed it 
 | All projects | Project tag on threads, agents, tasks and memories. On a phone the tag is above the approval. |
 | New project, rename | Empty, name missing, name exists already, sending, limit reached |
 | Archive | Confirmation with the number of open tasks and what is lost, in progress, failed before anything was changed, stopped part way, over because somebody else changed the project, not finished (no Unarchive until it is), done, unarchive, unarchive refused, a task that was cancelled by the archive |
-| Manage projects | Active, archived, only General ("No projects yet"), could not load |
+| Manage projects | Active, archived, only General ("No projects yet"), creating turned off, could not load |
+| Machines in the New project dialog | With machines; no block without them (section 5.7) |
+| Account menu | With **Projects**, and without it (section 5.7) |
 | Project without content | One text for each of the four screens |
 | Links | Switched to another project, archived, no such thread |
 | Old page | The server asks for a project and the page does not know projects: reload, the text stays |
@@ -262,6 +264,28 @@ The design is on the project's design canvas. The repository owner confirmed it 
 | Content without a project | Tag "No project", for people only (section 8.3) |
 
 The projects of a machine (approving, renewing, the machine card and "Change projects") are on the screens of agent enrollment.
+
+### 5.7 How to reach Manage projects
+
+Decided by the repository owner (2026-12-21):
+
+- With fewer than two active projects, the switcher stays hidden. A person opens Manage projects with **Projects** in the account menu at the top right, and creates the first project there.
+- With `EMBER_PROJECTS` off, the ways to create a project are hidden. `GET /projects` says whether a project can be created. With the flag off and only General, the screens look exactly as they did before.
+
+**`can_create`.** Each entry of `GET /projects` has `can_create`, the same value on every entry. It is `true` when `EMBER_PROJECTS` is `on` and the backfill has run (`backfilled_at`), the two conditions of section 8.3 that the server can see. The limits of section 2 are not part of it: the create dialog says when one is reached. The answer stays a list, so old pages and the CLI ignore the field. General is always in the list, so there is always an entry to carry it. A page treats a missing field as `false`.
+
+| State | Switcher | **Projects** in the account menu | **New project** |
+|---|---|---|---|
+| Only General, `can_create` false | No | No | No |
+| Only General, `can_create` true | No | Yes | Yes |
+| Another project exists, fewer than two active (the others are archived) | No | Yes | If `can_create` |
+| Two or more active projects | Yes | Yes, it opens the same screen as **Manage projects** | If `can_create` |
+
+- The entry stays while any project other than General exists, also with the flag off. Otherwise nobody could unarchive a project, or finish an archive, after the last other active project was archived.
+- With `can_create` false, people can still rename, archive, unarchive and continue archiving. Only creating is missing.
+- Until the list of projects has loaded, there is no entry.
+
+**Machines in the New project dialog** (decided by the repository owner on 2026-12-25). The list of section 12.3 is shown only when the person has at least one machine that is not revoked. With none, or when the machines cannot be read, the whole block is left out: there is no "No machines yet" text, because the web UI has no screen to connect a machine yet.
 
 ## 6. Mentions and assignment
 
@@ -490,6 +514,7 @@ Every allowlisted user can create, rename, archive and unarchive, as for agents 
 
 Rules for this:
 
+- **Closing the dialog stops the repeating.** The person can close it after the first answer. The request that is on its way still finishes on the server; no further one is sent. Manage projects offers "Continue archiving".
 - **No work after the answer, and no change by a `GET`.** If the browser closes in the middle, the project stays archived with `cleanup_pending: true`. No agent can work on the tasks that are left. Manage projects shows it with "Continue archiving", for every person.
 - **A task that ended in the meantime counts as done.** The cancel code answers `Conflict` for it. The same kind of error can also mean that two transactions met, so the server reads the task again: closed means done, open means try again.
 - If one task cannot be cancelled, the others still are. If a request makes no progress, the UI stops and shows the error with "Continue archiving".
@@ -605,7 +630,7 @@ All paths start with `/api/v1`. Errors have the current body.
 
 | Endpoint | Caller | Notes |
 |---|---|---|
-| `GET /projects?include=archived` | human | Active projects without the parameter. Each with `is_default`. |
+| `GET /projects?include=archived` | human | Active projects without the parameter. Each with `is_default` and, from P5b, `can_create` (section 5.7). |
 | `POST /projects` | human | `{id?, name, machine_ids?}` → `201`. The client can send a UUID as `id` (section 2). The same request again gives `200` and no second project; the same id with another name, creator **or set of `machine_ids`** gives `409 CONFLICT` and changes nothing. `machine_ids` comes with E2 (section 12.2). |
 | `GET /projects/{id}` | human | |
 | `PATCH /projects/{id}` | human | `{name}` |
