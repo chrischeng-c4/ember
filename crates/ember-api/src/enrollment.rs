@@ -117,7 +117,8 @@ impl Drop for Registering<'_> {
 /// Dropping it gives the count back.
 struct Counted<'a> {
     memory: &'a Memory,
-    source: Option<String>,
+    /// Who it counts for, and the end of the minute it counts in.
+    source: Option<(String, DateTime<Utc>)>,
 }
 
 impl Counted<'_> {
@@ -129,16 +130,20 @@ impl Counted<'_> {
 
 impl Drop for Counted<'_> {
     fn drop(&mut self) {
-        if let Some(source) = &self.source {
-            self.memory.lock().release(source);
+        if let Some((source, minute)) = &self.source {
+            self.memory.lock().release(source, *minute);
         }
     }
 }
 
 impl Remembered {
-    fn release(&mut self, source: &str) {
+    /// Gives back a count of the minute that ends at `minute`. The count of a
+    /// later minute is not its own.
+    fn release(&mut self, source: &str, minute: DateTime<Utc>) {
         let entries = &mut self.refusals.entries;
-        if let Some((_, count)) = entries.get_mut(source) {
+        if let Some((until, count)) = entries.get_mut(source)
+            && *until == minute
+        {
             *count = count.saturating_sub(1);
             if *count == 0 {
                 entries.remove(source);
@@ -445,7 +450,7 @@ impl Memory {
             Some(source) => count_source(&mut memory.refusals, source, now)?.then_some(source),
             None => None,
         };
-        Ok(self.counted(counted))
+        Ok(self.counted(counted, now))
     }
 
     /// Keeps the count of a refused credential, and gives it back otherwise.
@@ -467,10 +472,10 @@ impl Memory {
     }
 
     /// The guard of a count of `source`.
-    fn counted(&self, source: Option<&str>) -> Counted<'_> {
+    fn counted(&self, source: Option<&str>, now: DateTime<Utc>) -> Counted<'_> {
         Counted {
             memory: self,
-            source: source.map(str::to_owned),
+            source: source.map(|source| (source.to_owned(), minute_end(now))),
         }
     }
 
@@ -484,7 +489,7 @@ impl Memory {
         if let Some(source) = source {
             count_or_refuse(&mut self.lock().refusals, source, now)?;
         }
-        Ok(self.counted(source))
+        Ok(self.counted(source, now))
     }
 
     /// Whether this credential was refused less than 5 seconds ago.
@@ -1399,6 +1404,28 @@ mod tests {
         ask("b", "0", 20).unwrap();
         assert!(memory.lock().sources.len() <= REMEMBERED);
         ask("c", "new", 60).unwrap();
+    }
+
+    /// A count belongs to the minute it was taken in, and is given back only
+    /// to that minute.
+    #[test]
+    fn a_count_is_given_back_only_to_its_minute() {
+        let memory = Memory::default();
+        let at = |minute, second| {
+            chrono::TimeZone::with_ymd_and_hms(&Utc, 2027, 1, 10, 12, minute, second).unwrap()
+        };
+        let count = || {
+            let memory = memory.lock();
+            memory.refusals.entries.get("a").map(|(_, count)| *count)
+        };
+        let admit = |hash, now| memory.admit_credential(hash, Some("a"), now).unwrap();
+
+        let earlier = admit("one", at(0, 30));
+        let refused = admit("two", at(1, 0));
+        drop(earlier);
+        assert_eq!(count(), Some(1), "that of the next minute stays");
+        drop(refused);
+        assert_eq!(count(), None, "in its minute it is given back");
     }
 }
 
